@@ -9,7 +9,7 @@ use aura::mesh_engine::{
     StallPolicy, TorMeshNode, TorStatus, MOAT_MEEK_ARGS,
 };
 use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_log::{Target, TargetKind};
+use tauri_plugin_log::{RotationStrategy, Target, TargetKind};
 use tokio::sync::Mutex;
 
 /// Run crypto and file work off the main thread so the window stays responsive
@@ -151,6 +151,13 @@ struct AppState {
 /// With connection assist, when to give up on one way of connecting and try the next: never in
 /// the first 2 minutes; after that once Tor reports being stuck with nothing gained, or after 5
 /// minutes without progress. A slow but working link is not reported as stuck, so it is kept.
+/// After bootstrapping, how many times (and for how long each) to try building a real circuit
+/// before deciding a way of connecting can't carry traffic.
+const CIRCUIT_CHECKS: usize = 3;
+const CIRCUIT_CHECK_TIMEOUT: Duration = Duration::from_secs(40);
+/// How often the background health check re-tests circuits once online.
+const HEALTH_CHECK_EVERY: Duration = Duration::from_secs(120);
+
 const ASSIST_STALL: StallPolicy = StallPolicy {
     grace: Duration::from_secs(120),
     no_progress_for: Duration::from_secs(300),
@@ -305,8 +312,8 @@ async fn start_tor_node_inner(
     let in_use = existing.as_ref().map(|node| node.current_bridges());
     let position = |lines: &Vec<String>| methods.iter().position(|m| matches!(m, Method::Lines(_, l) if l == lines));
     let mut index = match (&existing, &in_use) {
-        // Already online on one of these methods: keep it.
-        (Some(node), Some(lines)) if node.is_bootstrapped() && position(lines).is_some() => position(lines).unwrap(),
+        // Already online (circuits work) on one of these methods: keep it.
+        (Some(node), Some(lines)) if node.is_usable() && position(lines).is_some() => position(lines).unwrap(),
         // Still stuck on one of these methods: pressing Reconnect again means "try something else".
         (Some(_), Some(lines)) if position(lines).is_some() && methods.len() > 1 => {
             let next = (position(lines).unwrap() + 1) % methods.len();
@@ -358,7 +365,18 @@ async fn start_tor_node_inner(
             tor_log(app, "INFO", format!("Connecting to Tor via {}: downloading the network consensus", method.label()));
         }
         match node.bootstrap(policy, bootstrap_monitor(app, state, generation)).await {
-            Ok(()) => break node,
+            Ok(()) => match verify_circuits(&node, app, state, generation).await? {
+                Ok(()) => break node,
+                Err(why) if methods.len() > 1 => {
+                    tor_log(app, "WARN", format!("{} downloaded the consensus but cannot carry traffic ({why}). Trying {next_label}.", method.label()));
+                    index += 1;
+                }
+                Err(why) => {
+                    // Nothing else to try: stay on it (the health check keeps testing) and say so.
+                    tor_log(app, "WARN", format!("Tor is connected via {} but circuits are failing ({why}). Turn on connection assist, or pick other bridges.", method.label()));
+                    break node;
+                }
+            },
             Err(BootstrapError::Stalled(why)) => {
                 tor_log(app, "WARN", format!("{} could not get the consensus ({why}). Trying {next_label}.", method.label()));
                 index += 1;
@@ -373,6 +391,53 @@ async fn start_tor_node_inner(
 
     let addr = node.start_hidden_service().await.map_err(|e| format!("{e:#}"))?;
     Ok(addr)
+}
+
+/// Build a real circuit, up to CIRCUIT_CHECKS times. The outer error means "stop waiting"
+/// (a newer start_tor_node call began); the inner one says why circuits failed.
+async fn verify_circuits(node: &TorMeshNode, app: &AppHandle, state: &AppState, generation: u64) -> Result<Result<(), String>, String> {
+    let mut why = String::new();
+    for attempt in 1..=CIRCUIT_CHECKS {
+        if state.start_generation.load(Ordering::SeqCst) != generation {
+            return Err(BootstrapError::Cancelled.to_string());
+        }
+        match node.check_circuits(CIRCUIT_CHECK_TIMEOUT).await {
+            Ok(took) => {
+                tor_log(app, "INFO", format!("Circuit check passed: a full Tor circuit works ({:.1}s)", took.as_secs_f32()));
+                return Ok(Ok(()));
+            }
+            Err(e) => {
+                why = format!("{e:#}");
+                tor_log(app, "WARN", format!("Circuit check {attempt}/{CIRCUIT_CHECKS} failed: {why}"));
+            }
+        }
+    }
+    Ok(Err(why))
+}
+
+/// Re-test circuits every few minutes so "online" stays true, and log when that changes.
+fn spawn_health_check(node: Arc<TorMeshNode>, app: AppHandle) {
+    let weak = Arc::downgrade(&node);
+    drop(node);
+    tauri::async_runtime::spawn(async move {
+        let mut was_usable = None;
+        loop {
+            tokio::time::sleep(HEALTH_CHECK_EVERY).await;
+            let Some(node) = weak.upgrade() else { return };
+            if !node.is_bootstrapped() {
+                continue;
+            }
+            let usable = node.check_circuits(Duration::from_secs(60)).await.is_ok();
+            if was_usable.is_some_and(|was| was != usable) || (was_usable.is_none() && !usable) {
+                if usable {
+                    tor_log(&app, "SUCCESS", "Tor circuits are working again");
+                } else {
+                    tor_log(&app, "WARN", "Tor circuits stopped working: no circuit could be built. Press Reconnect to try another way of connecting.");
+                }
+            }
+            was_usable = Some(usable);
+        }
+    });
 }
 
 /// Create the Tor node with `lines` (empty = direct) and register it in the app state.
@@ -397,6 +462,7 @@ async fn create_node(lines: &[String], data_dir: &Path, app: &AppHandle) -> Resu
             }
         });
     }
+    spawn_health_check(node.clone(), app.clone());
     let state = app.state::<AppState>();
     *state.tor_node.lock().await = Some(node.clone());
     Ok(node)
@@ -552,6 +618,9 @@ pub fn run() {
     .plugin(
       tauri_plugin_log::Builder::new()
         .level(log::LevelFilter::Info)
+        // The default (one 40 KB file, replaced when full) loses earlier lines within minutes.
+        .max_file_size(5_000_000)
+        .rotation_strategy(RotationStrategy::KeepSome(3))
         .targets([
             Target::new(TargetKind::Stdout),
             Target::new(TargetKind::LogDir { file_name: None }),

@@ -310,18 +310,22 @@ function App() {
     }
   };
 
-  const torOnline = torPhase === 'online';
+  // Connected, but the latest circuit check failed: the directory is there, traffic isn't moving.
+  const torDegraded = torPhase === 'online' && !!tor && !tor.ready;
+  const torOnline = torPhase === 'online' && !torDegraded;
   const elapsed = torElapsed >= 60 ? `${Math.floor(torElapsed / 60)}m ${torElapsed % 60}s` : `${torElapsed}s`;
   const torLabel = torOnline
     ? `Online · onion ${(tor?.onion || 'starting').toLowerCase()}`
-    : torPhase === 'error'
-      ? 'Offline (connection failed)'
-      : tor
-        ? `${tor.blocked ? 'Stuck at' : 'Connecting'} ${tor.percent}% · ${elapsed}`
-        : 'Starting Tor...';
+    : torDegraded
+      ? 'Connected, but circuits failing'
+      : torPhase === 'error'
+        ? 'Offline (connection failed)'
+        : tor
+          ? `${tor.blocked ? 'Stuck at' : 'Connecting'} ${tor.percent}% · ${elapsed}`
+          : 'Starting Tor...';
   // What Arti is doing right now, e.g. "directory is fetching a consensus", or why it is stuck.
   const torDetail = torOnline ? '' : torPhase === 'error' ? torError : (tor?.blocked || tor?.summary?.replace(/^\d+%: /, '') || '');
-  const torColor = torOnline ? 'var(--success)' : torPhase === 'error' ? 'var(--error)' : 'var(--text-secondary)';
+  const torColor = torOnline ? 'var(--success)' : torPhase === 'error' ? 'var(--error)' : torDegraded ? 'var(--warn)' : 'var(--text-secondary)';
 
   return (
     <div className="container">
@@ -405,7 +409,7 @@ function App() {
             <div className="telemetry-box">
               <span className="telemetry-label"><Globe size={14}/> Tor Anonymity</span>
               <span className="telemetry-value" style={{color: torColor}}>
-                {torOnline ? 'Connected (Hidden Service)' : torPhase === 'error' ? 'Not Connected' : 'Connecting...'}
+                {torOnline ? 'Connected (Hidden Service)' : torDegraded ? 'Circuits Failing' : torPhase === 'error' ? 'Not Connected' : 'Connecting...'}
               </span>
               <span className="telemetry-subtext" title={onionAddress || tor?.summary}>{onionAddress || tor?.blocked || tor?.summary || 'Awaiting circuit'}</span>
             </div>

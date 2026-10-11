@@ -24,6 +24,8 @@ pub const MAX_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long an incoming stream may take to deliver its message.
 const PEER_READ_TIMEOUT: Duration = Duration::from_secs(120);
+/// Resolved through Tor to prove a full circuit works (see `check_circuits`).
+const CIRCUIT_CHECK_HOST: &str = "www.torproject.org";
 /// How long lyrebird may take to report its SOCKS ports.
 const PT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -417,8 +419,10 @@ impl std::error::Error for BootstrapError {}
 pub struct TorStatus {
     /// Bootstrap progress, 0-100.
     pub percent: u32,
-    /// The consensus is downloaded and Tor is usable.
+    /// Tor is usable: the consensus is downloaded and the last circuit check passed.
     pub ready: bool,
+    /// The consensus is downloaded (true even if circuits then fail).
+    pub bootstrapped: bool,
     /// Arti's own description, e.g. "45%: connecting successfully; directory is fetching microdescriptors".
     pub summary: String,
     /// Why Arti thinks it is stuck (offline, filtered, clock skew...), if it is.
@@ -438,6 +442,8 @@ pub struct TorMeshNode {
     dirs: NodeDirs,
     route: Mutex<Route>,
     bootstrapped: AtomicBool,
+    // Result of the last circuit check: 0 = not checked yet, 1 = passed, 2 = failed.
+    circuit_check: AtomicU32,
     last_rtt_ms: AtomicU32,
     onion_address: Mutex<Option<String>>,
     // Keeps the onion service alive; dropping it would take the service down.
@@ -464,6 +470,7 @@ impl TorMeshNode {
             dirs,
             route: Mutex::new(route),
             bootstrapped: AtomicBool::new(false),
+            circuit_check: AtomicU32::new(0),
             last_rtt_ms: AtomicU32::new(0),
             onion_address: Mutex::new(None),
             onion_service: Mutex::new(None),
@@ -485,6 +492,7 @@ impl TorMeshNode {
             .context("Could not apply the new bridge settings")?;
         // The old lyrebird (if any) is dropped, and so stopped, only once Arti has moved off it.
         *self.route.lock().unwrap() = route;
+        self.circuit_check.store(0, Ordering::SeqCst);
         Ok(true)
     }
 
@@ -495,6 +503,26 @@ impl TorMeshNode {
 
     pub fn is_bootstrapped(&self) -> bool {
         self.bootstrapped.load(Ordering::SeqCst)
+    }
+
+    /// Bootstrapped, and the last circuit check passed.
+    pub fn is_usable(&self) -> bool {
+        self.is_bootstrapped() && self.circuit_check.load(Ordering::SeqCst) == 1
+    }
+
+    /// Prove Tor can carry traffic by resolving a name through a full three-hop circuit to an
+    /// exit. A finished bootstrap only proves the directory was downloaded: bridges that are
+    /// overloaded, or whose own descriptors can't be fetched, pass it yet carry no circuits.
+    /// Returns how long the check took.
+    pub async fn check_circuits(&self, timeout: Duration) -> Result<Duration> {
+        let started = Instant::now();
+        let result = match tokio::time::timeout(timeout, self.client.resolve(CIRCUIT_CHECK_HOST)).await {
+            Ok(Ok(_)) => Ok(started.elapsed()),
+            Ok(Err(e)) => Err(anyhow::Error::from(e).context("Could not build a Tor circuit")),
+            Err(_) => Err(anyhow!("Could not build a Tor circuit within {}s", timeout.as_secs())),
+        };
+        self.circuit_check.store(if result.is_ok() { 1 } else { 2 }, Ordering::SeqCst);
+        result
     }
 
     /// Connect to the Tor network: download the consensus and enough relay descriptors to build
@@ -564,11 +592,16 @@ impl TorMeshNode {
             .and_then(|dir| dir.netdir(Timeliness::Timely).ok())
             .map(|netdir| netdir.relays().count());
         let rtt = self.last_rtt_ms.load(Ordering::Relaxed);
+        let circuits_failing = self.circuit_check.load(Ordering::SeqCst) == 2;
+        let blocked = boot.blocked().map(|b| b.to_string()).or_else(|| {
+            circuits_failing.then(|| "The directory is downloaded, but no Tor circuit can be built through these bridges".to_string())
+        });
         TorStatus {
             percent: (boot.as_frac() * 100.0).round().clamp(0.0, 100.0) as u32,
-            ready: self.is_bootstrapped() || boot.ready_for_traffic(),
+            ready: self.is_usable(),
+            bootstrapped: self.is_bootstrapped(),
             summary: boot.to_string(),
-            blocked: boot.blocked().map(|b| b.to_string()),
+            blocked,
             relays,
             via: self.route.lock().unwrap().describe(),
             onion: self.onion_state(),

@@ -21,7 +21,7 @@ async fn main() -> anyhow::Result<()> {
         // An unreachable plain bridge: the client never gets anywhere (used to hold the state lock).
         "dead" => vec!["192.0.2.1:9 0123456789ABCDEF0123456789ABCDEF01234567".to_string()],
         // A bridge line from HERMES_CHECK_BRIDGE (e.g. one behind a throttling proxy).
-        "line" | "assist" => vec![std::env::var("HERMES_CHECK_BRIDGE").expect("set HERMES_CHECK_BRIDGE")],
+        "line" | "assist" | "health" => vec![std::env::var("HERMES_CHECK_BRIDGE").expect("set HERMES_CHECK_BRIDGE")],
         _ => builtin_bridges(&mode).expect("direct, fallback, dead, obfs4 or snowflake"),
     };
     // HERMES_CHECK_DIR lets two runs share Arti directories (to test the state lock).
@@ -60,6 +60,17 @@ async fn main() -> anyhow::Result<()> {
     .await?;
     println!("bootstrapped in {:.1}s; consensus lists {:?} usable relays", started.elapsed().as_secs_f32(), node.status().relays);
 
+    if mode == "health" {
+        let took = node.check_circuits(Duration::from_secs(40)).await?;
+        println!("circuit check passed in {:.1}s; ready={}", took.as_secs_f32(), node.status().ready);
+        let kill = std::env::var("HERMES_CHECK_KILL").expect("set HERMES_CHECK_KILL");
+        std::fs::write(&kill, b"")?; // tells the test script to cut the bridge off
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let err = node.check_circuits(Duration::from_secs(40)).await.expect_err("bridge is gone");
+        let s = node.status();
+        println!("after the bridge died: check failed ({err:#}); ready={} blocked={:?}", s.ready, s.blocked);
+        return Ok(());
+    }
     let addr = node.start_hidden_service().await?;
     let mut rx = node.take_receiver().unwrap();
     println!("onion service {addr}");
