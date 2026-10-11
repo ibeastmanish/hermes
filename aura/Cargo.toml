@@ -38,3 +38,6 @@ sequoia-openpgp = { version = "2.3.0", default-features = false, features = ["cr
 # See patches/tor-dirclient/HERMES-PATCH.txt.
 [patch.crates-io]
 tor-dirclient = { path = "../patches/tor-dirclient" }
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

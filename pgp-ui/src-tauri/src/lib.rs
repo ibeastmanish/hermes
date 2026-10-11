@@ -1,12 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use aura::mesh_engine::{
-    builtin_bridges, migrate_onion_key, BootstrapError, MoatTunnel, NodeDirs, StallPolicy, TorMeshNode, TorStatus,
-    MOAT_MEEK_ARGS,
+    bridge_transport, builtin_bridges, clean_bridge_lines, migrate_onion_key, BootstrapError, MoatTunnel, NodeDirs,
+    StallPolicy, TorMeshNode, TorStatus, MOAT_MEEK_ARGS,
 };
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_log::{Target, TargetKind};
@@ -146,17 +146,82 @@ struct AppState {
     // Bumped by every start_tor_node call; a call waiting on bootstrap stops once it is outdated,
     // so new settings (Apply & Reconnect) take effect at once.
     start_generation: AtomicU64,
-    // Direct connections were blocked this run, so the node moved to built-in Snowflake bridges.
-    snowflake_fallback: AtomicBool,
 }
 
-/// When a direct connection counts as blocked and we move to Snowflake: Arti has reported
-/// being stuck for 30s, or there has been no progress at all for 4 minutes. (A slow link can
-/// sit at one percentage for minutes while a download is moving, so progress alone is not used.)
-const DIRECT_STALL: StallPolicy = StallPolicy {
-    blocked_for: Duration::from_secs(30),
-    no_progress_for: Duration::from_secs(240),
+/// With connection assist, when to give up on one way of connecting and try the next: never in
+/// the first 2 minutes; after that once Tor reports being stuck with nothing gained, or after 5
+/// minutes without progress. A slow but working link is not reported as stuck, so it is kept.
+const ASSIST_STALL: StallPolicy = StallPolicy {
+    grace: Duration::from_secs(120),
+    no_progress_for: Duration::from_secs(300),
 };
+
+/// One way of reaching Tor.
+#[derive(Clone)]
+enum Method {
+    /// These bridge lines (empty = connect directly).
+    Lines(String, Vec<String>),
+    /// webtunnel bridges, fetched from Tor Project's bridge service when this method is reached.
+    MoatWebtunnel,
+}
+
+impl Method {
+    fn label(&self) -> String {
+        match self {
+            Method::Lines(label, _) => label.clone(),
+            Method::MoatWebtunnel => "webtunnel bridges from the Tor bridge service".into(),
+        }
+    }
+    fn transport(&self) -> Option<String> {
+        match self {
+            Method::Lines(_, lines) => lines.first().map(|l| bridge_transport(l).unwrap_or("plain").to_string()),
+            Method::MoatWebtunnel => Some("webtunnel".into()),
+        }
+    }
+}
+
+/// The ways to try, in order: the user's choice first, then (with `assist`) the others.
+/// A mixed bridge list is split by transport, because Arti sticks with a bridge whose handshake
+/// works even when the network then drops its traffic: an obfs4 bridge in that state would
+/// otherwise keep working webtunnel bridges in the same list from ever being tried.
+fn connect_methods(use_bridges: bool, bridge_lines: Vec<String>, builtin: Option<&str>, assist: bool) -> Result<Vec<Method>, String> {
+    let builtin_method = |kind: &str| -> Result<Method, String> {
+        let lines = builtin_bridges(kind).ok_or_else(|| format!("There are no built-in {kind} bridges"))?;
+        Ok(Method::Lines(format!("built-in {kind} bridges"), lines))
+    };
+    let mut methods = Vec::new();
+    match (use_bridges, builtin) {
+        (false, _) => methods.push(Method::Lines("a direct connection".into(), Vec::new())),
+        (true, Some(kind)) => methods.push(builtin_method(kind)?),
+        (true, None) => {
+            let lines = clean_bridge_lines(&bridge_lines);
+            if lines.is_empty() {
+                return Err("Bridges are on but no bridge lines were given.".into());
+            }
+            if !assist {
+                methods.push(Method::Lines("your bridges".into(), lines));
+            } else {
+                // Hardest-to-block transports first.
+                let rank = |t: &str| ["webtunnel", "snowflake", "meek_lite", "obfs4"].iter().position(|x| *x == t).unwrap_or(9);
+                let mut kinds: Vec<String> = lines.iter().map(|l| bridge_transport(l).unwrap_or("plain").to_string()).collect();
+                kinds.sort_by_key(|k| rank(k));
+                kinds.dedup();
+                for kind in kinds {
+                    let group = lines.iter().filter(|l| bridge_transport(l).unwrap_or("plain") == kind).cloned().collect();
+                    methods.push(Method::Lines(format!("your {kind} bridges"), group));
+                }
+            }
+        }
+    }
+    if assist {
+        for extra in [builtin_method("snowflake")?, Method::MoatWebtunnel, builtin_method("obfs4")?] {
+            if !methods.iter().any(|m| m.transport() == extra.transport()) {
+                methods.push(extra);
+            }
+        }
+    }
+    Ok(methods)
+}
 
 /// A line for the System Logs view, mirrored into the log file.
 fn tor_log(app: &AppHandle, level: &str, message: impl Into<String>) {
@@ -198,18 +263,20 @@ fn not_started() -> String {
 /// the user changes bridge settings) makes a waiting call return an error at once.
 ///
 /// `builtin` picks a bridge set shipped with Hermes ("obfs4" or "snowflake") instead of
-/// `bridge_lines`. With `auto_fallback`, a direct connection that is blocked switches to the
-/// built-in Snowflake bridges, as university and national firewalls often block Tor relays.
+/// `bridge_lines`. With `connection_assist`, a way of connecting that cannot get the consensus
+/// is replaced by the next (Snowflake, webtunnel, obfs4), as Tor Browser's Connection Assist
+/// does; university and national firewalls often let a bridge handshake through and then
+/// silently drop its traffic.
 #[tauri::command]
 async fn start_tor_node(
     use_bridges: bool,
     bridge_lines: Vec<String>,
     builtin: Option<String>,
-    auto_fallback: Option<bool>,
+    connection_assist: Option<bool>,
     state: tauri::State<'_, AppState>,
     app: AppHandle,
 ) -> Result<String, String> {
-    let result = start_tor_node_inner(use_bridges, bridge_lines, builtin, auto_fallback, &state, &app).await;
+    let result = start_tor_node_inner(use_bridges, bridge_lines, builtin, connection_assist.unwrap_or(true), &state, &app).await;
     if let Err(e) = &result {
         log::error!(target: "hermes::tor", "start_tor_node failed: {e}");
     }
@@ -220,78 +287,85 @@ async fn start_tor_node_inner(
     use_bridges: bool,
     bridge_lines: Vec<String>,
     builtin: Option<String>,
-    auto_fallback: Option<bool>,
+    assist: bool,
     state: &AppState,
     app: &AppHandle,
 ) -> Result<String, String> {
-    log::info!(target: "hermes::tor", "start_tor_node: bridges={use_bridges} builtin={builtin:?} lines={} auto_fallback={auto_fallback:?}", bridge_lines.len());
+    log::info!(target: "hermes::tor", "start_tor_node: bridges={use_bridges} builtin={builtin:?} lines={} assist={assist}", bridge_lines.len());
     let generation = state.start_generation.fetch_add(1, Ordering::SeqCst) + 1;
     let _starting = state.tor_start.lock().await;
     if state.start_generation.load(Ordering::SeqCst) != generation {
         return Err(BootstrapError::Cancelled.to_string());
     }
-    let auto_fallback = auto_fallback.unwrap_or(true);
-    let snowflake = || builtin_bridges("snowflake").unwrap_or_default();
-
-    let wanted = match (use_bridges, builtin.as_deref()) {
-        (true, Some(kind)) => builtin_bridges(kind).ok_or_else(|| format!("There are no built-in {kind} bridges"))?,
-        (true, None) => bridge_lines,
-        // Keep using the fallback once direct connections have proven blocked.
-        (false, _) if auto_fallback && state.snowflake_fallback.load(Ordering::SeqCst) => snowflake(),
-        (false, _) => Vec::new(),
-    };
+    let methods = connect_methods(use_bridges, bridge_lines, builtin.as_deref(), assist)?;
+    let data_dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    let pt_state = data_dir.join("pt_state");
 
     let existing = state.tor_node.lock().await.clone();
-    let node = match existing {
-        Some(node) => {
-            if node.set_bridges(&wanted).await.map_err(|e| format!("{e:#}"))? {
-                tor_log(app, "INFO", format!("Applied new connection settings: now via {}", node.status().via));
-            }
-            node
+    let in_use = existing.as_ref().map(|node| node.current_bridges());
+    let position = |lines: &Vec<String>| methods.iter().position(|m| matches!(m, Method::Lines(_, l) if l == lines));
+    let mut index = match (&existing, &in_use) {
+        // Already online on one of these methods: keep it.
+        (Some(node), Some(lines)) if node.is_bootstrapped() && position(lines).is_some() => position(lines).unwrap(),
+        // Still stuck on one of these methods: pressing Reconnect again means "try something else".
+        (Some(_), Some(lines)) if position(lines).is_some() && methods.len() > 1 => {
+            let next = (position(lines).unwrap() + 1) % methods.len();
+            tor_log(app, "INFO", format!("Reconnecting: trying {} instead", methods[next].label()));
+            next
         }
-        None => {
-            let data_dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
-            // Hermes keeps its own Tor directory. Arti's shared default one can be locked by another
-            // Arti program (or a second Hermes), which leaves this client unable to download the
-            // consensus at all. The onion key is copied over so the address stays the same.
-            let arti_dir = data_dir.join("arti");
-            match migrate_onion_key(&arti_dir) {
-                Ok(true) => tor_log(app, "INFO", "Moved the onion service key into Hermes' own Tor folder; the address is unchanged"),
-                Ok(false) => {}
-                Err(e) => tor_log(app, "WARN", format!("Could not carry over the old onion key, so the address will change: {e:#}")),
-            }
-            let dirs = NodeDirs { pt_state: data_dir.join("pt_state"), arti: Some(arti_dir) };
-            let node = Arc::new(TorMeshNode::new(&wanted, dirs).await.map_err(|e| format!("{e:#}"))?);
-            if let Some(mut rx) = node.take_receiver() {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    while let Some(payload) = rx.recv().await {
-                        // Still encrypted: the frontend decrypts it with its private key.
-                        let _ = app.emit("mesh-message-received", payload);
-                    }
-                });
-            }
-            *state.tor_node.lock().await = Some(node.clone());
-            node
-        }
+        _ => 0,
     };
 
-    if !node.is_bootstrapped() {
-        tor_log(app, "INFO", format!("Connecting to Tor via {}: downloading the network consensus", node.status().via));
-    }
-    // Bridges are the last resort, so we never give up on them: we keep waiting (showing why
-    // Arti is stuck) until it connects or the user picks other settings.
-    let stall = (wanted.is_empty() && auto_fallback).then_some(DIRECT_STALL);
-    match node.bootstrap(stall, bootstrap_monitor(app, state, generation)).await {
-        Ok(()) => {}
-        Err(BootstrapError::Stalled(why)) => {
-            tor_log(app, "WARN", format!("Direct connection to Tor looks blocked ({why}). Switching to built-in Snowflake bridges."));
-            node.set_bridges(&snowflake()).await.map_err(|e| format!("Snowflake fallback failed: {e:#}"))?;
-            state.snowflake_fallback.store(true, Ordering::SeqCst);
-            node.bootstrap(None, bootstrap_monitor(app, state, generation)).await.map_err(|e| e.to_string())?;
+    let policy = (methods.len() > 1).then_some(ASSIST_STALL);
+    let mut failures_in_a_row = 0;
+    let node = loop {
+        let method = &methods[index % methods.len()];
+        let next_label = methods[(index + 1) % methods.len()].label();
+        let lines = match method {
+            Method::Lines(_, lines) => Ok(lines.clone()),
+            Method::MoatWebtunnel => moat_via_meek(&pt_state)
+                .await
+                .map(|json| moat_lines(&json, Some("webtunnel"), None))
+                .and_then(|l| if l.is_empty() { Err("the service returned no webtunnel bridges".into()) } else { Ok(l) }),
+        };
+        // Set the node up for this method (creating it the first time).
+        let setup = match lines {
+            Err(e) => Err(e),
+            Ok(lines) => {
+                // Bind first: a lock guard in the match scrutinee would live through create_node,
+                // which takes the same lock.
+                let current = state.tor_node.lock().await.clone();
+                match current {
+                    Some(node) => node.set_bridges(&lines).await.map(|_| node).map_err(|e| format!("{e:#}")),
+                    None => create_node(&lines, &data_dir, app).await,
+                }
+            }
+        };
+        let node = match setup {
+            Ok(node) => node,
+            Err(e) => {
+                failures_in_a_row += 1;
+                if failures_in_a_row >= methods.len() {
+                    return Err(e);
+                }
+                tor_log(app, "WARN", format!("Could not use {}: {e}. Trying {next_label}.", method.label()));
+                index += 1;
+                continue;
+            }
+        };
+        failures_in_a_row = 0;
+        if !node.is_bootstrapped() {
+            tor_log(app, "INFO", format!("Connecting to Tor via {}: downloading the network consensus", method.label()));
         }
-        Err(e) => return Err(e.to_string()),
-    }
+        match node.bootstrap(policy, bootstrap_monitor(app, state, generation)).await {
+            Ok(()) => break node,
+            Err(BootstrapError::Stalled(why)) => {
+                tor_log(app, "WARN", format!("{} could not get the consensus ({why}). Trying {next_label}.", method.label()));
+                index += 1;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
 
     let status = node.status();
     let relays = status.relays.map(|n| format!("{n} relays")).unwrap_or_else(|| "relays".into());
@@ -299,6 +373,33 @@ async fn start_tor_node_inner(
 
     let addr = node.start_hidden_service().await.map_err(|e| format!("{e:#}"))?;
     Ok(addr)
+}
+
+/// Create the Tor node with `lines` (empty = direct) and register it in the app state.
+async fn create_node(lines: &[String], data_dir: &Path, app: &AppHandle) -> Result<Arc<TorMeshNode>, String> {
+    // Hermes keeps its own Tor directory. Arti's shared default one can be locked by another
+    // Arti program (or a second Hermes), which leaves this client unable to download the
+    // consensus at all. The onion key is copied over so the address stays the same.
+    let arti_dir = data_dir.join("arti");
+    match migrate_onion_key(&arti_dir) {
+        Ok(true) => tor_log(app, "INFO", "Moved the onion service key into Hermes' own Tor folder; the address is unchanged"),
+        Ok(false) => {}
+        Err(e) => tor_log(app, "WARN", format!("Could not carry over the old onion key, so the address will change: {e:#}")),
+    }
+    let dirs = NodeDirs { pt_state: data_dir.join("pt_state"), arti: Some(arti_dir) };
+    let node = Arc::new(TorMeshNode::new(lines, dirs).await.map_err(|e| format!("{e:#}"))?);
+    if let Some(mut rx) = node.take_receiver() {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Some(payload) = rx.recv().await {
+                // Still encrypted: the frontend decrypts it with its private key.
+                let _ = app.emit("mesh-message-received", payload);
+            }
+        });
+    }
+    let state = app.state::<AppState>();
+    *state.tor_node.lock().await = Some(node.clone());
+    Ok(node)
 }
 
 /// The node, if it has finished connecting to Tor.
@@ -399,31 +500,32 @@ async fn request_bridges(transport: Option<String>, source: Option<String>, app:
         })?,
     };
 
-    let mut all_bridges = Vec::new();
-    for setting in json.get("settings").and_then(|v| v.as_array()).into_iter().flatten() {
-        let Some(bridges) = setting.get("bridges") else { continue };
-        if let Some(want) = source.as_deref() {
-            if bridges.get("source").and_then(|v| v.as_str()) != Some(want) {
-                continue;
-            }
-        }
-        for s in bridges.get("bridge_strings").and_then(|v| v.as_array()).into_iter().flatten() {
-            let Some(line) = s.as_str() else { continue };
-            if let Some(t) = transport.as_deref() {
-                if line.split_whitespace().next() != Some(t) {
-                    continue;
-                }
-            }
-            all_bridges.push(line.to_string());
-        }
-    }
-
+    let all_bridges = moat_lines(&json, transport.as_deref(), source.as_deref());
     if all_bridges.is_empty() {
         return Err("The bridge service returned no matching bridges. Try the built-in bridges.".into());
     }
-    all_bridges.sort();
-    all_bridges.dedup();
     Ok(all_bridges.join("\n"))
+}
+
+/// Bridge lines from a Moat response, keeping only `transport` and `source` if given.
+fn moat_lines(json: &serde_json::Value, transport: Option<&str>, source: Option<&str>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for setting in json.get("settings").and_then(|v| v.as_array()).into_iter().flatten() {
+        let Some(bridges) = setting.get("bridges") else { continue };
+        if source.is_some() && bridges.get("source").and_then(|v| v.as_str()) != source {
+            continue;
+        }
+        for s in bridges.get("bridge_strings").and_then(|v| v.as_array()).into_iter().flatten() {
+            let Some(line) = s.as_str() else { continue };
+            if transport.is_some() && line.split_whitespace().next() != transport {
+                continue;
+            }
+            lines.push(line.to_string());
+        }
+    }
+    lines.sort();
+    lines.dedup();
+    lines
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -470,7 +572,6 @@ pub fn run() {
         tor_node: Mutex::new(None),
         tor_start: Mutex::new(()),
         start_generation: AtomicU64::new(0),
-        snowflake_fallback: AtomicBool::new(false),
     })
     .invoke_handler(tauri::generate_handler![
       create_identity,
@@ -507,6 +608,41 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn labels(methods: &[Method]) -> Vec<String> {
+        methods.iter().map(|m| m.label()).collect()
+    }
+
+    #[test]
+    fn direct_with_assist_tries_every_transport() {
+        let m = connect_methods(false, vec![], None, true).unwrap();
+        assert_eq!(labels(&m), [
+            "a direct connection",
+            "built-in snowflake bridges",
+            "webtunnel bridges from the Tor bridge service",
+            "built-in obfs4 bridges",
+        ]);
+    }
+
+    #[test]
+    fn mixed_bridge_lines_are_split_hardest_to_block_first() {
+        let lines = vec![
+            "obfs4 1.2.3.4:443 0123456789ABCDEF0123456789ABCDEF01234567 cert=x iat-mode=0".to_string(),
+            "webtunnel [2001:db8::1]:443 0123456789ABCDEF0123456789ABCDEF01234567 url=https://a/b ver=0.0.1".to_string(),
+            "Bridge obfs4 5.6.7.8:443 0123456789ABCDEF0123456789ABCDEF01234568 cert=y iat-mode=0".to_string(),
+        ];
+        let m = connect_methods(true, lines, None, true).unwrap();
+        assert_eq!(labels(&m), ["your webtunnel bridges", "your obfs4 bridges", "built-in snowflake bridges"]);
+        let Method::Lines(_, obfs4) = &m[1] else { panic!() };
+        assert_eq!(obfs4.len(), 2);
+    }
+
+    #[test]
+    fn without_assist_only_the_users_choice_is_used() {
+        let m = connect_methods(true, vec![], Some("snowflake"), false).unwrap();
+        assert_eq!(labels(&m), ["built-in snowflake bridges"]);
+        assert!(connect_methods(true, vec![" ".into()], None, false).is_err());
+    }
 
     // Needs the network and lyrebird beside the test binary or on PATH:
     //   PATH="$PWD/target/debug:$PATH" cargo test -- --ignored

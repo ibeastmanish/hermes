@@ -104,7 +104,7 @@ fn find_lyrebird() -> Result<PathBuf> {
 
 /// The transport named by a bridge line, or `None` for a plain (direct) bridge.
 /// Lines look like `obfs4 1.2.3.4:443 FINGERPRINT cert=...` or `1.2.3.4:443 FINGERPRINT`.
-fn bridge_transport(line: &str) -> Option<&str> {
+pub fn bridge_transport(line: &str) -> Option<&str> {
     let first = line.split_whitespace().next()?;
     if first.contains(':') || first.contains('.') || first.starts_with('[') {
         None
@@ -114,7 +114,7 @@ fn bridge_transport(line: &str) -> Option<&str> {
 }
 
 /// Drop blank lines and the torrc-style `Bridge ` prefix that bridges.torproject.org shows.
-fn clean_bridge_lines(lines: &[String]) -> Vec<String> {
+pub fn clean_bridge_lines(lines: &[String]) -> Vec<String> {
     lines
         .iter()
         .map(|l| l.trim().trim_start_matches("Bridge ").trim().to_string())
@@ -386,16 +386,17 @@ pub enum BootstrapError {
     Failed(anyhow::Error),
 }
 
-/// When `TorMeshNode::bootstrap` should give up.
+/// When `TorMeshNode::bootstrap` should give up on the current way of connecting.
 ///
 /// Progress alone is a poor signal: on a slow link Arti's percentage can sit still for minutes
-/// while a download is moving. So the main signal is Arti itself saying it is stuck.
+/// while a download is moving. Arti saying it is stuck is better, but its verdict outlives a
+/// change of bridges (its error counts only reset on progress). So a method is judged stuck when,
+/// after `grace`, Arti reports being stuck and nothing has improved since this call began.
 #[derive(Clone, Copy, Debug)]
 pub struct StallPolicy {
-    /// Give up once Arti has reported being stuck (offline, filtered, can't make progress)
-    /// continuously for this long.
-    pub blocked_for: Duration,
-    /// Give up after this long without any progress, even if Arti doesn't report being stuck.
+    /// Never give up before this long.
+    pub grace: Duration,
+    /// Give up after this long without any progress, whatever Arti reports.
     pub no_progress_for: Duration,
 }
 
@@ -487,6 +488,11 @@ impl TorMeshNode {
         Ok(true)
     }
 
+    /// The bridge lines in use (empty when connecting directly).
+    pub fn current_bridges(&self) -> Vec<String> {
+        self.route.lock().unwrap().bridges.clone()
+    }
+
     pub fn is_bootstrapped(&self) -> bool {
         self.bootstrapped.load(Ordering::SeqCst)
     }
@@ -507,9 +513,10 @@ impl TorMeshNode {
         let client = self.client.clone();
         let mut task = tokio::spawn(async move { client.bootstrap().await });
 
-        let mut best = -1.0f32;
+        let started = Instant::now();
+        let start_frac = self.client.bootstrap_status().as_frac();
+        let mut best = start_frac;
         let mut last_progress = Instant::now();
-        let mut blocked_since: Option<Instant> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         loop {
             tokio::select! {
@@ -534,14 +541,12 @@ impl TorMeshNode {
                     if on_progress(&status).is_break() {
                         return Err(BootstrapError::Cancelled);
                     }
-                    blocked_since = match (&status.blocked, blocked_since) {
-                        (None, _) => None,
-                        (Some(_), None) => Some(Instant::now()),
-                        (Some(_), since) => since,
-                    };
                     if let Some(policy) = stall {
-                        let blocked_too_long = blocked_since.is_some_and(|t| t.elapsed() >= policy.blocked_for);
-                        if blocked_too_long || last_progress.elapsed() >= policy.no_progress_for {
+                        // Connecting to a bridge or relay is worth up to 15%; only directory
+                        // progress beyond that shows the consensus is actually arriving.
+                        let improved = best > start_frac.max(0.15) + 0.005;
+                        let stuck = started.elapsed() >= policy.grace && status.blocked.is_some() && !improved;
+                        if stuck || last_progress.elapsed() >= policy.no_progress_for {
                             return Err(BootstrapError::Stalled(status.blocked.unwrap_or(status.summary)));
                         }
                     }

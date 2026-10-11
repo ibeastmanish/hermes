@@ -16,7 +16,7 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
   const [bridgeString, setBridgeString] = useState(() => readPref(PREF_KEYS.bridgeString, ''));
   const [requestedBridges, setRequestedBridges] = useState(() => readPref(PREF_KEYS.requestedBridges, ''));
   const [requestStatus, setRequestStatus] = useState('');
-  const [autoFallback, setAutoFallback] = useState(() => readPref(PREF_KEYS.autoFallback, 'true') !== 'false');
+  const [connectionAssist, setConnectionAssist] = useState(() => readPref(PREF_KEYS.connectionAssist, 'true') !== 'false');
   const [dirty, setDirty] = useState(false);
   // Any connection setting change can be applied without restarting.
   const changed = (setter) => (value) => { setter(value); setDirty(true); };
@@ -28,8 +28,8 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
     writePref(PREF_KEYS.bridgeSource, bridgeSource);
     writePref(PREF_KEYS.bridgeString, bridgeString);
     writePref(PREF_KEYS.requestedBridges, requestedBridges);
-    writePref(PREF_KEYS.autoFallback, autoFallback);
-  }, [algo, useBridges, bridgeType, bridgeSource, bridgeString, requestedBridges, autoFallback]);
+    writePref(PREF_KEYS.connectionAssist, connectionAssist);
+  }, [algo, useBridges, bridgeType, bridgeSource, bridgeString, requestedBridges, connectionAssist]);
 
   const handleRequestBridges = async () => {
     setRequestStatus('Contacting the Tor bridge service through a disguised connection (up to a minute)...');
@@ -280,14 +280,15 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
 
             <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '1rem', borderTop: '1px solid var(--panel-border)', paddingTop: '1.25rem' }}>
               <div>
-                <strong style={{ display: 'block', marginBottom: '0.25rem' }}>Switch to Snowflake automatically if Tor is blocked</strong>
+                <strong style={{ display: 'block', marginBottom: '0.25rem' }}>Connection assist (recommended)</strong>
                 <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-                  When bridges are off and Tor reports the direct connection as blocked (common on campus and
-                  workplace networks), Hermes retries through the built-in Snowflake bridges.
+                  If your chosen way of connecting can't download the Tor consensus (common on campus and workplace
+                  networks that let the handshake through, then drop the traffic), Hermes tries the others in turn:
+                  your bridges by type, then Snowflake, webtunnel and obfs4. Each gets at least two minutes.
                 </span>
               </div>
               <label style={{ display: 'flex', alignItems: 'center', cursor: 'pointer' }}>
-                <input type="checkbox" checked={autoFallback} onChange={e => changed(setAutoFallback)(e.target.checked)} style={toggleStyle} />
+                <input type="checkbox" checked={connectionAssist} onChange={e => changed(setConnectionAssist)(e.target.checked)} style={toggleStyle} />
               </label>
             </div>
 
@@ -301,7 +302,7 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
                 {dirty
                   ? 'Connection settings changed. Apply them to reconnect now.'
                   : torPhase === 'starting'
-                    ? 'Connecting now. Applying restarts the attempt with these settings.'
+                    ? 'Still connecting? Press it to switch to the next way of connecting now.'
                     : 'Changes apply to new Tor circuits; existing ones are kept.'}
               </span>
             </div>

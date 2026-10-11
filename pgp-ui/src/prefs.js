@@ -8,7 +8,9 @@ export const PREF_KEYS = {
   bridgeSource: 'hermes_bridge_source',// 'builtin' | 'request' | 'provide'
   bridgeString: 'hermes_bridge_string',// user-provided bridge lines
   requestedBridges: 'hermes_requested_bridges', // lines fetched via "Request a New Bridge"
-  autoFallback: 'hermes_auto_fallback',// 'true' | 'false': switch to Snowflake if Tor is blocked
+  // 'true' | 'false': if a way of connecting can't reach Tor, try the next. A new key, so the
+  // older "switch to Snowflake" setting (which did less) doesn't carry over.
+  connectionAssist: 'hermes_connection_assist',
 };
 
 export const BUILTIN_BRIDGE_TYPES = ['obfs4', 'snowflake'];
@@ -39,8 +41,8 @@ export const builtinBridgeType = () => {
 // Arguments for the start_tor_node command, from the bridge settings.
 export function torStartOptions() {
   const useBridges = readPref(PREF_KEYS.useBridges, 'false') === 'true';
-  const autoFallback = readPref(PREF_KEYS.autoFallback, 'true') !== 'false';
-  const options = { useBridges, bridgeLines: [], builtin: null, autoFallback };
+  const connectionAssist = readPref(PREF_KEYS.connectionAssist, 'true') !== 'false';
+  const options = { useBridges, bridgeLines: [], builtin: null, connectionAssist };
   if (!useBridges) return options;
 
   const source = readPref(PREF_KEYS.bridgeSource, 'builtin');
