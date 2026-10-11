@@ -43,3 +43,5 @@ opt-level = 2
 # See patches/tor-dirclient/HERMES-PATCH.txt.
 [patch.crates-io]
 tor-dirclient = { path = "../../patches/tor-dirclient" }
+# Retries bridges after all were marked down. See patches/tor-guardmgr/HERMES-PATCH.txt.
+tor-guardmgr = { path = "../../patches/tor-guardmgr" }

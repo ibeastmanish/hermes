@@ -184,14 +184,15 @@ function App() {
 
   // Start Tor (or re-apply changed bridge settings). Safe to call again, even while connecting:
   // the backend keeps one node, and a newer call replaces an older one that is still waiting.
-  const startTor = useCallback(async () => {
+  // `nextMethod`: the user asked to reconnect, so if Tor is still stuck, try another way in.
+  const startTor = useCallback(async (nextMethod = false) => {
     const attempt = ++torAttempt.current;
     torStartedAt.current = Date.now();
     setTorElapsed(0);
     setTorPhase('starting');
     setTorError('');
     try {
-      const address = await invoke('start_tor_node', torStartOptions());
+      const address = await invoke('start_tor_node', { ...torStartOptions(), nextMethod: nextMethod === true });
       if (attempt !== torAttempt.current) return;
       setOnionAddress(address);
       setTorPhase('online');
@@ -206,6 +207,9 @@ function App() {
       showNotification('Tor connection failed: ' + msg, 'error');
     }
   }, [addLog, showNotification]);
+
+  // For Retry / Reconnect / Apply buttons: if Tor is still stuck, move on to another way in.
+  const reconnectTor = useCallback(() => startTor(true), [startTor]);
 
   // Connect as soon as the app opens, so the node is online before the chat tab is visited.
   const torStarted = useRef(false);
@@ -392,7 +396,7 @@ function App() {
             <p style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', lineHeight: 1.4, overflowWrap: 'anywhere' }}>{torDetail}</p>
           )}
           {(torPhase === 'error' || tor?.blocked) && (
-            <button onClick={startTor} style={{ background: 'transparent', border: '1px solid var(--accent)', color: 'var(--accent-ink)', fontSize: '0.75rem', padding: '4px 8px', borderRadius: '4px' }}>
+            <button onClick={reconnectTor} style={{ background: 'transparent', border: '1px solid var(--accent)', color: 'var(--accent-ink)', fontSize: '0.75rem', padding: '4px 8px', borderRadius: '4px' }}>
               <RefreshCw size={12}/> {torPhase === 'error' ? 'Retry Tor' : 'Reconnect'}
             </button>
           )}
@@ -577,7 +581,7 @@ function App() {
                 tor={tor}
                 torPhase={torPhase}
                 torError={torError}
-                onRetryTor={startTor}
+                onRetryTor={reconnectTor}
                 onCopyPublicKey={copyPublicKey}
               />
             </div>
@@ -591,7 +595,7 @@ function App() {
           </div>
 
           <div style={{ display: activeTab === 'settings' ? 'block' : 'none' }}>
-            <Settings keepAlive={keepAlive} setKeepAlive={setKeepAlive} theme={theme} setTheme={setTheme} onReconnectTor={startTor} torPhase={torPhase} />
+            <Settings keepAlive={keepAlive} setKeepAlive={setKeepAlive} theme={theme} setTheme={setTheme} onReconnectTor={reconnectTor} torPhase={torPhase} />
           </div>
 
           <div style={{ textAlign: 'center', color: 'var(--text-secondary)', fontSize: '0.8rem', marginTop: 'auto', paddingBottom: '1rem' }}>

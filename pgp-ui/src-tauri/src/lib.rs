@@ -270,7 +270,8 @@ fn not_started() -> String {
 /// the user changes bridge settings) makes a waiting call return an error at once.
 ///
 /// `builtin` picks a bridge set shipped with Hermes ("obfs4" or "snowflake") instead of
-/// `bridge_lines`. With `connection_assist`, a way of connecting that cannot get the consensus
+/// `bridge_lines`. `next_method` is set when the user presses Apply/Reconnect: if still stuck on
+/// one of these methods, skip to the next instead of waiting on it again. With `connection_assist`, a way of connecting that cannot get the consensus
 /// is replaced by the next (Snowflake, webtunnel, obfs4), as Tor Browser's Connection Assist
 /// does; university and national firewalls often let a bridge handshake through and then
 /// silently drop its traffic.
@@ -280,12 +281,16 @@ async fn start_tor_node(
     bridge_lines: Vec<String>,
     builtin: Option<String>,
     connection_assist: Option<bool>,
+    next_method: Option<bool>,
     state: tauri::State<'_, AppState>,
     app: AppHandle,
 ) -> Result<String, String> {
-    let result = start_tor_node_inner(use_bridges, bridge_lines, builtin, connection_assist.unwrap_or(true), &state, &app).await;
-    if let Err(e) = &result {
-        log::error!(target: "hermes::tor", "start_tor_node failed: {e}");
+    let assist = connection_assist.unwrap_or(true);
+    let result = start_tor_node_inner(use_bridges, bridge_lines, builtin, assist, next_method.unwrap_or(false), &state, &app).await;
+    match &result {
+        Err(e) if *e == BootstrapError::Cancelled.to_string() => log::info!(target: "hermes::tor", "start_tor_node: {e}"),
+        Err(e) => log::error!(target: "hermes::tor", "start_tor_node failed: {e}"),
+        Ok(_) => {}
     }
     result
 }
@@ -295,10 +300,11 @@ async fn start_tor_node_inner(
     bridge_lines: Vec<String>,
     builtin: Option<String>,
     assist: bool,
+    next_method: bool,
     state: &AppState,
     app: &AppHandle,
 ) -> Result<String, String> {
-    log::info!(target: "hermes::tor", "start_tor_node: bridges={use_bridges} builtin={builtin:?} lines={} assist={assist}", bridge_lines.len());
+    log::info!(target: "hermes::tor", "start_tor_node: bridges={use_bridges} builtin={builtin:?} lines={} assist={assist} next={next_method}", bridge_lines.len());
     let generation = state.start_generation.fetch_add(1, Ordering::SeqCst) + 1;
     let _starting = state.tor_start.lock().await;
     if state.start_generation.load(Ordering::SeqCst) != generation {
@@ -314,12 +320,14 @@ async fn start_tor_node_inner(
     let mut index = match (&existing, &in_use) {
         // Already online (circuits work) on one of these methods: keep it.
         (Some(node), Some(lines)) if node.is_usable() && position(lines).is_some() => position(lines).unwrap(),
-        // Still stuck on one of these methods: pressing Reconnect again means "try something else".
-        (Some(_), Some(lines)) if position(lines).is_some() && methods.len() > 1 => {
+        // Still stuck on one of these methods and the user pressed Reconnect: try something else.
+        (Some(_), Some(lines)) if next_method && position(lines).is_some() && methods.len() > 1 => {
             let next = (position(lines).unwrap() + 1) % methods.len();
             tor_log(app, "INFO", format!("Reconnecting: trying {} instead", methods[next].label()));
             next
         }
+        // Still connecting on one of these methods (e.g. the window reloaded): carry on with it.
+        (Some(_), Some(lines)) if position(lines).is_some() => position(lines).unwrap(),
         _ => 0,
     };
 

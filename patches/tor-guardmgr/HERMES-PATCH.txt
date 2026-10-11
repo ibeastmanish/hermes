@@ -1,0 +1,9 @@
+tor-guardmgr 0.47.0 from crates.io, patched for Hermes (see "Hermes patch" in src/lib.rs).
+
+Upstream never makes guards retriable once all of them are marked down, and those marks are
+saved across restarts with growing retry delays. A client whose bridges failed during a bad
+spell stayed locked out ("Rejected 9/9 as down") after some recovered: no circuits and no
+consensus refreshes. The patch retries all guards when every one is down, at most once a minute.
+
+Used through [patch.crates-io] in aura/Cargo.toml and pgp-ui/src-tauri/Cargo.toml.
+When upgrading Arti, re-copy the matching tor-guardmgr version and re-apply the patch.

@@ -69,7 +69,22 @@ async fn main() -> anyhow::Result<()> {
         let err = node.check_circuits(Duration::from_secs(40)).await.expect_err("bridge is gone");
         let s = node.status();
         println!("after the bridge died: check failed ({err:#}); ready={} blocked={:?}", s.ready, s.blocked);
-        return Ok(());
+        // Keep using Tor while the bridge is gone so every guard gets marked down.
+        while std::path::Path::new(&kill).exists() {
+            let _ = node.check_circuits(Duration::from_secs(10)).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let back = Instant::now();
+        loop {
+            if node.check_circuits(Duration::from_secs(30)).await.is_ok() {
+                println!("recovered {:.0}s after the bridge came back", back.elapsed().as_secs_f32());
+                return Ok(());
+            }
+            if back.elapsed() > Duration::from_secs(600) {
+                anyhow::bail!("no recovery within 10 minutes of the bridge coming back");
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
     }
     let addr = node.start_hidden_service().await?;
     let mut rx = node.take_receiver().unwrap();
