@@ -4,6 +4,7 @@ use arti_client::config::{BridgeConfigBuilder, CfgPath, PtTransportName, Reconfi
 use arti_client::{TorClient, TorClientConfig};
 use futures::StreamExt;
 use std::net::SocketAddr;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -275,19 +276,134 @@ async fn prepare_route(bridges: Vec<String>, dirs: &NodeDirs) -> Result<(TorClie
     Ok((builder.build()?, Route { bridges, _pt: pt }))
 }
 
+/// Copy our onion service key from Arti's shared default directory into `arti_dir`, so moving
+/// Hermes to its own directory keeps the same onion address. Returns true if a key was copied.
+pub fn migrate_onion_key(arti_dir: &Path) -> Result<bool> {
+    let resolver = tor_config_path::arti_client_base_resolver();
+    let old = CfgPath::new("${ARTI_LOCAL_DATA}/keystore/hss/hermes".to_string()).path(&resolver)?;
+    migrate_onion_key_from(&old, arti_dir)
+}
+
+fn migrate_onion_key_from(old: &Path, arti_dir: &Path) -> Result<bool> {
+    let state = arti_dir.join("state");
+    let new = state.join("keystore").join("hss").join("hermes");
+    let copied = if new.exists() || !old.join("ks_hs_id.ed25519_expanded_private").is_file() {
+        false
+    } else {
+        copy_dir(old, &new).with_context(|| format!("Could not copy the onion key from {}", old.display()))?;
+        true
+    };
+    // Arti refuses a state directory that others can read. Also repairs folders that an earlier
+    // version of this function created with default permissions.
+    restrict_dirs(&state)?;
+    Ok(copied)
+}
+
+/// Create `dir` and any missing parents readable by the owner only.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Make every directory under (and including) `dir` owner-only. A no-op on Windows, where
+/// Arti does not check permissions.
+fn restrict_dirs(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !dir.is_dir() {
+            return Ok(());
+        }
+        let mode = std::fs::metadata(dir)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode & 0o700))?;
+        }
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                restrict_dirs(&entry.path())?;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    create_private_dir(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+/// SOCKS arguments for Tor Project's Moat bridge service over meek, the domain-fronted tunnel
+/// Tor Browser uses to fetch bridges where bridges.torproject.org is blocked. A network
+/// observer only sees HTTPS to the CDN front (from Tor Browser's moat settings).
+pub const MOAT_MEEK_ARGS: &str = "url=https://1723079976.rsc.cdn77.org;front=www.phpmyadmin.net";
+
+/// A running meek_lite transport. Requests sent through `socks_addr` with `MOAT_MEEK_ARGS` as the
+/// SOCKS username (and a NUL password) reach bridges.torproject.org. Dropping it stops lyrebird.
+pub struct MoatTunnel {
+    _pt: PtProcess,
+    pub socks_addr: SocketAddr,
+}
+
+impl MoatTunnel {
+    pub async fn open(pt_state_dir: &Path) -> Result<Self> {
+        let pt = launch_lyrebird(&["meek_lite".to_string()], pt_state_dir).await?;
+        let socks_addr = pt
+            .methods
+            .iter()
+            .find(|(name, _)| name == "meek_lite")
+            .map(|(_, addr)| *addr)
+            .context("lyrebird did not open a meek_lite port")?;
+        Ok(Self { _pt: pt, socks_addr })
+    }
+}
+
 /// Why `TorMeshNode::bootstrap` gave up.
 #[derive(Debug)]
 pub enum BootstrapError {
-    /// No progress for the allowed time; carries Arti's own description of where it is stuck.
+    /// Stuck for longer than the `StallPolicy` allows; carries Arti's own description of why.
     /// Arti keeps trying in the background, so a later `bootstrap` call can still succeed.
     Stalled(String),
+    /// The progress callback asked to stop waiting (Arti keeps trying in the background).
+    Cancelled,
     Failed(anyhow::Error),
+}
+
+/// When `TorMeshNode::bootstrap` should give up.
+///
+/// Progress alone is a poor signal: on a slow link Arti's percentage can sit still for minutes
+/// while a download is moving. So the main signal is Arti itself saying it is stuck.
+#[derive(Clone, Copy, Debug)]
+pub struct StallPolicy {
+    /// Give up once Arti has reported being stuck (offline, filtered, can't make progress)
+    /// continuously for this long.
+    pub blocked_for: Duration,
+    /// Give up after this long without any progress, even if Arti doesn't report being stuck.
+    pub no_progress_for: Duration,
 }
 
 impl std::fmt::Display for BootstrapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Stalled(why) => write!(f, "Tor bootstrap made no progress ({why})"),
+            Self::Cancelled => write!(f, "Stopped waiting for Tor: superseded by newer connection settings"),
             Self::Failed(e) => write!(f, "Tor bootstrap failed: {e:#}"),
         }
     }
@@ -376,12 +492,12 @@ impl TorMeshNode {
     }
 
     /// Connect to the Tor network: download the consensus and enough relay descriptors to build
-    /// circuits. `on_progress` is called about twice a second. Gives up with
-    /// `BootstrapError::Stalled` if progress stops for `stall_after`.
+    /// circuits. `on_progress` is called about twice a second and can return `Break` to stop
+    /// waiting. With a `StallPolicy`, gives up when stuck; without one, waits until done.
     pub async fn bootstrap(
         &self,
-        stall_after: Duration,
-        mut on_progress: impl FnMut(&TorStatus),
+        stall: Option<StallPolicy>,
+        mut on_progress: impl FnMut(&TorStatus) -> ControlFlow<()>,
     ) -> std::result::Result<(), BootstrapError> {
         if self.is_bootstrapped() {
             return Ok(());
@@ -393,6 +509,7 @@ impl TorMeshNode {
 
         let mut best = -1.0f32;
         let mut last_progress = Instant::now();
+        let mut blocked_since: Option<Instant> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         loop {
             tokio::select! {
@@ -400,7 +517,7 @@ impl TorMeshNode {
                     return match res {
                         Ok(Ok(())) => {
                             self.bootstrapped.store(true, Ordering::SeqCst);
-                            on_progress(&self.status());
+                            let _ = on_progress(&self.status());
                             Ok(())
                         }
                         Ok(Err(e)) => Err(BootstrapError::Failed(e.into())),
@@ -414,9 +531,19 @@ impl TorMeshNode {
                         last_progress = Instant::now();
                     }
                     let status = self.status();
-                    on_progress(&status);
-                    if last_progress.elapsed() >= stall_after {
-                        return Err(BootstrapError::Stalled(status.blocked.unwrap_or(status.summary)));
+                    if on_progress(&status).is_break() {
+                        return Err(BootstrapError::Cancelled);
+                    }
+                    blocked_since = match (&status.blocked, blocked_since) {
+                        (None, _) => None,
+                        (Some(_), None) => Some(Instant::now()),
+                        (Some(_), since) => since,
+                    };
+                    if let Some(policy) = stall {
+                        let blocked_too_long = blocked_since.is_some_and(|t| t.elapsed() >= policy.blocked_for);
+                        if blocked_too_long || last_progress.elapsed() >= policy.no_progress_for {
+                            return Err(BootstrapError::Stalled(status.blocked.unwrap_or(status.summary)));
+                        }
                     }
                 }
             }
@@ -609,6 +736,30 @@ mod tests {
     fn bridge_prefix_and_blank_lines_are_cleaned() {
         let lines = vec!["  Bridge obfs4 1.2.3.4:443 X  ".to_string(), "   ".to_string()];
         assert_eq!(clean_bridge_lines(&lines), vec!["obfs4 1.2.3.4:443 X".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrated_key_dirs_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("hermes-migrate-test-{}", std::process::id()));
+        let old = base.join("old");
+        std::fs::create_dir_all(old.join("ipts")).unwrap();
+        std::fs::write(old.join("ks_hs_id.ed25519_expanded_private"), b"key").unwrap();
+        let arti = base.join("arti");
+        // A state dir left with default permissions (as the first version of this code did).
+        std::fs::create_dir_all(arti.join("state")).unwrap();
+        std::fs::set_permissions(arti.join("state"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(migrate_onion_key_from(&old, &arti).unwrap());
+        let key_dir = arti.join("state/keystore/hss/hermes");
+        assert_eq!(std::fs::read(key_dir.join("ks_hs_id.ed25519_expanded_private")).unwrap(), b"key");
+        for dir in ["state", "state/keystore", "state/keystore/hss", "state/keystore/hss/hermes", "state/keystore/hss/hermes/ipts"] {
+            let mode = std::fs::metadata(arti.join(dir)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{dir}");
+        }
+        assert!(!migrate_onion_key_from(&old, &arti).unwrap(), "second run copies nothing");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

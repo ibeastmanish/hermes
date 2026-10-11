@@ -32,7 +32,7 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
   }, [algo, useBridges, bridgeType, bridgeSource, bridgeString, requestedBridges, autoFallback]);
 
   const handleRequestBridges = async () => {
-    setRequestStatus('Contacting bridges.torproject.org...');
+    setRequestStatus('Contacting the Tor bridge service through a disguised connection (up to a minute)...');
     try {
       // "bridgedb" bridges are handed out a few at a time, so they are less likely to be blocked
       // than the public built-in ones.
@@ -282,8 +282,8 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
               <div>
                 <strong style={{ display: 'block', marginBottom: '0.25rem' }}>Switch to Snowflake automatically if Tor is blocked</strong>
                 <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-                  When bridges are off and a direct connection makes no progress for 45 seconds (common on campus
-                  and workplace networks), Hermes retries through the built-in Snowflake bridges.
+                  When bridges are off and Tor reports the direct connection as blocked (common on campus and
+                  workplace networks), Hermes retries through the built-in Snowflake bridges.
                 </span>
               </div>
               <label style={{ display: 'flex', alignItems: 'center', cursor: 'pointer' }}>
@@ -294,12 +294,15 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginTop: '1.25rem' }}>
               <button
                 onClick={() => { setDirty(false); onReconnectTor(); }}
-                disabled={torPhase === 'starting'}
-                style={{ padding: '8px 16px', fontSize: '0.85rem', opacity: torPhase === 'starting' ? 0.6 : 1 }}>
-                <RefreshCw size={14}/> {torPhase === 'starting' ? 'Connecting...' : 'Apply & Reconnect'}
+                style={{ padding: '8px 16px', fontSize: '0.85rem' }}>
+                <RefreshCw size={14}/> Apply & Reconnect
               </button>
               <span style={{ fontSize: '0.75rem', color: dirty ? 'var(--warn)' : 'var(--text-secondary)' }}>
-                {dirty ? 'Connection settings changed. Apply them to reconnect now.' : 'Changes apply to new Tor circuits; existing ones are kept.'}
+                {dirty
+                  ? 'Connection settings changed. Apply them to reconnect now.'
+                  : torPhase === 'starting'
+                    ? 'Connecting now. Applying restarts the attempt with these settings.'
+                    : 'Changes apply to new Tor circuits; existing ones are kept.'}
               </span>
             </div>
 

@@ -26,11 +26,20 @@ tauri = { version = "2.9.5", features = [] }
 tauri-plugin-log = "2"
 aura = { path = "../../aura" }
 tokio = { version = "1.53.2", features = ["sync"] }
-reqwest = { version = "0.12", features = ["json"] }
+# socks: reach Tor Project's bridge service through a local meek tunnel.
+reqwest = { version = "0.12", features = ["json", "socks"] }
 anyhow = "1.0"
+tauri-plugin-single-instance = "2"
+# Arti logs with `tracing`; the "log" feature forwards those events to the log plugin.
+tracing = { version = "0.1", features = ["log"] }
 
 # Arti checks the consensus signatures and builds circuits with heavy crypto. Unoptimized, that
 # makes connecting to Tor under `tauri dev` take minutes on a slow laptop, so dependencies are
 # always built optimized (our own code still compiles quickly in debug mode).
 [profile.dev.package."*"]
 opt-level = 2
+
+# Arti gives a whole consensus download 10 seconds, which slow networks cannot meet.
+# See patches/tor-dirclient/HERMES-PATCH.txt.
+[patch.crates-io]
+tor-dirclient = { path = "../../patches/tor-dirclient" }

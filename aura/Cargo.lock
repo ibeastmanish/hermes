@@ -373,6 +373,7 @@ dependencies = [
  "serde",
  "tokio",
  "tor-cell",
+ "tor-config-path",
  "tor-hsservice",
  "tor-netdir",
  "tor-rtcompat",
@@ -4626,8 +4627,6 @@ dependencies = [
 [[package]]
 name = "tor-dirclient"
 version = "0.47.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f942f4ebaf2ac5275e48d02d77abe1616ce2e8854f032a1b0698ede0566dddfc"
 dependencies = [
  "async-compression",
  "base64ct",

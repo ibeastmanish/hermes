@@ -131,12 +131,16 @@ function App() {
   const [torPhase, setTorPhase] = useState('starting');
   const [torError, setTorError] = useState('');
   const [onionAddress, setOnionAddress] = useState('');
+  const [torElapsed, setTorElapsed] = useState(0);
+  const torStartedAt = useRef(0);
+  const torAttempt = useRef(0);
 
   // Poll the node: bootstrap progress, consensus size, onion-service state. No network traffic.
   useEffect(() => {
     const fetchTelemetry = async () => {
       try {
         setTor(await invoke('get_telemetry'));
+        setTorElapsed(Math.round((Date.now() - torStartedAt.current) / 1000));
       } catch (err) {
         console.error('Telemetry error:', err);
       }
@@ -148,13 +152,26 @@ function App() {
 
   // Connection milestones and problems reported by the Tor engine go to the System Logs.
   useEffect(() => {
-    let unlisten;
     let cancelled = false;
-    listen('tor-log', (event) => {
+    const unlistens = [];
+    const subscribe = (event, handler) => listen(event, handler)
+      .then(fn => { if (cancelled) fn(); else unlistens.push(fn); });
+    subscribe('tor-log', (event) => {
       const { level, message } = event.payload || {};
       addLog(level || 'INFO', 'NETWORK', message || '');
-    }).then(fn => { if (cancelled) fn(); else unlisten = fn; });
-    return () => { cancelled = true; if (unlisten) unlisten(); };
+    });
+    // Warnings from the Tor client itself (forwarded by the log plugin; 4 = warn, 5 = error).
+    // Arti can repeat one warning many times a second, so each message shows at most once a minute.
+    const lastShown = new Map();
+    subscribe('log://log', (event) => {
+      const { level, message } = event.payload || {};
+      if (!(level >= 4) || !message) return;
+      const now = Date.now();
+      if (now - (lastShown.get(message) ?? 0) < 60_000) return;
+      lastShown.set(message, now);
+      addLog(level >= 5 ? 'ERROR' : 'WARN', 'NETWORK', `Tor: ${message}`);
+    });
+    return () => { cancelled = true; unlistens.forEach(fn => fn()); };
   }, [addLog]);
 
   // Memoized so its identity is stable: otherwise every render produces a new
@@ -165,17 +182,23 @@ function App() {
     setTimeout(() => setNotification(null), 3500);
   }, []);
 
-  // Start Tor (or re-apply changed bridge settings). Safe to call again: the backend keeps one node.
+  // Start Tor (or re-apply changed bridge settings). Safe to call again, even while connecting:
+  // the backend keeps one node, and a newer call replaces an older one that is still waiting.
   const startTor = useCallback(async () => {
+    const attempt = ++torAttempt.current;
+    torStartedAt.current = Date.now();
+    setTorElapsed(0);
     setTorPhase('starting');
     setTorError('');
     try {
       const address = await invoke('start_tor_node', torStartOptions());
+      if (attempt !== torAttempt.current) return;
       setOnionAddress(address);
       setTorPhase('online');
       addLog('SUCCESS', 'NETWORK', 'Onion service launched; peers can reach you once it is published', address);
       showNotification('Connected to Tor. Your onion address is ready.', 'success');
     } catch (e) {
+      if (attempt !== torAttempt.current) return; // replaced by a newer attempt
       const msg = e?.message ?? String(e);
       setTorPhase('error');
       setTorError(msg);
@@ -288,13 +311,16 @@ function App() {
   };
 
   const torOnline = torPhase === 'online';
+  const elapsed = torElapsed >= 60 ? `${Math.floor(torElapsed / 60)}m ${torElapsed % 60}s` : `${torElapsed}s`;
   const torLabel = torOnline
     ? `Online · onion ${(tor?.onion || 'starting').toLowerCase()}`
     : torPhase === 'error'
       ? 'Offline (connection failed)'
       : tor
-        ? (tor.blocked ? `Stuck at ${tor.percent}%` : `Connecting ${tor.percent}%`)
+        ? `${tor.blocked ? 'Stuck at' : 'Connecting'} ${tor.percent}% · ${elapsed}`
         : 'Starting Tor...';
+  // What Arti is doing right now, e.g. "directory is fetching a consensus", or why it is stuck.
+  const torDetail = torOnline ? '' : torPhase === 'error' ? torError : (tor?.blocked || tor?.summary?.replace(/^\d+%: /, '') || '');
   const torColor = torOnline ? 'var(--success)' : torPhase === 'error' ? 'var(--error)' : 'var(--text-secondary)';
 
   return (
@@ -358,9 +384,12 @@ function App() {
           <p style={{ fontSize: '0.85rem', color: 'var(--text-primary)', fontFamily: 'monospace' }}>Route: {tor?.via ?? '--'}</p>
           <p style={{ fontSize: '0.85rem', color: 'var(--text-primary)', fontFamily: 'monospace' }}>Relays: {tor?.relays ? tor.relays.toLocaleString() : '--'}</p>
           <p style={{ fontSize: '0.85rem', color: 'var(--text-primary)', fontFamily: 'monospace' }}>Peer RTT: {tor?.peer_rtt_ms ? `${tor.peer_rtt_ms}ms` : '--'}</p>
-          {torPhase === 'error' && (
+          {torDetail && (
+            <p style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', lineHeight: 1.4, overflowWrap: 'anywhere' }}>{torDetail}</p>
+          )}
+          {(torPhase === 'error' || tor?.blocked) && (
             <button onClick={startTor} style={{ background: 'transparent', border: '1px solid var(--accent)', color: 'var(--accent-ink)', fontSize: '0.75rem', padding: '4px 8px', borderRadius: '4px' }}>
-              <RefreshCw size={12}/> Retry Tor
+              <RefreshCw size={12}/> {torPhase === 'error' ? 'Retry Tor' : 'Reconnect'}
             </button>
           )}
         </div>

@@ -1,0 +1,9 @@
+tor-dirclient 0.47.0 from crates.io, patched for Hermes (see "Hermes patch" in src/lib.rs).
+
+Upstream gives a directory download 10 seconds in total, so on links slower than ~100 KB/s
+the consensus never finishes and Tor bootstrap stays at "fetching a consensus" forever.
+The patch makes that an idle timeout (30s without data, 15 min cap) and lengthens the
+stream-open (5s -> 20s) and header (10s -> 30s) timeouts.
+
+Used through [patch.crates-io] in aura/Cargo.toml and pgp-ui/src-tauri/Cargo.toml.
+When upgrading Arti, re-copy the matching tor-dirclient version and re-apply the patch.

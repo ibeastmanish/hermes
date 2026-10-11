@@ -3,32 +3,44 @@
 //!
 //!   cargo run --release --example tor_check -- direct
 //!   cargo run --release --example tor_check -- snowflake   # or obfs4; needs lyrebird on PATH
-use aura::mesh_engine::{NodeDirs, TorMeshNode, builtin_bridges};
+use aura::mesh_engine::{NodeDirs, StallPolicy, TorMeshNode, builtin_bridges};
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "direct".into());
     let fallback = mode == "fallback";
-    let bridges = if mode == "direct" || fallback { vec![] } else { builtin_bridges(&mode).expect("direct, fallback, obfs4 or snowflake") };
-    let base = std::env::temp_dir().join(format!("hermes-tor-check-{mode}"));
+    let bridges = match mode.as_str() {
+        "direct" | "fallback" => vec![],
+        // An unreachable plain bridge: the client never gets anywhere (used to hold the state lock).
+        "dead" => vec!["192.0.2.1:9 0123456789ABCDEF0123456789ABCDEF01234567".to_string()],
+        // A bridge line from HERMES_CHECK_BRIDGE (e.g. one behind a throttling proxy).
+        "line" => vec![std::env::var("HERMES_CHECK_BRIDGE").expect("set HERMES_CHECK_BRIDGE")],
+        _ => builtin_bridges(&mode).expect("direct, fallback, dead, obfs4 or snowflake"),
+    };
+    // HERMES_CHECK_DIR lets two runs share Arti directories (to test the state lock).
+    let base = std::env::var_os("HERMES_CHECK_DIR").map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("hermes-tor-check-{mode}")));
     let dirs = NodeDirs { pt_state: base.join("pt"), arti: Some(base.join("arti")) };
 
     let started = Instant::now();
     let node = TorMeshNode::new(&bridges, dirs).await?;
     if fallback {
         // What the app does when a direct connection stalls: switch the running client to Snowflake.
-        let err = node.bootstrap(Duration::from_secs(1), |_| {}).await.expect_err("should stall");
+        let quick = StallPolicy { blocked_for: Duration::from_secs(1), no_progress_for: Duration::from_secs(1) };
+        let err = node.bootstrap(Some(quick), |_| ControlFlow::Continue(())).await.expect_err("should stall");
         println!("direct start gave up: {err}");
         node.set_bridges(&builtin_bridges("snowflake").unwrap()).await?;
     }
     let mut last = String::new();
-    node.bootstrap(Duration::from_secs(180), |s| {
+    node.bootstrap(None, |s| {
         let line = format!("{:>3}% via {} | {}", s.percent, s.via, s.blocked.as_deref().unwrap_or(&s.summary));
         if line != last {
             println!("[{:>5.1}s] {line}", started.elapsed().as_secs_f32());
             last = line;
         }
+        ControlFlow::Continue(())
     })
     .await?;
     println!("bootstrapped in {:.1}s; consensus lists {:?} usable relays", started.elapsed().as_secs_f32(), node.status().relays);

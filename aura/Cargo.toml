@@ -19,6 +19,7 @@ safelog = "0.10"
 serde = { version = "1.0.229", features = ["derive"] }
 tokio = { version = "1.53.2", features = ["full"] }
 tor-cell = "0.47.0"
+tor-config-path = "0.47.0"
 tor-hsservice = "0.47.0"
 tor-netdir = "0.47.0"
 tor-rtcompat = "0.47.0"
@@ -32,3 +33,8 @@ windows-sys = { version = "0.61.2", features = ["Win32_System_Diagnostics_Debug"
 
 [target.'cfg(not(windows))'.dependencies]
 sequoia-openpgp = { version = "2.3.0", default-features = false, features = ["crypto-openssl"] }
+
+# Arti gives a whole consensus download 10 seconds, which slow networks cannot meet.
+# See patches/tor-dirclient/HERMES-PATCH.txt.
+[patch.crates-io]
+tor-dirclient = { path = "../patches/tor-dirclient" }
