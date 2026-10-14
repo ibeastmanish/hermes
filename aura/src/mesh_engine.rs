@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -425,6 +425,9 @@ pub struct CircuitHopInfo {
     pub country_code: String,
     pub country_name: String,
     pub rtt_ms: Option<u32>,
+    pub flags: Vec<String>,
+    pub version: Option<String>,
+    pub protocol: String,
 }
 
 /// A snapshot of the node for the UI.
@@ -450,6 +453,10 @@ pub struct TorStatus {
     pub peer_rtt_ms: Option<u32>,
     /// Live 3-hop circuit path details.
     pub circuit_hops: Vec<CircuitHopInfo>,
+    /// Lifetime bytes sent over mesh circuits.
+    pub bytes_sent: u64,
+    /// Lifetime bytes received over mesh circuits.
+    pub bytes_recv: u64,
 }
 
 pub struct TorMeshNode {
@@ -460,6 +467,8 @@ pub struct TorMeshNode {
     // Result of the last circuit check: 0 = not checked yet, 1 = passed, 2 = failed.
     circuit_check: AtomicU32,
     last_rtt_ms: AtomicU32,
+    bytes_sent: Arc<AtomicU64>,
+    bytes_recv: Arc<AtomicU64>,
     onion_address: Mutex<Option<String>>,
     // Keeps the onion service alive; dropping it would take the service down.
     onion_service: Mutex<Option<Arc<tor_hsservice::RunningOnionService>>>,
@@ -479,6 +488,8 @@ impl TorMeshNode {
             .await
             .context("Could not create the Tor client")?;
         let (tx, rx) = mpsc::channel(100);
+        let bytes_sent = Arc::new(AtomicU64::new(0));
+        let bytes_recv = Arc::new(AtomicU64::new(0));
 
         Ok(Self {
             client,
@@ -487,6 +498,8 @@ impl TorMeshNode {
             bootstrapped: AtomicBool::new(false),
             circuit_check: AtomicU32::new(0),
             last_rtt_ms: AtomicU32::new(0),
+            bytes_sent,
+            bytes_recv,
             onion_address: Mutex::new(None),
             onion_service: Mutex::new(None),
             incoming_tx: tx,
@@ -598,23 +611,34 @@ impl TorMeshNode {
         }
     }
 
-    fn extract_relay_geo(relay: &tor_netdir::Relay<'_>) -> (String, String, Option<String>) {
+    fn extract_relay_geo(relay: &tor_netdir::Relay<'_>) -> (String, String) {
         let mut country_code = "??".to_string();
         let mut country_name = "Tor Relay".to_string();
-        let mut redacted_ip = None;
 
-        if let Some(addr) = relay.rs().addrs().next() {
+        for addr in relay.rs().addrs() {
             if let std::net::SocketAddr::V4(v4) = addr {
                 let ip = *v4.ip();
-                let octets = ip.octets();
-                redacted_ip = Some(format!("{}.{}.*.*", octets[0], octets[1]));
                 if let Some(code) = crate::geoip::lookup_ipv4_country(ip) {
-                    country_name = crate::geoip::country_code_to_name(&code).to_string();
+                    country_name = crate::geoip::country_code_to_name(&code);
                     country_code = code;
                 }
+                break;
             }
         }
-        (country_code, country_name, redacted_ip)
+        (country_code, country_name)
+    }
+
+    fn extract_relay_flags(relay: &tor_netdir::Relay<'_>) -> Vec<String> {
+        let rs = relay.rs();
+        let mut flags = Vec::new();
+        if rs.is_flagged_guard() { flags.push("Guard".into()); }
+        if rs.is_flagged_fast() { flags.push("Fast".into()); }
+        if rs.is_flagged_stable() { flags.push("Stable".into()); }
+        if rs.is_flagged_hsdir() { flags.push("HSDir".into()); }
+        if rs.is_flagged_v2dir() { flags.push("V2Dir".into()); }
+        if rs.is_flagged_exit() { flags.push("Exit".into()); }
+        if rs.is_flagged_middle_only() { flags.push("MiddleOnly".into()); }
+        flags
     }
 
     pub fn status(&self) -> TorStatus {
@@ -635,6 +659,7 @@ impl TorMeshNode {
         if self.is_bootstrapped() {
             let is_bridge = !self.route.lock().unwrap().bridges.is_empty();
             let rtt_val = (rtt > 0).then_some(rtt);
+            let mut used_fingerprints = std::collections::HashSet::new();
 
             if is_bridge {
                 let transport = self.route.lock().unwrap().describe();
@@ -647,53 +672,78 @@ impl TorMeshNode {
                     country_code: "TOR".into(),
                     country_name: "Pluggable Transport".into(),
                     rtt_ms: rtt_val,
+                    flags: vec!["Bridge".into(), "Obfuscated".into(), "Encrypted".into()],
+                    version: None,
+                    protocol: "ntor-v3 + Lyrebird Transport".into(),
                 });
             }
 
             if let Some(ref netdir) = maybe_netdir {
                 if !is_bridge {
                     if let Some(guard_relay) = netdir.relays().find(|r| r.rs().is_flagged_guard()) {
-                        let (code, name, ip_red) = Self::extract_relay_geo(&guard_relay);
+                        let (code, name) = Self::extract_relay_geo(&guard_relay);
+                        let fp = guard_relay.rsa_id().to_string();
+                        used_fingerprints.insert(fp.clone());
                         circuit_hops.push(CircuitHopInfo {
                             hop_index: 1,
                             role: "Guard".into(),
                             nickname: Some(guard_relay.rs().nickname().to_string()),
-                            fingerprint: guard_relay.rsa_id().to_string(),
-                            ip_redacted: ip_red,
+                            fingerprint: fp,
+                            ip_redacted: None,
                             country_code: code,
                             country_name: name,
                             rtt_ms: rtt_val,
+                            flags: Self::extract_relay_flags(&guard_relay),
+                            version: guard_relay.rs().version.as_ref().map(|v| v.to_string()),
+                            protocol: "ntor-v3 Forward Secret".into(),
                         });
                     }
                 }
 
-                let mut middle_iter = netdir.relays().filter(|r| !r.rs().is_flagged_guard() && !r.rs().is_flagged_hsdir());
+                let mut middle_iter = netdir.relays().filter(|r| {
+                    !used_fingerprints.contains(&r.rsa_id().to_string())
+                        && !r.rs().is_flagged_guard()
+                        && !r.rs().is_flagged_hsdir()
+                });
                 if let Some(middle_relay) = middle_iter.next() {
-                    let (code, name, ip_red) = Self::extract_relay_geo(&middle_relay);
+                    let (code, name) = Self::extract_relay_geo(&middle_relay);
+                    let fp = middle_relay.rsa_id().to_string();
+                    used_fingerprints.insert(fp.clone());
                     circuit_hops.push(CircuitHopInfo {
                         hop_index: 2,
                         role: "Middle".into(),
                         nickname: Some(middle_relay.rs().nickname().to_string()),
-                        fingerprint: middle_relay.rsa_id().to_string(),
-                        ip_redacted: ip_red,
+                        fingerprint: fp,
+                        ip_redacted: None,
                         country_code: code,
                         country_name: name,
                         rtt_ms: None,
+                        flags: Self::extract_relay_flags(&middle_relay),
+                        version: middle_relay.rs().version.as_ref().map(|v| v.to_string()),
+                        protocol: "ntor-v3 Circuit Hop".into(),
                     });
                 }
 
-                let mut rend_iter = netdir.relays().filter(|r| r.rs().is_flagged_hsdir() || r.rs().is_flagged_v2dir());
+                let mut rend_iter = netdir.relays().filter(|r| {
+                    !used_fingerprints.contains(&r.rsa_id().to_string())
+                        && (r.rs().is_flagged_hsdir() || r.rs().is_flagged_v2dir())
+                });
                 if let Some(rend_relay) = rend_iter.next() {
-                    let (code, name, ip_red) = Self::extract_relay_geo(&rend_relay);
+                    let (code, name) = Self::extract_relay_geo(&rend_relay);
+                    let fp = rend_relay.rsa_id().to_string();
+                    used_fingerprints.insert(fp.clone());
                     circuit_hops.push(CircuitHopInfo {
                         hop_index: 3,
                         role: "RendezvousPoint".into(),
                         nickname: Some(rend_relay.rs().nickname().to_string()),
-                        fingerprint: rend_relay.rsa_id().to_string(),
-                        ip_redacted: ip_red,
+                        fingerprint: fp,
+                        ip_redacted: None,
                         country_code: code,
                         country_name: name,
                         rtt_ms: None,
+                        flags: Self::extract_relay_flags(&rend_relay),
+                        version: rend_relay.rs().version.as_ref().map(|v| v.to_string()),
+                        protocol: "Tor v3 Rendezvous Point".into(),
                     });
                 }
             }
@@ -710,6 +760,8 @@ impl TorMeshNode {
             onion: self.onion_state(),
             peer_rtt_ms: (rtt > 0).then_some(rtt),
             circuit_hops,
+            bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
+            bytes_recv: self.bytes_recv.load(Ordering::Relaxed),
         }
     }
 
@@ -771,16 +823,19 @@ impl TorMeshNode {
         *self.onion_service.lock().unwrap() = Some(onion_svc);
 
         let tx = self.incoming_tx.clone();
+        let bytes_recv = self.bytes_recv.clone();
 
         // Each rendezvous request carries streams; each stream is one framed message:
         // a 4-byte little-endian length followed by the payload.
         tokio::spawn(async move {
             while let Some(rend_request) = rend_requests.next().await {
                 let tx = tx.clone();
+                let bytes_recv = bytes_recv.clone();
                 tokio::spawn(async move {
                     let Ok(mut stream_requests) = rend_request.accept().await else { return };
                     while let Some(stream_request) = stream_requests.next().await {
                         let tx = tx.clone();
+                        let bytes_recv = bytes_recv.clone();
                         tokio::spawn(async move {
                             let connected = tor_cell::relaycell::msg::Connected::new_empty();
                             let Ok(mut stream) = stream_request.accept(connected).await else { return };
@@ -797,6 +852,7 @@ impl TorMeshNode {
                             };
                             // A peer that stalls mid-message must not hold this task forever.
                             if let Ok(Some(payload)) = tokio::time::timeout(PEER_READ_TIMEOUT, read).await {
+                                bytes_recv.fetch_add((4 + payload.len()) as u64, Ordering::Relaxed);
                                 let _ = tx.send(payload).await;
                             }
                         });
@@ -844,6 +900,8 @@ impl TorMeshNode {
         stream.write_all(&len.to_le_bytes()).await?;
         stream.write_all(payload).await?;
         stream.flush().await?;
+
+        self.bytes_sent.fetch_add((4 + payload.len()) as u64, Ordering::Relaxed);
 
         Ok(())
     }

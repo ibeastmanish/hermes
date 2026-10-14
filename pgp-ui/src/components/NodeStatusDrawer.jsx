@@ -1,7 +1,15 @@
 import React, { useState } from 'react';
-import { X, Shield, Cpu, RefreshCw, Lock, Radio, Server, CheckCircle2 } from 'lucide-react';
+import { X, Shield, Cpu, RefreshCw, Lock, Radio, Server, CheckCircle2, ArrowUpRight, ArrowDownLeft, Activity } from 'lucide-react';
 import CircuitVisualizer from './CircuitVisualizer';
 import { invoke } from '@tauri-apps/api/core';
+
+function formatBytes(bytes) {
+  if (!bytes || bytes === 0) return '0 B';
+  const k = 1024;
+  const sizes = ['B', 'KB', 'MB', 'GB'];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`;
+}
 
 export default function NodeStatusDrawer({ isOpen, onClose, tor, torPhase, onLockClient, showNotification }) {
   const [rebuilding, setRebuilding] = useState(false);
@@ -84,7 +92,63 @@ export default function NodeStatusDrawer({ isOpen, onClose, tor, torPhase, onLoc
             via={tor?.via}
           />
 
-          {/* Section 2: Kernel Memory Armor & Anti-Forensics */}
+          {/* Section 2: Session Data Transfer & Tor Bandwidth */}
+          <div style={{
+            background: 'var(--surface-2)',
+            borderRadius: '8px',
+            padding: '1.25rem',
+            border: '1px solid var(--panel-border)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.75rem'
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', fontWeight: 600 }}>
+                <Activity size={15} color="var(--accent)" />
+                <span>Session Data Transfer & Tor Bandwidth</span>
+              </div>
+              <div style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
+                Total: {formatBytes((tor?.bytes_sent || 0) + (tor?.bytes_recv || 0))}
+              </div>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '0.75rem' }}>
+              <div style={{ background: 'var(--inset)', padding: '10px', borderRadius: '6px', border: '1px solid var(--panel-border)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '10px', color: 'var(--text-secondary)' }}>
+                  <ArrowUpRight size={12} color="var(--accent)" />
+                  <span>UPLOADED (SENT)</span>
+                </div>
+                <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--text-primary)', marginTop: '3px' }}>
+                  {formatBytes(tor?.bytes_sent || 0)}
+                </div>
+                <div style={{ fontSize: '9px', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                  Over 3-hop Tor stream
+                </div>
+              </div>
+              <div style={{ background: 'var(--inset)', padding: '10px', borderRadius: '6px', border: '1px solid var(--panel-border)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '10px', color: 'var(--success)' }}>
+                  <ArrowDownLeft size={12} color="var(--success)" />
+                  <span>DOWNLOADED (RECV)</span>
+                </div>
+                <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--text-primary)', marginTop: '3px' }}>
+                  {formatBytes(tor?.bytes_recv || 0)}
+                </div>
+                <div style={{ fontSize: '9px', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                  From hidden service stream
+                </div>
+              </div>
+              <div style={{ background: 'var(--inset)', padding: '10px', borderRadius: '6px', border: '1px solid var(--panel-border)' }}>
+                <div style={{ fontSize: '10px', color: 'var(--text-secondary)' }}>PEER LATENCY (RTT)</div>
+                <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--success)', marginTop: '3px' }}>
+                  {tor?.peer_rtt_ms ? `${tor.peer_rtt_ms} ms` : 'Standby'}
+                </div>
+                <div style={{ fontSize: '9px', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                  Rendezvous ping round-trip
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Section 3: Kernel Memory Armor & Anti-Forensics */}
           <div style={{
             background: 'var(--surface-2)',
             borderRadius: '8px',
@@ -126,7 +190,7 @@ export default function NodeStatusDrawer({ isOpen, onClose, tor, torPhase, onLoc
             </div>
           </div>
 
-          {/* Section 3: Tor Network Telemetry */}
+          {/* Section 4: Tor Network Telemetry */}
           <div style={{
             background: 'var(--surface-2)',
             borderRadius: '8px',
@@ -162,7 +226,7 @@ export default function NodeStatusDrawer({ isOpen, onClose, tor, torPhase, onLoc
             </div>
           </div>
 
-          {/* Section 4: Quick Actions */}
+          {/* Section 5: Quick Actions */}
           <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
             <button
               onClick={handleFreshStart}
