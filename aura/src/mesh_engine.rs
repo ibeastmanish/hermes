@@ -3,6 +3,7 @@ use arti_client::config::pt::TransportConfigBuilder;
 use arti_client::config::{BridgeConfigBuilder, CfgPath, PtTransportName, Reconfigure};
 use arti_client::{TorClient, TorClientConfig};
 use futures::StreamExt;
+use rand::RngCore;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,32 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tor_netdir::Timeliness;
 use tor_rtcompat::PreferredRuntime;
+
+/// Magic identifier for padded Hermes wire frames ("HPAD").
+pub const PADDING_MAGIC: [u8; 4] = *b"HPAD";
+
+/// Calculate the discrete padded wire size for a given payload size to defeat traffic analysis.
+/// Pads to standard discrete power-of-two/bucket sizes: 1 KiB, 4 KiB, 16 KiB, 64 KiB, 256 KiB, 1 MiB, etc.
+pub fn calculate_padded_size(payload_len: usize) -> usize {
+    const KIB: usize = 1024;
+    if payload_len <= 1 * KIB {
+        1 * KIB
+    } else if payload_len <= 4 * KIB {
+        4 * KIB
+    } else if payload_len <= 16 * KIB {
+        16 * KIB
+    } else if payload_len <= 64 * KIB {
+        64 * KIB
+    } else if payload_len <= 256 * KIB {
+        256 * KIB
+    } else if payload_len <= 1024 * KIB {
+        1024 * KIB
+    } else {
+        // Round up to next 512 KiB bucket
+        let bucket = 512 * KIB;
+        ((payload_len + bucket - 1) / bucket) * bucket
+    }
+}
 
 /// Port peers connect to on each other's onion service.
 const PEER_PORT: u16 = 80;
@@ -840,19 +867,52 @@ impl TorMeshNode {
                             let connected = tor_cell::relaycell::msg::Connected::new_empty();
                             let Ok(mut stream) = stream_request.accept(connected).await else { return };
                             let read = async {
-                                let mut len_buf = [0u8; 4];
-                                stream.read_exact(&mut len_buf).await.ok()?;
-                                let len = u32::from_le_bytes(len_buf) as usize;
-                                if len == 0 || len > MAX_MESSAGE_BYTES {
-                                    return None;
+                                let mut header_buf = [0u8; 4];
+                                stream.read_exact(&mut header_buf).await.ok()?;
+
+                                if header_buf == PADDING_MAGIC {
+                                    // Padded Hermes frame
+                                    let mut len_buf = [0u8; 4];
+                                    stream.read_exact(&mut len_buf).await.ok()?;
+                                    let payload_len = u32::from_le_bytes(len_buf) as usize;
+
+                                    let mut pad_buf = [0u8; 4];
+                                    stream.read_exact(&mut pad_buf).await.ok()?;
+                                    let padded_size = u32::from_le_bytes(pad_buf) as usize;
+
+                                    if payload_len == 0 || payload_len > MAX_MESSAGE_BYTES || padded_size < payload_len || padded_size > MAX_MESSAGE_BYTES * 2 {
+                                        return None;
+                                    }
+
+                                    let mut payload = vec![0u8; payload_len];
+                                    stream.read_exact(&mut payload).await.ok()?;
+
+                                    let pad_len = padded_size - payload_len;
+                                    if pad_len > 0 {
+                                        let mut sink = vec![0u8; pad_len.min(65536)];
+                                        let mut remaining = pad_len;
+                                        while remaining > 0 {
+                                            let to_read = remaining.min(sink.len());
+                                            stream.read_exact(&mut sink[..to_read]).await.ok()?;
+                                            remaining -= to_read;
+                                        }
+                                    }
+
+                                    Some((payload, 12 + padded_size))
+                                } else {
+                                    // Legacy unpadded frame: first 4 bytes were length
+                                    let len = u32::from_le_bytes(header_buf) as usize;
+                                    if len == 0 || len > MAX_MESSAGE_BYTES {
+                                        return None;
+                                    }
+                                    let mut payload = vec![0u8; len];
+                                    stream.read_exact(&mut payload).await.ok()?;
+                                    Some((payload, 4 + len))
                                 }
-                                let mut payload = vec![0u8; len];
-                                stream.read_exact(&mut payload).await.ok()?;
-                                Some(payload)
                             };
                             // A peer that stalls mid-message must not hold this task forever.
-                            if let Ok(Some(payload)) = tokio::time::timeout(PEER_READ_TIMEOUT, read).await {
-                                bytes_recv.fetch_add((4 + payload.len()) as u64, Ordering::Relaxed);
+                            if let Ok(Some((payload, wire_bytes))) = tokio::time::timeout(PEER_READ_TIMEOUT, read).await {
+                                bytes_recv.fetch_add(wire_bytes as u64, Ordering::Relaxed);
                                 let _ = tx.send(payload).await;
                             }
                         });
@@ -888,20 +948,38 @@ impl TorMeshNode {
         self.open_peer_stream(target_onion).await.map(drop)
     }
 
-    /// Sends a direct message over the Tor circuit to a remote Onion Service
+    /// Sends a direct message over the Tor circuit to a remote Onion Service with traffic padding
     pub async fn send_direct_message(&self, target_onion: &str, payload: &[u8]) -> Result<()> {
         if payload.is_empty() || payload.len() > MAX_MESSAGE_BYTES {
             bail!("Message is {} bytes; the limit is {} bytes", payload.len(), MAX_MESSAGE_BYTES);
         }
         let mut stream = self.open_peer_stream(target_onion).await?;
 
-        // Write the payload length first (simple protocol framing)
-        let len = payload.len() as u32;
-        stream.write_all(&len.to_le_bytes()).await?;
+        let payload_len = payload.len();
+        let padded_size = calculate_padded_size(payload_len);
+        let pad_len = padded_size - payload_len;
+
+        // Wire framing: Magic (4B) + Payload Length (4B) + Padded Size (4B) + Payload (NB) + Random Padding (PB)
+        stream.write_all(&PADDING_MAGIC).await?;
+        stream.write_all(&(payload_len as u32).to_le_bytes()).await?;
+        stream.write_all(&(padded_size as u32).to_le_bytes()).await?;
         stream.write_all(payload).await?;
+
+        if pad_len > 0 {
+            let mut pad_buf = vec![0u8; pad_len.min(65536)];
+            let mut remaining = pad_len;
+            let mut rng = rand::thread_rng();
+            while remaining > 0 {
+                let to_write = remaining.min(pad_buf.len());
+                rng.fill_bytes(&mut pad_buf[..to_write]);
+                stream.write_all(&pad_buf[..to_write]).await?;
+                remaining -= to_write;
+            }
+        }
         stream.flush().await?;
 
-        self.bytes_sent.fetch_add((4 + payload.len()) as u64, Ordering::Relaxed);
+        // Total wire bytes: 12 bytes header + padded_size
+        self.bytes_sent.fetch_add((12 + padded_size) as u64, Ordering::Relaxed);
 
         Ok(())
     }
@@ -969,5 +1047,18 @@ mod tests {
         assert!(normalize_onion("example.com").is_err());
         assert!(normalize_onion("abc.onion").is_err());
         assert!(normalize_onion(&format!("{}.onion", "1".repeat(56))).is_err());
+    }
+
+    #[test]
+    fn test_calculate_padded_size() {
+        assert_eq!(calculate_padded_size(10), 1024);
+        assert_eq!(calculate_padded_size(1024), 1024);
+        assert_eq!(calculate_padded_size(1025), 4096);
+        assert_eq!(calculate_padded_size(4096), 4096);
+        assert_eq!(calculate_padded_size(4097), 16384);
+        assert_eq!(calculate_padded_size(16384), 16384);
+        assert_eq!(calculate_padded_size(16385), 65536);
+        assert_eq!(calculate_padded_size(65536), 65536);
+        assert_eq!(calculate_padded_size(65537), 262144);
     }
 }

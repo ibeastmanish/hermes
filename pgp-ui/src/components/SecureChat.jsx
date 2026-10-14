@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Globe, RefreshCw, Send, ShieldCheck, Check, Copy, Wifi, WifiOff, Link2, Key, Lock, BookUser, Share2 } from 'lucide-react';
+import { Globe, RefreshCw, Send, ShieldCheck, ShieldAlert, Check, Copy, Wifi, WifiOff, Link2, Key, Lock, BookUser, Share2, Ban, X } from 'lucide-react';
 import './SecureChat.css';
 import { toHex, fromHex, textBytes } from '../hex';
 import PhoneBook from './PhoneBook';
@@ -20,6 +20,15 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
   const [copied, setCopied] = useState(false);
   const [sending, setSending] = useState(false);
   const [showPhoneBook, setShowPhoneBook] = useState(false);
+  const [pendingRequests, setPendingRequests] = useState([]);
+  const [blockedPeers, setBlockedPeers] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem('hermes_blocked_peers') || '[]');
+    } catch {
+      return [];
+    }
+  });
+  const [showBlockedModal, setShowBlockedModal] = useState(false);
 
   const torOnline = torPhase === 'online';
   const myId = onionAddress || (torPhase === 'error' ? 'Tor is not connected' : 'Connecting to Tor...');
@@ -36,17 +45,17 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
             : 'Starting Tor...';
 
   const messagesEndRef = useRef(null);
-  // The message listener subscribes once and reads the current identity and pinned peer key
-  // through refs, so typing in a field never re-subscribes it (which could double-deliver).
+  // The message listener subscribes once and reads identity and pinned peer key
+  // through refs, so typing in a field never re-subscribes it.
   const latest = useRef({});
-  latest.current = { keys, passphrase, friendPubKey, friendId, showNotification };
+  latest.current = { keys, passphrase, friendPubKey, friendId, showNotification, onionAddress, blockedPeers };
 
   // Listen for incoming messages from Tor Circuit
   useEffect(() => {
     let unlisten;
     let cancelled = false;
     listen('mesh-message-received', async (event) => {
-      const { keys, passphrase, friendPubKey, friendId, showNotification } = latest.current;
+      const { keys, passphrase, friendPubKey, friendId, showNotification, onionAddress } = latest.current;
       const rawBytes = event.payload; // encrypted bytes
 
       // Enforce end-to-end encryption: a message can ONLY be read after it
@@ -71,66 +80,139 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       } catch {
         payloadObj = null;
       }
-      const text = typeof payloadObj?.text === 'string' ? payloadObj.text : null;
-      const media = typeof payloadObj?.media === 'string' && SAFE_IMAGE.test(payloadObj.media) ? payloadObj.media : null;
-      if (text === null && media === null) {
+      if (!payloadObj || typeof payloadObj !== 'object') {
         showNotification('Dropped a malformed message.', 'error');
         return;
       }
 
-      // Authenticate: the signature must be valid AND from the peer key we
-      // pinned (not the key the sender embedded — that is attacker-controlled).
-      const pinned = (friendPubKey || '').replace(/\s+/g, '').toLowerCase();
+      const senderPub = (payloadObj.pubHex || '').toLowerCase();
+      const senderOnion = (payloadObj.senderOnion || '').toLowerCase();
+
+      // 1. BLOCKED PEERS CHECK: Silently drop if sender public key or onion is blocked
+      let rawBlocked;
+      try {
+        rawBlocked = JSON.parse(localStorage.getItem('hermes_blocked_peers') || '[]');
+      } catch {
+        rawBlocked = [];
+      }
+      const isBlocked = rawBlocked.some(b => 
+        (b.pubKeyHex && b.pubKeyHex.toLowerCase() === senderPub) ||
+        (b.onion && senderOnion && b.onion.toLowerCase() === senderOnion)
+      );
+      if (isBlocked) {
+        console.log('Silently dropped message from blocked peer.');
+        return;
+      }
+
+      const text = typeof payloadObj?.text === 'string' ? payloadObj.text : null;
+      const media = typeof payloadObj?.media === 'string' && SAFE_IMAGE.test(payloadObj.media) ? payloadObj.media : null;
+      const isConnectAccepted = payloadObj.type === 'connect_accepted';
+
+      if (text === null && media === null && !isConnectAccepted) {
+        showNotification('Dropped a malformed message.', 'error');
+        return;
+      }
+
+      // 2. VERIFY SIGNATURE with embedded sender public key
       let isVerified = false;
-      if (typeof payloadObj.signatureHex === 'string' && typeof payloadObj.pubHex === 'string') {
+      if (typeof payloadObj.signatureHex === 'string' && payloadObj.pubHex) {
         try {
+          const contentToVerify = text ?? media ?? (isConnectAccepted ? 'Connection request accepted.' : '');
           const sigOk = await invoke('verify_message', {
-            message: textBytes(text ?? media),
+            message: textBytes(contentToVerify),
             signature: fromHex(payloadObj.signatureHex),
             pubKeyBytes: fromHex(payloadObj.pubHex),
           });
-          const fromPinnedPeer = !!pinned && payloadObj.pubHex.toLowerCase() === pinned;
-          isVerified = sigOk && fromPinnedPeer;
-          if (sigOk && pinned && !fromPinnedPeer) {
-            showNotification('Signature is valid but NOT from your pinned peer key — possible impersonation.', 'error');
-          }
-        } catch { isVerified = false; }
+          isVerified = sigOk;
+        } catch {
+          isVerified = false;
+        }
       }
+
+      if (!isVerified) {
+        showNotification('Dropped incoming message: signature verification failed.', 'error');
+        return;
+      }
+
+      // 3. CHECK IF SENDER IS KNOWN:
+      // Known if matches currently active friendPubKey, OR matches a contact in Phone Book
+      const pinned = (friendPubKey || '').replace(/\s+/g, '').toLowerCase();
+      const isCurrentPeer = !!pinned && senderPub === pinned;
+
+      let rawContacts;
+      try {
+        rawContacts = JSON.parse(localStorage.getItem('hermes_contacts') || '[]');
+      } catch {
+        rawContacts = [];
+      }
+      const existingContact = rawContacts.find(c => 
+        (c.pubKeyHex && c.pubKeyHex.toLowerCase() === senderPub) ||
+        (c.onion && senderOnion && c.onion.toLowerCase() === senderOnion)
+      );
 
       // Strictly Passive Presence: update lastActive for the contact in local storage
-      // without performing any active ping or network roundtrip.
-      try {
-        const rawContacts = localStorage.getItem('hermes_contacts');
-        if (rawContacts) {
-          const parsed = JSON.parse(rawContacts);
-          const senderPub = (payloadObj.pubHex || '').toLowerCase();
-          let modified = false;
-          const updated = parsed.map(c => {
-            const matchesPub = c.pubKeyHex && c.pubKeyHex.toLowerCase() === senderPub;
-            const matchesOnion = c.onion && friendId && c.onion.toLowerCase() === friendId.toLowerCase();
-            if (matchesPub || matchesOnion) {
-              modified = true;
-              return { ...c, lastActive: Date.now() };
-            }
-            return c;
-          });
-          if (modified) {
-            localStorage.setItem('hermes_contacts', JSON.stringify(updated));
-          }
+      if (existingContact) {
+        try {
+          const updatedContacts = rawContacts.map(c => 
+            c.id === existingContact.id ? { ...c, lastActive: Date.now() } : c
+          );
+          localStorage.setItem('hermes_contacts', JSON.stringify(updatedContacts));
+        } catch (e) {
+          console.error('Failed to update passive presence:', e);
         }
-      } catch (e) {
-        console.error('Failed to update passive presence:', e);
       }
 
-      setMessages(prev => [...prev, {
-        id: Date.now() + Math.random(),
-        text,
-        media,
-        type: 'received',
-        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        verified: isVerified
-      }]);
-      showNotification(isVerified ? 'Received a verified, encrypted message.' : 'Received an encrypted message (sender unverified).', isVerified ? 'success' : 'error');
+      // 4. HANDLE 'connect_accepted' HANDSHAKE CONFIRMATION
+      if (isConnectAccepted) {
+        setConn(true);
+        if (senderOnion && !friendId) setFriendId(senderOnion);
+        if (payloadObj.pubHex && !friendPubKey) setFriendPubKey(payloadObj.pubHex);
+        setMessages(prev => [...prev, {
+          id: Date.now() + Math.random(),
+          text: '🤝 Peer accepted your connection request! Secure E2EE channel established.',
+          type: 'received',
+          time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          verified: true
+        }]);
+        showNotification('Peer accepted your connection request! Circuit active.', 'success');
+        return;
+      }
+
+      // 5. IF SENDER IS KNOWN (Active peer or in Phone Book):
+      if (isCurrentPeer || existingContact) {
+        // If not currently chatting with them but they are a saved contact and we are idle:
+        if (!isCurrentPeer && (!friendPubKey || !conn)) {
+          if (senderOnion) setFriendId(senderOnion);
+          if (payloadObj.pubHex) setFriendPubKey(payloadObj.pubHex);
+          setConn(true);
+        }
+        setMessages(prev => [...prev, {
+          id: Date.now() + Math.random(),
+          text,
+          media,
+          type: 'received',
+          time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          verified: true
+        }]);
+        showNotification('Received a verified, encrypted message.', 'success');
+        return;
+      }
+
+      // 6. IF SENDER IS UNKNOWN -> CONNECTION REQUEST WORKFLOW
+      // Queue into pendingRequests for user acceptance/declination
+      setPendingRequests(prev => {
+        if (prev.some(r => r.id === payloadObj.signatureHex)) return prev;
+        return [...prev, {
+          id: payloadObj.signatureHex || String(Date.now() + Math.random()),
+          senderOnion: payloadObj.senderOnion || null,
+          senderPubKey: payloadObj.pubHex,
+          preview: text || (media ? '[Encrypted Image Attachment]' : '[Encrypted Content]'),
+          rawPayload: payloadObj,
+          timestamp: Date.now(),
+          verified: isVerified
+        }];
+      });
+      showNotification('New connection request from unknown peer!', 'info');
     }).then(fn => { if (cancelled) fn(); else unlisten = fn; });
 
     return () => {
@@ -223,6 +305,129 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
     showNotification('Disconnected Tor circuit.', 'success');
   };
 
+  const handleAcceptRequest = async (req) => {
+    // 1. Remove from pendingRequests
+    setPendingRequests(prev => prev.filter(r => r.id !== req.id));
+
+    // 2. Set active peer
+    if (req.senderOnion) {
+      setFriendId(req.senderOnion);
+    }
+    setFriendPubKey(req.senderPubKey);
+    setConn(true);
+
+    // 3. Auto-save to Phone Book (hermes_contacts)
+    try {
+      const rawContacts = localStorage.getItem('hermes_contacts');
+      const contacts = rawContacts ? JSON.parse(rawContacts) : [];
+      const exists = contacts.some(c => 
+        (req.senderPubKey && c.pubKeyHex?.toLowerCase() === req.senderPubKey.toLowerCase()) ||
+        (req.senderOnion && c.onion?.toLowerCase() === req.senderOnion.toLowerCase())
+      );
+      if (!exists) {
+        const aliasName = req.senderOnion 
+          ? `Peer-${req.senderOnion.substring(0, 8)}` 
+          : `Key-${req.senderPubKey.substring(0, 8)}`;
+        const newContact = {
+          id: Date.now().toString(),
+          alias: aliasName,
+          onion: req.senderOnion || '',
+          pubKeyHex: req.senderPubKey,
+          tags: ['contacts'],
+          pinned: false,
+          lastActive: Date.now(),
+          addedAt: Date.now()
+        };
+        const updated = [newContact, ...contacts];
+        localStorage.setItem('hermes_contacts', JSON.stringify(updated));
+      }
+    } catch (e) {
+      console.error('Failed to auto-save accepted peer to Phone Book:', e);
+    }
+
+    // 4. Deliver message into chat thread
+    setMessages(prev => [...prev, {
+      id: Date.now() + Math.random(),
+      text: req.rawPayload?.text || null,
+      media: req.rawPayload?.media || null,
+      type: 'received',
+      time: new Date(req.timestamp || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      verified: req.verified
+    }]);
+
+    showNotification('Connection accepted! Peer saved to Phone Book.', 'success');
+
+    // 5. Send an encrypted signed handshake reply ('connect_accepted') back to sender
+    if (req.senderOnion && keys?.priv && keys?.pub) {
+      try {
+        const ackContent = 'Connection request accepted.';
+        const sigBytes = await invoke('sign_message', { 
+          message: textBytes(ackContent), 
+          privKeyBytes: fromHex(keys.priv), 
+          passphrase 
+        });
+        const ackPayload = JSON.stringify({
+          text: ackContent,
+          type: 'connect_accepted',
+          signatureHex: toHex(sigBytes),
+          pubHex: keys.pub,
+          senderOnion: onionAddress || null,
+          timestamp: Date.now()
+        });
+        const encBytes = await invoke('encrypt_message', { 
+          message: textBytes(ackPayload), 
+          pubKeyBytes: fromHex(req.senderPubKey, "Peer's public key") 
+        });
+        await invoke('send_mesh_message', { 
+          targetOnion: req.senderOnion, 
+          payload: encBytes 
+        });
+      } catch (e) {
+        console.warn('Could not send acceptance handshake back to peer:', e);
+      }
+    }
+  };
+
+  const handleDeclineRequest = (req, block = false) => {
+    setPendingRequests(prev => prev.filter(r => r.id !== req.id));
+    if (block) {
+      try {
+        const rawBlocked = localStorage.getItem('hermes_blocked_peers');
+        const blocked = rawBlocked ? JSON.parse(rawBlocked) : [];
+        const newBlocked = [
+          ...blocked,
+          {
+            id: Date.now().toString(),
+            pubKeyHex: req.senderPubKey?.toLowerCase() || '',
+            onion: req.senderOnion?.toLowerCase() || '',
+            blockedAt: Date.now()
+          }
+        ];
+        localStorage.setItem('hermes_blocked_peers', JSON.stringify(newBlocked));
+        setBlockedPeers(newBlocked);
+        showNotification('Peer blocked. Future messages will be silently discarded.', 'error');
+      } catch (e) {
+        console.error('Failed to update blocked peers:', e);
+      }
+    } else {
+      showNotification('Connection request declined.', 'info');
+    }
+  };
+
+  const handleUnblock = (peerToUnblock) => {
+    const updated = blockedPeers.filter(b => 
+      !(b.pubKeyHex && peerToUnblock.pubKeyHex && b.pubKeyHex.toLowerCase() === peerToUnblock.pubKeyHex.toLowerCase()) &&
+      !(b.onion && peerToUnblock.onion && b.onion.toLowerCase() === peerToUnblock.onion.toLowerCase())
+    );
+    try {
+      localStorage.setItem('hermes_blocked_peers', JSON.stringify(updated));
+    } catch (e) {
+      console.error('Failed to update blocked peers storage:', e);
+    }
+    setBlockedPeers(updated);
+    showNotification('Peer unblocked.', 'success');
+  };
+
   // Sign `content` with our key, encrypt {content, signature, our key} to the peer, send it.
   const sendSigned = async (field, content) => {
     // Enforce end-to-end encryption: we must have our own identity (to sign)
@@ -236,7 +441,13 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
     // 1. Sign the plaintext with our signing subkey.
     const sigBytes = await invoke('sign_message', { message: textBytes(content), privKeyBytes: fromHex(keys.priv), passphrase });
     // 2. Build the signed payload, then ALWAYS encrypt it to the peer's key.
-    const payloadStr = JSON.stringify({ [field]: content, signatureHex: toHex(sigBytes), pubHex: keys.pub });
+    const payloadStr = JSON.stringify({ 
+      [field]: content, 
+      signatureHex: toHex(sigBytes), 
+      pubHex: keys.pub,
+      senderOnion: onionAddress || null,
+      timestamp: Date.now()
+    });
     const payloadBytes = await invoke('encrypt_message', { message: textBytes(payloadStr), pubKeyBytes: fromHex(friendPubKey, "Peer's public key") });
     // 3. Send only the ciphertext over the Tor stream.
     await invoke('send_mesh_message', { targetOnion: friendId, payload: payloadBytes });
@@ -335,24 +546,46 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
             <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
               <Link2 size={13} color="var(--accent)"/> Connect to Peer via Tor Onion Link or Hermes ID:
             </span>
-            <button
-              onClick={() => setShowPhoneBook(true)}
-              title="Open Phone Book / Contacts"
-              style={{
-                background: 'transparent',
-                border: 'none',
-                color: 'var(--accent-ink)',
-                fontSize: '11px',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '4px',
-                cursor: 'pointer',
-                padding: '2px 6px',
-                borderRadius: '4px'
-              }}
-            >
-              <BookUser size={13} /> Phone Book
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              {blockedPeers.length > 0 && (
+                <button
+                  onClick={() => setShowBlockedModal(true)}
+                  title="View and manage blocked peers"
+                  style={{
+                    background: 'var(--error-wash)',
+                    border: '1px solid var(--error-line)',
+                    color: 'var(--error)',
+                    fontSize: '11px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    cursor: 'pointer',
+                    padding: '2px 8px',
+                    borderRadius: '4px'
+                  }}
+                >
+                  <Ban size={12} /> Blocked ({blockedPeers.length})
+                </button>
+              )}
+              <button
+                onClick={() => setShowPhoneBook(true)}
+                title="Open Phone Book / Contacts"
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  color: 'var(--accent-ink)',
+                  fontSize: '11px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  cursor: 'pointer',
+                  padding: '2px 6px',
+                  borderRadius: '4px'
+                }}
+              >
+                <BookUser size={13} /> Phone Book
+              </button>
+            </div>
           </div>
           <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
             <input
@@ -414,6 +647,64 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
           </div>
         </div>
 
+        {/* Incoming Connection Requests Banner */}
+        {pendingRequests.length > 0 && (
+          <div className="pending-requests-container">
+            {pendingRequests.map(req => (
+              <div key={req.id} className="connection-request-card">
+                <div className="req-header">
+                  <div className="req-title">
+                    <ShieldAlert size={16} className="req-icon" />
+                    <span>Incoming Connection Request</span>
+                  </div>
+                  <span className="req-badge">
+                    {req.verified ? 'PGP Verified' : 'Unverified'}
+                  </span>
+                </div>
+                <div className="req-details">
+                  <div className="req-row">
+                    <span className="req-label">Peer Onion:</span>
+                    <span className="req-val mono">{req.senderOnion || 'Hidden / Direct circuit'}</span>
+                  </div>
+                  <div className="req-row">
+                    <span className="req-label">PGP Fingerprint:</span>
+                    <span className="req-val mono">{req.senderPubKey ? `${req.senderPubKey.slice(0, 20)}...${req.senderPubKey.slice(-8)}` : 'Unknown'}</span>
+                  </div>
+                  {req.preview && (
+                    <div className="req-preview">
+                      <span className="req-preview-label">Intro Message:</span>
+                      <p className="req-preview-text">"{req.preview}"</p>
+                    </div>
+                  )}
+                </div>
+                <div className="req-actions">
+                  <button 
+                    className="btn-req-accept" 
+                    onClick={() => handleAcceptRequest(req)}
+                    title="Accept request, add to Phone Book, and establish encrypted circuit"
+                  >
+                    <Check size={14} /> Accept & Connect
+                  </button>
+                  <button 
+                    className="btn-req-decline" 
+                    onClick={() => handleDeclineRequest(req, false)}
+                    title="Decline this request and dismiss message"
+                  >
+                    <X size={14} /> Decline
+                  </button>
+                  <button 
+                    className="btn-req-block" 
+                    onClick={() => handleDeclineRequest(req, true)}
+                    title="Decline and block this peer from contacting you again"
+                  >
+                    <Ban size={14} /> Decline & Block
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
         <div className="message-area" style={{ flex: 1, overflowY: 'auto', padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '0.75rem', minHeight: '260px', maxHeight: '340px' }}>
           {messages.length === 0 ? (
             <div style={{ margin: 'auto', textAlign: 'center', color: 'var(--text-secondary)', fontSize: '13px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.5rem' }}>
@@ -469,6 +760,52 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         }}
         showNotification={showNotification}
       />
+
+      {/* Blocked Peers Management Modal */}
+      {showBlockedModal && (
+        <div className="blocked-modal-overlay" onClick={() => setShowBlockedModal(false)}>
+          <div className="blocked-modal" onClick={e => e.stopPropagation()}>
+            <div className="blocked-modal-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600 }}>
+                <Ban size={16} color="var(--error)" />
+                <span>Blocked Peers ({blockedPeers.length})</span>
+              </div>
+              <button 
+                onClick={() => setShowBlockedModal(false)}
+                style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer', padding: '4px' }}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="blocked-modal-body">
+              {blockedPeers.length === 0 ? (
+                <div style={{ padding: '24px', textAlign: 'center', color: 'var(--text-secondary)', fontSize: '13px' }}>
+                  No peers currently blocked.
+                </div>
+              ) : (
+                blockedPeers.map(b => (
+                  <div key={b.id || b.pubKeyHex || b.onion} className="blocked-item">
+                    <div className="blocked-item-info">
+                      <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 600, fontSize: '12px', color: 'var(--text-primary)' }}>
+                        {b.onion || (b.pubKeyHex ? `Key: ${b.pubKeyHex.slice(0, 16)}...` : 'Unknown')}
+                      </span>
+                      <span style={{ fontSize: '10px', color: 'var(--text-secondary)' }}>
+                        Blocked {b.blockedAt ? new Date(b.blockedAt).toLocaleDateString() : 'recently'}
+                      </span>
+                    </div>
+                    <button 
+                      className="btn-unblock" 
+                      onClick={() => handleUnblock(b)}
+                    >
+                      Unblock
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
