@@ -1,0 +1,162 @@
+/* Floating Simulation Control Panel for Test Harness */
+.sim-panel-dock {
+  position: fixed;
+  bottom: 20px;
+  right: 20px;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  font-family: var(--font-mono, monospace);
+}
+
+.sim-toggle-btn {
+  background: var(--accent, #38d6ac);
+  color: #0b0f14;
+  border: none;
+  padding: 8px 14px;
+  border-radius: 20px;
+  font-weight: 700;
+  font-size: 12px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.sim-toggle-btn:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 6px 20px rgba(56, 214, 172, 0.4);
+}
+
+.sim-card {
+  width: 320px;
+  max-height: 520px;
+  background: var(--surface-2, #141a22);
+  border: 1px solid var(--accent, #38d6ac);
+  border-radius: 12px;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.6);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  margin-bottom: 10px;
+  animation: simPopIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes simPopIn {
+  from {
+    opacity: 0;
+    transform: scale(0.92) translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.sim-card-header {
+  padding: 10px 14px;
+  background: var(--inset-strong, #0b0f14);
+  border-bottom: 1px solid var(--panel-border, #242c38);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.sim-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  font-size: 12px;
+  color: var(--accent, #38d6ac);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.sim-close-btn {
+  background: none;
+  border: none;
+  color: var(--text-secondary, #7b8a9e);
+  cursor: pointer;
+  padding: 2px;
+}
+.sim-close-btn:hover {
+  color: var(--text-primary, #ffffff);
+}
+
+.sim-card-body {
+  padding: 12px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-size: 12px;
+}
+
+.sim-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sim-section-label {
+  font-size: 10px;
+  color: var(--text-secondary, #7b8a9e);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  font-weight: 600;
+}
+
+.sim-actions-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.sim-action-btn {
+  background: var(--surface, #1b222c);
+  border: 1px solid var(--panel-border, #2b3644);
+  color: var(--text-primary, #ffffff);
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  transition: all 0.15s ease;
+  text-align: left;
+}
+
+.sim-action-btn:hover {
+  background: var(--tint-strong, #242e3d);
+  border-color: var(--accent, #38d6ac);
+  transform: translateY(-1px);
+}
+
+.sim-action-btn.full-width {
+  grid-column: span 2;
+}
+
+.sim-slider-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sim-slider {
+  flex: 1;
+  accent-color: var(--accent, #38d6ac);
+  cursor: pointer;
+}
+
+.sim-badge-val {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent, #38d6ac);
+  width: 42px;
+  text-align: right;
+}

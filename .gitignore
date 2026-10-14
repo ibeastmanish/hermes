@@ -45,7 +45,10 @@ pt_state/
 arti_data/
 
 # Local test suites & documentation scratchpads
-tests/
+/tests/*
+!/tests/ui-playground/
+tests/ui-playground/node_modules/
+aura/tests/
 wiki/
 pgp-software/
 
