@@ -16,5 +16,5 @@ if %ERRORLEVEL% NEQ 0 (
     exit /b 1
 )
 
-python setup.py
+python setup.py %*
 pause

@@ -377,7 +377,6 @@ dependencies = [
  "tor-config-path",
  "tor-hsservice",
  "tor-netdir",
- "tor-netdoc",
  "tor-rtcompat",
  "tracing-subscriber",
  "windows-sys 0.61.2",
