@@ -1,4 +1,4 @@
-# OS generated files
+# Operating System
 .DS_Store
 .DS_Store?
 ._*
@@ -7,27 +7,56 @@
 ehthumbs.db
 Thumbs.db
 
-# IDEs and Editors
+# IDEs & Editors
 .idea/
 .vscode/
 *.swp
 *.swo
 *~
 
-# AI Agent directories
+# AI & Agent caches
 .gemini/
+.serena/
+*.md
+# Toolchain & local cargo config
+.cargo/
 
-# Global build artifacts and dependencies
+# Build artifacts & dependencies
 node_modules/
 dist/
+dist-ssr/
 target/
+**/target/
+**/CACHEDIR.TAG
+*.rlib
 *.log
 .gitsync_cache.log
 .gitsync_config.ini
 .gitsync_backups/
 .gitsync_templates/
 
-# Local encrypted identity vaults (contain private keys)
-*.kdbx
+# Bundles, archives & downloads
+*.tar.gz
+*.zip
 
-*.md
+# Local data & state directories
+data/
+pt_state/
+arti_data/
+
+# Local test suites & documentation scratchpads
+tests/
+wiki/
+pgp-software/
+
+# Standalone maintenance scripts
+*.py
+
+# Local encrypted identity vaults & private keys
+*.kdbx
+*.vault
+*.vault-tmp
+.gitsync_cache.log
+.gitsync_config.ini
+.gitsync_backups/
+.gitsync_templates/

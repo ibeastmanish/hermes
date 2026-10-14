@@ -76,7 +76,7 @@ use futures::io::{
 };
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{info, instrument};
+use tracing::{info, warn, instrument};
 
 pub use err::{Error, RequestError, RequestFailedError};
 pub use response::{DirResponse, SourceInfo};
@@ -297,7 +297,6 @@ where
 
     let mut buffered = BufReader::new(stream);
 
-    // Handle the response
     let header = read_headers(runtime, &mut buffered)
         .await
         .map_err(wrap_err)?;

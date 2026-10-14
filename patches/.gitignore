@@ -1,0 +1,5 @@
+# Ignore all build outputs and cargo cache inside patches
+target/
+**/target/
+**/CACHEDIR.TAG
+*.rlib
