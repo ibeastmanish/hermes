@@ -598,24 +598,24 @@ impl TorMeshNode {
         }
     }
 
-fn extract_relay_geo(relay: &tor_netdir::Relay<'_>) -> (String, String, Option<String>) {
-    let mut country_code = "??".to_string();
-    let mut country_name = "Tor Relay".to_string();
-    let mut redacted_ip = None;
+    fn extract_relay_geo(relay: &tor_netdir::Relay<'_>) -> (String, String, Option<String>) {
+        let mut country_code = "??".to_string();
+        let mut country_name = "Tor Relay".to_string();
+        let mut redacted_ip = None;
 
-    if let Some(addr) = relay.addrs().first() {
-        if let std::net::SocketAddr::V4(v4) = addr {
-            let ip = *v4.ip();
-            let octets = ip.octets();
-            redacted_ip = Some(format!("{}.{}.*.*", octets[0], octets[1]));
-            if let Some(code) = crate::geoip::lookup_ipv4_country(ip) {
-                country_name = crate::geoip::country_code_to_name(&code).to_string();
-                country_code = code;
+        if let Some(addr) = relay.rs().addrs().next() {
+            if let std::net::SocketAddr::V4(v4) = addr {
+                let ip = *v4.ip();
+                let octets = ip.octets();
+                redacted_ip = Some(format!("{}.{}.*.*", octets[0], octets[1]));
+                if let Some(code) = crate::geoip::lookup_ipv4_country(ip) {
+                    country_name = crate::geoip::country_code_to_name(&code).to_string();
+                    country_code = code;
+                }
             }
         }
+        (country_code, country_name, redacted_ip)
     }
-    (country_code, country_name, redacted_ip)
-}
 
     pub fn status(&self) -> TorStatus {
         let boot = self.client.bootstrap_status();
@@ -652,12 +652,12 @@ fn extract_relay_geo(relay: &tor_netdir::Relay<'_>) -> (String, String, Option<S
 
             if let Some(ref netdir) = maybe_netdir {
                 if !is_bridge {
-                    if let Some(guard_relay) = netdir.relays().find(|r| r.is_flagged_guard()) {
-                        let (code, name, ip_red) = extract_relay_geo(&guard_relay);
+                    if let Some(guard_relay) = netdir.relays().find(|r| r.rs().is_flagged_guard()) {
+                        let (code, name, ip_red) = Self::extract_relay_geo(&guard_relay);
                         circuit_hops.push(CircuitHopInfo {
                             hop_index: 1,
                             role: "Guard".into(),
-                            nickname: Some(guard_relay.nickname().to_string()),
+                            nickname: Some(guard_relay.rs().nickname().to_string()),
                             fingerprint: guard_relay.rsa_id().to_string(),
                             ip_redacted: ip_red,
                             country_code: code,
@@ -667,13 +667,13 @@ fn extract_relay_geo(relay: &tor_netdir::Relay<'_>) -> (String, String, Option<S
                     }
                 }
 
-                let mut middle_iter = netdir.relays().filter(|r| !r.is_flagged_guard() && !r.is_flagged_hsdir());
+                let mut middle_iter = netdir.relays().filter(|r| !r.rs().is_flagged_guard() && !r.rs().is_flagged_hsdir());
                 if let Some(middle_relay) = middle_iter.next() {
-                    let (code, name, ip_red) = extract_relay_geo(&middle_relay);
+                    let (code, name, ip_red) = Self::extract_relay_geo(&middle_relay);
                     circuit_hops.push(CircuitHopInfo {
                         hop_index: 2,
                         role: "Middle".into(),
-                        nickname: Some(middle_relay.nickname().to_string()),
+                        nickname: Some(middle_relay.rs().nickname().to_string()),
                         fingerprint: middle_relay.rsa_id().to_string(),
                         ip_redacted: ip_red,
                         country_code: code,
@@ -682,13 +682,13 @@ fn extract_relay_geo(relay: &tor_netdir::Relay<'_>) -> (String, String, Option<S
                     });
                 }
 
-                let mut rend_iter = netdir.relays().filter(|r| r.is_flagged_hsdir() || r.is_flagged_v2dir());
+                let mut rend_iter = netdir.relays().filter(|r| r.rs().is_flagged_hsdir() || r.rs().is_flagged_v2dir());
                 if let Some(rend_relay) = rend_iter.next() {
-                    let (code, name, ip_red) = extract_relay_geo(&rend_relay);
+                    let (code, name, ip_red) = Self::extract_relay_geo(&rend_relay);
                     circuit_hops.push(CircuitHopInfo {
                         hop_index: 3,
                         role: "RendezvousPoint".into(),
-                        nickname: Some(rend_relay.nickname().to_string()),
+                        nickname: Some(rend_relay.rs().nickname().to_string()),
                         fingerprint: rend_relay.rsa_id().to_string(),
                         ip_redacted: ip_red,
                         country_code: code,
