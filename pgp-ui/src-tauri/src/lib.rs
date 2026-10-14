@@ -626,6 +626,13 @@ pub fn run() {
     .plugin(
       tauri_plugin_log::Builder::new()
         .level(log::LevelFilter::Info)
+        .level_for("tor_dirmgr", log::LevelFilter::Debug)
+        .level_for("tor_circmgr", log::LevelFilter::Debug)
+        .level_for("tor_guardmgr", log::LevelFilter::Debug)
+        .level_for("tor_chanmgr", log::LevelFilter::Debug)
+        .level_for("tor_proto", log::LevelFilter::Debug)
+        .level_for("tor_netdir", log::LevelFilter::Debug)
+        .level_for("arti_client", log::LevelFilter::Debug)
         // The default (one 40 KB file, replaced when full) loses earlier lines within minutes.
         .max_file_size(5_000_000)
         .rotation_strategy(RotationStrategy::KeepSome(3))

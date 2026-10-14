@@ -1,10 +1,10 @@
 [package]
 name = "app"
 version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "Hermes - Secure PGP messaging app over tor mesh network"
+authors = ["Futuretonight"]
 license = ""
-repository = ""
+repository = "https://github.com/futuretonight/HERMES"
 edition = "2021"
 # Arti 0.47 needs Rust 1.92 or newer (`rustup update`).
 rust-version = "1.92"
@@ -45,3 +45,6 @@ opt-level = 2
 tor-dirclient = { path = "../../patches/tor-dirclient" }
 # Retries bridges after all were marked down. See patches/tor-guardmgr/HERMES-PATCH.txt.
 tor-guardmgr = { path = "../../patches/tor-guardmgr" }
+tor-dirmgr = { path = "../../patches/tor-dirmgr" }
+tor-netdoc = { path = "../../patches/tor-netdoc" }
+
