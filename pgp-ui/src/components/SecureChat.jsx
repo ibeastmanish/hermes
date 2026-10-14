@@ -1,10 +1,22 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Globe, RefreshCw, Send, ShieldCheck, ShieldAlert, Check, Copy, Wifi, WifiOff, Link2, Key, Lock, BookUser, Share2, Ban, X } from 'lucide-react';
+import { Globe, RefreshCw, Send, ShieldCheck, ShieldAlert, Check, Copy, Wifi, WifiOff, Link2, Key, Lock, BookUser, Share2, Ban, X, Flame, Timer } from 'lucide-react';
 import './SecureChat.css';
 import { toHex, fromHex, textBytes } from '../hex';
 import PhoneBook from './PhoneBook';
+import { ScrambleText } from '../animations/cipherScramble';
+import ClickSpark from './ClickSpark';
+import DisappearingTimer from './DisappearingTimer';
+
+const DISAPPEARING_PRESETS = [
+  { label: 'Off', seconds: 0 },
+  { label: '30s', seconds: 30 },
+  { label: '1m', seconds: 60 },
+  { label: '5m', seconds: 300 },
+  { label: '1h', seconds: 3600 },
+  { label: '24h', seconds: 86400 },
+];
 
 // Images are signed, encrypted and sent inside one Tor message (10 MB limit after encoding).
 const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
@@ -29,6 +41,9 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
     }
   });
   const [showBlockedModal, setShowBlockedModal] = useState(false);
+  const [disappearingTtl, setDisappearingTtl] = useState(0);
+  const [showTtlMenu, setShowTtlMenu] = useState(false);
+  const [vaporizingIds, setVaporizingIds] = useState(new Set());
 
   const torOnline = torPhase === 'online';
   const myId = onionAddress || (torPhase === 'error' ? 'Tor is not connected' : 'Connecting to Tor...');
@@ -169,7 +184,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         if (payloadObj.pubHex && !friendPubKey) setFriendPubKey(payloadObj.pubHex);
         setMessages(prev => [...prev, {
           id: Date.now() + Math.random(),
-          text: '🤝 Peer accepted your connection request! Secure E2EE channel established.',
+          text: 'Peer accepted your connection request. Secure E2EE channel established.',
           type: 'received',
           time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           verified: true
@@ -186,15 +201,18 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
           if (payloadObj.pubHex) setFriendPubKey(payloadObj.pubHex);
           setConn(true);
         }
+        const incomingTtl = typeof payloadObj?.ttl === 'number' && payloadObj.ttl > 0 ? payloadObj.ttl : undefined;
         setMessages(prev => [...prev, {
           id: Date.now() + Math.random(),
           text,
           media,
           type: 'received',
           time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          verified: true
+          verified: true,
+          ttl: incomingTtl,
+          burnAt: incomingTtl ? Date.now() + (incomingTtl * 1000) : undefined,
         }]);
-        showNotification('Received a verified, encrypted message.', 'success');
+        showNotification(incomingTtl ? `Received message (self-destructs in ${incomingTtl}s)` : 'Received a verified, encrypted message.', 'success');
         return;
       }
 
@@ -345,14 +363,16 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       console.error('Failed to auto-save accepted peer to Phone Book:', e);
     }
 
-    // 4. Deliver message into chat thread
+    const reqTtl = typeof req.rawPayload?.ttl === 'number' && req.rawPayload.ttl > 0 ? req.rawPayload.ttl : undefined;
     setMessages(prev => [...prev, {
       id: Date.now() + Math.random(),
       text: req.rawPayload?.text || null,
       media: req.rawPayload?.media || null,
       type: 'received',
       time: new Date(req.timestamp || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      verified: req.verified
+      verified: req.verified,
+      ttl: reqTtl,
+      burnAt: reqTtl ? Date.now() + (reqTtl * 1000) : undefined,
     }]);
 
     showNotification('Connection accepted! Peer saved to Phone Book.', 'success');
@@ -428,6 +448,33 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
     showNotification('Peer unblocked.', 'success');
   };
 
+  const handleBurnMessage = (msgId) => {
+    setVaporizingIds(prev => new Set(prev).add(msgId));
+    setTimeout(() => {
+      setMessages(prev => prev.filter(m => m.id !== msgId));
+      setVaporizingIds(prev => {
+        const next = new Set(prev);
+        next.delete(msgId);
+        return next;
+      });
+    }, 380);
+  };
+
+  const handleSetTtl = (seconds) => {
+    setDisappearingTtl(seconds);
+    setShowTtlMenu(false);
+    const label = DISAPPEARING_PRESETS.find(p => p.seconds === seconds)?.label || `${seconds}s`;
+    showNotification(seconds === 0 ? 'Disappearing messages disabled.' : `Disappearing messages set to ${label}.`, 'info');
+    setMessages(prev => [...prev, {
+      id: 'sys-' + Date.now() + Math.random(),
+      type: 'system',
+      text: seconds === 0 
+        ? 'Disappearing messages turned off.' 
+        : `Disappearing messages set to ${label}. New messages will incinerate upon expiry.`,
+      time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    }]);
+  };
+
   // Sign `content` with our key, encrypt {content, signature, our key} to the peer, send it.
   const sendSigned = async (field, content) => {
     // Enforce end-to-end encryption: we must have our own identity (to sign)
@@ -446,7 +493,8 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       signatureHex: toHex(sigBytes), 
       pubHex: keys.pub,
       senderOnion: onionAddress || null,
-      timestamp: Date.now()
+      timestamp: Date.now(),
+      ttl: disappearingTtl > 0 ? disappearingTtl : undefined
     });
     const payloadBytes = await invoke('encrypt_message', { message: textBytes(payloadStr), pubKeyBytes: fromHex(friendPubKey, "Peer's public key") });
     // 3. Send only the ciphertext over the Tor stream.
@@ -468,7 +516,11 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
     setSending(true);
     try {
       await sendSigned('text', textToSend);
-      addSent({ text: textToSend });
+      addSent({ 
+        text: textToSend,
+        ttl: disappearingTtl > 0 ? disappearingTtl : undefined,
+        burnAt: disappearingTtl > 0 ? Date.now() + (disappearingTtl * 1000) : undefined
+      });
       setDraft('');
     } catch (err) {
       showNotification('Failed to send message: ' + (err?.message ?? err), 'error');
@@ -501,7 +553,11 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       setSending(true);
       try {
         await sendSigned('media', base64data);
-        addSent({ media: base64data });
+        addSent({ 
+          media: base64data,
+          ttl: disappearingTtl > 0 ? disappearingTtl : undefined,
+          burnAt: disappearingTtl > 0 ? Date.now() + (disappearingTtl * 1000) : undefined
+        });
       } catch (err) {
         showNotification('Failed to send image: ' + (err?.message ?? err), 'error');
       } finally {
@@ -527,16 +583,22 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
             <div title={myId} style={{ flex: 1, minWidth: 0, fontFamily: 'var(--font-mono)', color: 'var(--text-primary)', fontSize: '13px', lineHeight: 1.5, wordBreak: 'break-all', overflowWrap: 'anywhere' }}>
               {myId}
             </div>
-            <button onClick={() => copyToClipboard(onionAddress)} disabled={!onionAddress} title="Copy onion address" style={{ flex: 'none', background: 'var(--tint-strong)', border: 'none', color: 'var(--text-primary)', padding: '5px 10px', borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11px', fontWeight: 500 }}>
-              {copied ? <Check size={13} color="var(--success)"/> : <Copy size={13}/>}
-              {copied ? 'Copied' : 'Copy'}
-            </button>
-            <button onClick={onCopyPublicKey} disabled={!keys?.pub} title={keys?.pub ? 'Copy your public key for your peer' : 'Create or load an identity first'} style={{ flex: 'none', background: 'var(--tint-strong)', border: 'none', color: 'var(--text-primary)', padding: '5px 10px', borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11px', fontWeight: 500 }}>
-              <Key size={13}/> Copy Public Key
-            </button>
-            <button onClick={copyHermesId} disabled={!onionAddress || !keys?.pub} title={onionAddress && keys?.pub ? "Copy combined Hermes ID (onion + public key)" : "Requires active Tor onion address and PGP public key"} style={{ flex: 'none', background: 'var(--tint-strong)', border: 'none', color: 'var(--text-primary)', padding: '5px 10px', borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11px', fontWeight: 500 }}>
-              <Share2 size={13}/> Copy Hermes ID
-            </button>
+            <ClickSpark sparkColor="var(--success)" sparkCount={8}>
+              <button onClick={() => copyToClipboard(onionAddress)} disabled={!onionAddress} title="Copy onion address" style={{ flex: 'none', background: 'var(--tint-strong)', border: 'none', color: 'var(--text-primary)', padding: '5px 10px', borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11px', fontWeight: 500 }}>
+                {copied ? <Check size={13} color="var(--success)"/> : <Copy size={13}/>}
+                {copied ? 'Copied' : 'Copy'}
+              </button>
+            </ClickSpark>
+            <ClickSpark sparkColor="var(--accent)" sparkCount={8}>
+              <button onClick={onCopyPublicKey} disabled={!keys?.pub} title={keys?.pub ? 'Copy your public key for your peer' : 'Create or load an identity first'} style={{ flex: 'none', background: 'var(--tint-strong)', border: 'none', color: 'var(--text-primary)', padding: '5px 10px', borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11px', fontWeight: 500 }}>
+                <Key size={13}/> Copy Public Key
+              </button>
+            </ClickSpark>
+            <ClickSpark sparkColor="var(--accent)" sparkCount={8}>
+              <button onClick={copyHermesId} disabled={!onionAddress || !keys?.pub} title={onionAddress && keys?.pub ? "Copy combined Hermes ID (onion + public key)" : "Requires active Tor onion address and PGP public key"} style={{ flex: 'none', background: 'var(--tint-strong)', border: 'none', color: 'var(--text-primary)', padding: '5px 10px', borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11px', fontWeight: 500 }}>
+                <Share2 size={13}/> Copy Hermes ID
+              </button>
+            </ClickSpark>
           </div>
         </div>
 
@@ -548,43 +610,47 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
             </span>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               {blockedPeers.length > 0 && (
+                <ClickSpark sparkColor="var(--error)" sparkCount={8}>
+                  <button
+                    onClick={() => setShowBlockedModal(true)}
+                    title="View and manage blocked peers"
+                    style={{
+                      background: 'var(--error-wash)',
+                      border: '1px solid var(--error-line)',
+                      color: 'var(--error)',
+                      fontSize: '11px',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '4px',
+                      cursor: 'pointer',
+                      padding: '2px 8px',
+                      borderRadius: '4px'
+                    }}
+                  >
+                    <Ban size={12} /> Blocked ({blockedPeers.length})
+                  </button>
+                </ClickSpark>
+              )}
+              <ClickSpark sparkColor="var(--accent)" sparkCount={6}>
                 <button
-                  onClick={() => setShowBlockedModal(true)}
-                  title="View and manage blocked peers"
+                  onClick={() => setShowPhoneBook(true)}
+                  title="Open Phone Book / Contacts"
                   style={{
-                    background: 'var(--error-wash)',
-                    border: '1px solid var(--error-line)',
-                    color: 'var(--error)',
+                    background: 'transparent',
+                    border: 'none',
+                    color: 'var(--accent-ink)',
                     fontSize: '11px',
                     display: 'flex',
                     alignItems: 'center',
                     gap: '4px',
                     cursor: 'pointer',
-                    padding: '2px 8px',
+                    padding: '2px 6px',
                     borderRadius: '4px'
                   }}
                 >
-                  <Ban size={12} /> Blocked ({blockedPeers.length})
+                  <BookUser size={13} /> Phone Book
                 </button>
-              )}
-              <button
-                onClick={() => setShowPhoneBook(true)}
-                title="Open Phone Book / Contacts"
-                style={{
-                  background: 'transparent',
-                  border: 'none',
-                  color: 'var(--accent-ink)',
-                  fontSize: '11px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '4px',
-                  cursor: 'pointer',
-                  padding: '2px 6px',
-                  borderRadius: '4px'
-                }}
-              >
-                <BookUser size={13} /> Phone Book
-              </button>
+              </ClickSpark>
             </div>
           </div>
           <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
@@ -605,13 +671,17 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
               style={{ flex: '1 1 200px', minWidth: 0, background: 'var(--surface-2)', border: '1px solid var(--panel-border)', color: 'var(--text-primary)', padding: '8px 10px', borderRadius: '6px', fontSize: '12px', fontFamily: 'var(--font-mono)' }}
             />
             {conn ? (
-              <button onClick={handleDisconnect} style={{ flex: 'none', padding: '8px 16px', background: 'var(--error)', color: 'var(--on-accent)', border: 'none', borderRadius: '6px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <WifiOff size={13}/> Disconnect
-              </button>
+              <ClickSpark sparkColor="var(--error)" sparkCount={8}>
+                <button onClick={handleDisconnect} style={{ flex: 'none', padding: '8px 16px', background: 'var(--error)', color: 'var(--on-accent)', border: 'none', borderRadius: '6px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <WifiOff size={13}/> Disconnect
+                </button>
+              </ClickSpark>
             ) : (
-              <button onClick={connectToFriend} disabled={!torOnline || connecting} title={torOnline ? 'Open a Tor circuit to the peer' : 'Wait until Tor is online'} style={{ flex: 'none', padding: '8px 16px', background: 'var(--accent)', color: 'var(--on-accent)', border: 'none', borderRadius: '6px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '6px', opacity: (!torOnline || connecting) ? 0.6 : 1 }}>
-                <Wifi size={13}/> {connecting ? 'Connecting...' : 'Connect'}
-              </button>
+              <ClickSpark sparkColor="var(--accent)" sparkCount={10}>
+                <button onClick={connectToFriend} disabled={!torOnline || connecting} title={torOnline ? 'Open a Tor circuit to the peer' : 'Wait until Tor is online'} style={{ flex: 'none', padding: '8px 16px', background: 'var(--accent)', color: 'var(--on-accent)', border: 'none', borderRadius: '6px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '6px', opacity: (!torOnline || connecting) ? 0.6 : 1 }}>
+                  <Wifi size={13}/> {connecting ? 'Connecting...' : 'Connect'}
+                </button>
+              </ClickSpark>
             )}
           </div>
         </div>
@@ -641,6 +711,37 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
                 <RefreshCw size={11} /> Retry
               </button>
             )}
+            <div className="disappearing-ttl-selector">
+              <ClickSpark sparkColor="#ff5a5f" sparkCount={6}>
+                <button
+                  type="button"
+                  className={`btn-ttl-trigger ${disappearingTtl > 0 ? 'active' : ''}`}
+                  onClick={() => setShowTtlMenu(v => !v)}
+                  title="Configure Disappearing Messages (Self-Destruct TTL)"
+                >
+                  <Flame size={12} color={disappearingTtl > 0 ? "#ff5a5f" : "var(--text-secondary)"} />
+                  <span>{disappearingTtl > 0 ? `Burn: ${DISAPPEARING_PRESETS.find(p => p.seconds === disappearingTtl)?.label || `${disappearingTtl}s`}` : 'Burn: Off'}</span>
+                </button>
+              </ClickSpark>
+              {showTtlMenu && (
+                <div className="ttl-dropdown-menu">
+                  <div style={{ padding: '4px 8px', fontSize: '10px', color: 'var(--text-secondary)', borderBottom: '1px solid var(--panel-border)', marginBottom: '4px' }}>
+                    Auto-Delete Lifespan
+                  </div>
+                  {DISAPPEARING_PRESETS.map(preset => (
+                    <button
+                      key={preset.seconds}
+                      type="button"
+                      className={`ttl-dropdown-item ${disappearingTtl === preset.seconds ? 'selected' : ''}`}
+                      onClick={() => handleSetTtl(preset.seconds)}
+                    >
+                      <span>{preset.label}</span>
+                      {disappearingTtl === preset.seconds && <Check size={12} />}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
             <span style={{ fontSize: '11px', color: keys?.pub ? 'var(--success)' : 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '4px' }}>
               <Key size={12}/> {keys?.pub ? 'PGP Signing Active' : 'Unsigned Mode'}
             </span>
@@ -678,13 +779,15 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
                   )}
                 </div>
                 <div className="req-actions">
-                  <button 
-                    className="btn-req-accept" 
-                    onClick={() => handleAcceptRequest(req)}
-                    title="Accept request, add to Phone Book, and establish encrypted circuit"
-                  >
-                    <Check size={14} /> Accept & Connect
-                  </button>
+                  <ClickSpark sparkColor="var(--accent)" sparkCount={12} sparkRadius={36}>
+                    <button 
+                      className="btn-req-accept" 
+                      onClick={() => handleAcceptRequest(req)}
+                      title="Accept request, add to Phone Book, and establish encrypted circuit"
+                    >
+                      <Check size={14} /> Accept & Connect
+                    </button>
+                  </ClickSpark>
                   <button 
                     className="btn-req-decline" 
                     onClick={() => handleDeclineRequest(req, false)}
@@ -713,21 +816,53 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
               <p style={{ fontSize: '11px', opacity: 0.7 }}>Swap onion addresses and public keys with your peer, then Connect.</p>
             </div>
           ) : (
-            messages.map(msg => (
-              <div key={msg.id} style={{ alignSelf: msg.type === 'sent' ? 'flex-end' : 'flex-start', maxWidth: '75%', display: 'flex', flexDirection: 'column', alignItems: msg.type === 'sent' ? 'flex-end' : 'flex-start' }}>
-                <div style={{ background: msg.type === 'sent' ? 'var(--accent)' : 'var(--tint-strong)', color: msg.type === 'sent' ? 'var(--on-accent)' : 'var(--text-primary)', padding: '10px 14px', borderRadius: msg.type === 'sent' ? '12px 12px 2px 12px' : '12px 12px 12px 2px', fontSize: '14px', wordBreak: 'break-word', border: msg.type === 'sent' ? 'none' : '1px solid var(--panel-border)' }}>
-                  {msg.media ? (
-                    <img src={msg.media} alt="Secure Media" style={{ maxWidth: '100%', borderRadius: '4px', border: '1px solid var(--line-strong)' }}/>
-                  ) : (
-                    msg.text
-                  )}
+            messages.map(msg => {
+              if (msg.type === 'system') {
+                return (
+                  <div key={msg.id} className="system-event-pill">
+                    <Flame size={12} color="#ff7b00" />
+                    <span>{msg.text}</span>
+                  </div>
+                );
+              }
+
+              return (
+                <div 
+                  key={msg.id} 
+                  className={`msg-container ${vaporizingIds.has(msg.id) ? 'vaporizing' : ''}`}
+                  style={{ alignSelf: msg.type === 'sent' ? 'flex-end' : 'flex-start', maxWidth: '75%', display: 'flex', flexDirection: 'column', alignItems: msg.type === 'sent' ? 'flex-end' : 'flex-start' }}
+                >
+                  <div style={{ background: msg.type === 'sent' ? 'var(--accent)' : 'var(--tint-strong)', color: msg.type === 'sent' ? 'var(--on-accent)' : 'var(--text-primary)', padding: '10px 14px', borderRadius: msg.type === 'sent' ? '12px 12px 2px 12px' : '12px 12px 12px 2px', fontSize: '14px', wordBreak: 'break-word', border: msg.type === 'sent' ? 'none' : '1px solid var(--panel-border)', width: '100%', boxSizing: 'border-box' }}>
+                    {msg.media ? (
+                      <img src={msg.media} alt="Secure Media" style={{ maxWidth: '100%', borderRadius: '4px', border: '1px solid var(--line-strong)' }}/>
+                    ) : (
+                      msg.type === 'received' ? (
+                        <ScrambleText text={msg.text} duration={320} />
+                      ) : (
+                        msg.text
+                      )
+                    )}
+                    {msg.burnAt && msg.ttl && (
+                      <DisappearingTimer 
+                        burnAt={msg.burnAt} 
+                        ttl={msg.ttl} 
+                        onBurn={() => handleBurnMessage(msg.id)} 
+                      />
+                    )}
+                  </div>
+                  <div style={{ fontSize: '10px', color: 'var(--text-secondary)', marginTop: '3px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                    <span>{msg.time}</span>
+                    {msg.verified ? (
+                      <span className="badge-pgp-verified" style={{ color: 'var(--success)', display: 'flex', alignItems: 'center', gap: '3px' }}>
+                        <ShieldCheck size={12} className="shield-icon-anim" /> PGP Verified
+                      </span>
+                    ) : (
+                      <span style={{ opacity: 0.5 }}>Unsigned</span>
+                    )}
+                  </div>
                 </div>
-                <div style={{ fontSize: '10px', color: 'var(--text-secondary)', marginTop: '3px', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                  <span>{msg.time}</span>
-                  {msg.verified ? <span style={{ color: 'var(--success)', display: 'flex', alignItems: 'center', gap: '2px' }}><ShieldCheck size={11}/> PGP Verified</span> : <span style={{ opacity: 0.5 }}>Unsigned</span>}
-                </div>
-              </div>
-            ))
+              );
+            })
           )}
           <div ref={messagesEndRef} />
         </div>
@@ -742,9 +877,11 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
             disabled={!conn || sending}
             style={{ flex: 1, background: 'var(--surface-2)', border: '1px solid var(--panel-border)', color: 'var(--text-primary)', padding: '10px 14px', borderRadius: '8px', fontSize: '14px' }}
           />
-          <button type="submit" disabled={!conn || sending || !draft.trim()} style={{ padding: '0 20px', background: (conn && draft.trim()) ? 'var(--accent)' : 'var(--tint-strong)', color: (conn && draft.trim()) ? 'var(--on-accent)' : 'var(--text-secondary)', border: 'none', borderRadius: '8px', cursor: (conn && draft.trim()) ? 'pointer' : 'not-allowed', display: 'flex', alignItems: 'center', gap: '6px' }}>
-            {sending ? "Sending..." : <><Send size={15}/> Send</>}
-          </button>
+          <ClickSpark sparkColor="var(--accent)" sparkCount={10}>
+            <button type="submit" disabled={!conn || sending || !draft.trim()} style={{ padding: '0 20px', background: (conn && draft.trim()) ? 'var(--accent)' : 'var(--tint-strong)', color: (conn && draft.trim()) ? 'var(--on-accent)' : 'var(--text-secondary)', border: 'none', borderRadius: '8px', cursor: (conn && draft.trim()) ? 'pointer' : 'not-allowed', display: 'flex', alignItems: 'center', gap: '6px' }}>
+              {sending ? "Sending..." : <><Send size={15}/> Send</>}
+            </button>
+          </ClickSpark>
         </form>
 
       </div>

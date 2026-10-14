@@ -1,18 +1,6 @@
 import React, { useState } from 'react';
-import { Shield, ArrowRight, Globe, Copy, Check, Activity, Lock, Cpu, Info, CheckCircle2 } from 'lucide-react';
-
-const COUNTRY_FLAGS = {
-  US: '🇺🇸', DE: '🇩🇪', FR: '🇫🇷', NL: '🇳🇱', IS: '🇮🇸', CH: '🇨🇭', SE: '🇸🇪', NO: '🇳🇴',
-  FI: '🇫🇮', GB: '🇬🇧', UK: '🇬🇧', CA: '🇨🇦', AU: '🇦🇺', JP: '🇯🇵', SG: '🇸🇬', RO: '🇷🇴',
-  PL: '🇵🇱', AT: '🇦🇹', CZ: '🇨🇿', ES: '🇪🇸', IT: '🇮🇹', EE: '🇪🇪', LT: '🇱🇹', LV: '🇱🇻',
-  UA: '🇺🇦', IN: '🇮🇳', BR: '🇧🇷', DK: '🇩🇰', BE: '🇧🇪', IE: '🇮🇪', PT: '🇵🇹', GR: '🇬🇷',
-  BG: '🇧🇬', HU: '🇭🇺', SK: '🇸lovakia', SI: '🇸🇮', HR: '🇭🇷', MD: '🇲🇩', RS: '🇷🇸',
-  BA: '🇧🇦', AL: '🇦🇱', MK: '🇲🇰', CY: '🇨🇾', MT: '🇲🇹', LU: '🇱🇺', NZ: '🇳🇿', ZA: '🇿🇦',
-  KR: '🇰🇷', TW: '🇹🇼', HK: '🇭🇰', IL: '🇮🇱', TR: '🇹🇷', MX: '🇲🇽', AR: '🇦🇷', CL: '🇨🇱',
-  CO: '🇨🇴', RU: '🇷🇺', CN: '🇨🇳', ID: '🇮🇩', MY: '🇲🇾', TH: '🇹🇭', VN: '🇻🇳', PH: '🇵🇭',
-  AE: '🇦🇪', SA: '🇸🇦', EG: '🇪🇬', NG: '🇳🇬', KE: '🇰🇪', PE: '🇵🇪', UY: '🇺🇾', CR: '🇨🇷',
-  PA: '🇵🇦', AM: '🇦🇲', GE: '🇬🇪', AZ: '🇦🇿', KZ: '🇰🇿', UZ: '🇺🇿', TOR: '🧅'
-};
+import { Shield, ArrowRight, Globe, Copy, Check, Activity, Lock, Cpu, Info, CheckCircle2, Laptop, Server } from 'lucide-react';
+import './Glassmorphism.css';
 
 export default function CircuitVisualizer({ circuitHops, torReady, via }) {
   const [selectedHop, setSelectedHop] = useState(null);
@@ -21,15 +9,8 @@ export default function CircuitVisualizer({ circuitHops, torReady, via }) {
   // If no hops are currently resolved, show waiting state
   if (!circuitHops || circuitHops.length === 0) {
     return (
-      <div style={{
-        background: 'var(--surface-2)',
-        borderRadius: '8px',
-        padding: '1.25rem',
-        border: '1px solid var(--panel-border)',
-        textAlign: 'center',
-        color: 'var(--text-secondary)'
-      }}>
-        <Globe size={28} style={{ opacity: 0.4, marginBottom: '0.5rem' }} />
+      <div className="glass-card-section" style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '2rem' }}>
+        <Globe size={32} style={{ opacity: 0.4, margin: '0 auto 0.5rem auto' }} />
         <p style={{ fontSize: '13px', margin: 0 }}>
           {torReady ? 'Resolving active circuit path from consensus...' : 'Waiting for Tor to build circuit hops...'}
         </p>
@@ -80,22 +61,14 @@ export default function CircuitVisualizer({ circuitHops, torReady, via }) {
   };
 
   return (
-    <div style={{
-      background: 'var(--surface-2)',
-      borderRadius: '8px',
-      padding: '1.25rem',
-      border: '1px solid var(--panel-border)',
-      display: 'flex',
-      flexDirection: 'column',
-      gap: '1rem'
-    }}>
+    <div className="glass-card-section">
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', fontWeight: 600 }}>
-          <Shield size={15} color="var(--accent)" />
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600 }}>
+          <Shield size={16} color="var(--accent-ink, #38d6ac)" />
           <span>Live 3-Hop Tor Circuit</span>
         </div>
-        <div style={{ fontSize: '11px', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '4px' }}>
-          <Activity size={12} color="var(--success)" />
+        <div style={{ fontSize: '11px', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '5px' }}>
+          <Activity size={12} color="var(--success, #2fb27f)" />
           <span>Select any hop to inspect telemetry</span>
         </div>
       </div>
@@ -106,34 +79,30 @@ export default function CircuitVisualizer({ circuitHops, torReady, via }) {
         alignItems: 'center',
         justifyContent: 'space-between',
         flexWrap: 'wrap',
-        gap: '0.5rem',
+        gap: '0.6rem',
         position: 'relative'
       }}>
         {/* Hop 0: Your Client */}
         <div
           onClick={() => toggleSelect(localNode)}
+          className={`glass-chip ${isSelected(localNode) ? 'selected' : ''}`}
           style={{
             flex: '1 1 110px',
-            background: isSelected(localNode) ? 'var(--tint)' : 'var(--inset)',
-            padding: '10px',
-            borderRadius: '6px',
-            border: isSelected(localNode) ? '1px solid var(--accent)' : '1px solid var(--panel-border)',
             textAlign: 'center',
-            cursor: 'pointer',
-            transition: 'all 0.15s ease-out'
           }}
           title="Click to inspect Local Node telemetry"
         >
-          <div style={{ fontSize: '18px' }}>💻</div>
-          <div style={{ fontSize: '11px', fontWeight: 600, marginTop: '2px' }}>Your Node</div>
+          <div style={{ display: 'flex', justifyContent: 'center', minHeight: '22px', alignItems: 'center' }}>
+            <Laptop size={18} color="var(--accent-ink, #38d6ac)" />
+          </div>
+          <div style={{ fontSize: '11px', fontWeight: 600, marginTop: '4px' }}>Your Node</div>
           <div style={{ fontSize: '10px', color: 'var(--text-secondary)' }}>Local Client</div>
         </div>
 
-        <ArrowRight size={14} color="var(--accent)" style={{ opacity: 0.6 }} />
+        <ArrowRight size={14} color="var(--accent-ink, #38d6ac)" style={{ opacity: 0.5 }} />
 
         {/* Dynamic Hops (Hop 1, 2, 3) */}
         {circuitHops.map((hop, idx) => {
-          const flag = COUNTRY_FLAGS[hop.country_code?.toUpperCase()] || '🌐';
           const isBridge = hop.role === 'Bridge';
           const selected = isSelected(hop);
 
@@ -141,93 +110,91 @@ export default function CircuitVisualizer({ circuitHops, torReady, via }) {
             <React.Fragment key={hop.hop_index || idx}>
               <div
                 onClick={() => toggleSelect(hop)}
+                className={`glass-chip ${selected ? 'selected' : ''}`}
                 style={{
                   flex: '1 1 125px',
-                  background: selected ? 'var(--tint)' : 'var(--inset)',
-                  padding: '10px',
-                  borderRadius: '6px',
-                  border: selected ? '1px solid var(--accent)' : '1px solid var(--panel-border)',
                   textAlign: 'center',
-                  cursor: 'pointer',
-                  transition: 'all 0.15s ease-out'
                 }}
                 title={`Click to inspect Hop #${hop.hop_index} lifecycle`}
               >
-                <div style={{ fontSize: '18px' }}>{flag}</div>
+                <div style={{ display: 'flex', justifyContent: 'center', minHeight: '22px', alignItems: 'center' }}>
+                  {isBridge ? (
+                    <Globe size={18} color="var(--accent-ink, #38d6ac)" />
+                  ) : (
+                    <span className="country-code-badge">{hop.country_code || 'TOR'}</span>
+                  )}
+                </div>
                 <div style={{
                   fontSize: '11px',
                   fontWeight: 600,
-                  marginTop: '2px',
+                  marginTop: '4px',
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
                   whiteSpace: 'nowrap'
                 }}>
                   {hop.nickname || (isBridge ? 'Bridge' : `Hop #${hop.hop_index}`)}
                 </div>
-                <div style={{ fontSize: '10px', color: 'var(--accent)', textTransform: 'uppercase', fontWeight: 500 }}>
+                <div style={{ fontSize: '10px', color: 'var(--accent-ink, #38d6ac)', textTransform: 'uppercase', fontWeight: 600 }}>
                   {hop.role === 'RendezvousPoint' ? 'Rendezvous' : hop.role}
                 </div>
                 <div style={{ fontSize: '10px', color: 'var(--text-secondary)' }}>
-                  {hop.country_name} ({hop.country_code})
+                  {hop.country_name}
                 </div>
                 {hop.rtt_ms && (
-                  <div style={{ fontSize: '9px', color: 'var(--success)', marginTop: '2px' }}>
-                    ⚡ {hop.rtt_ms}ms
+                  <div style={{ fontSize: '9px', color: 'var(--success, #2fb27f)', marginTop: '2px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '3px' }}>
+                    <Activity size={9} />
+                    <span>{hop.rtt_ms}ms</span>
                   </div>
                 )}
               </div>
               {idx < circuitHops.length - 1 && (
-                <ArrowRight size={14} color="var(--accent)" style={{ opacity: 0.6 }} />
+                <ArrowRight size={14} color="var(--accent-ink, #38d6ac)" style={{ opacity: 0.5 }} />
               )}
             </React.Fragment>
           );
         })}
 
-        <ArrowRight size={14} color="var(--accent)" style={{ opacity: 0.6 }} />
+        <ArrowRight size={14} color="var(--accent-ink, #38d6ac)" style={{ opacity: 0.5 }} />
 
         {/* Destination: Onion Service */}
         <div
           onClick={() => toggleSelect(peerNode)}
+          className={`glass-chip ${isSelected(peerNode) ? 'selected' : ''}`}
           style={{
             flex: '1 1 110px',
-            background: isSelected(peerNode) ? 'var(--tint)' : 'var(--inset)',
-            padding: '10px',
-            borderRadius: '6px',
-            border: isSelected(peerNode) ? '1px solid var(--accent)' : '1px solid var(--panel-border)',
             textAlign: 'center',
-            cursor: 'pointer',
-            transition: 'all 0.15s ease-out'
           }}
           title="Click to inspect Destination Peer details"
         >
-          <div style={{ fontSize: '18px' }}>🧅</div>
-          <div style={{ fontSize: '11px', fontWeight: 600, marginTop: '2px' }}>Peer Onion</div>
+          <div style={{ display: 'flex', justifyContent: 'center', minHeight: '22px', alignItems: 'center' }}>
+            <Globe size={18} color="var(--accent-ink, #38d6ac)" />
+          </div>
+          <div style={{ fontSize: '11px', fontWeight: 600, marginTop: '4px' }}>Peer Onion</div>
           <div style={{ fontSize: '10px', color: 'var(--text-secondary)' }}>End-to-End E2EE</div>
         </div>
       </div>
 
       {/* Selected Hop Lifecycle Telemetry Inspector */}
       {selectedHop && (
-        <div style={{
-          background: 'var(--inset)',
-          borderRadius: '8px',
-          border: '1px solid var(--panel-border)',
-          padding: '12px 14px',
+        <div className="glass-chip" style={{
+          padding: '14px 16px',
           display: 'flex',
           flexDirection: 'column',
           gap: '10px',
-          animation: 'fadeIn 0.15s ease-out'
+          cursor: 'default'
         }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <span style={{ fontSize: '18px' }}>
-                {COUNTRY_FLAGS[selectedHop.country_code?.toUpperCase()] || (selectedHop.role === 'LocalClient' ? '💻' : '🌐')}
-              </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              {selectedHop.role === 'LocalClient' ? (
+                <Laptop size={20} color="var(--accent-ink, #38d6ac)" />
+              ) : (
+                <span className="country-code-badge">{selectedHop.country_code || 'TOR'}</span>
+              )}
               <div>
                 <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
                   {selectedHop.nickname || selectedHop.role}
                 </div>
-                <div style={{ fontSize: '10px', color: 'var(--accent)', textTransform: 'uppercase' }}>
+                <div style={{ fontSize: '10px', color: 'var(--accent-ink, #38d6ac)', textTransform: 'uppercase', fontWeight: 600 }}>
                   {selectedHop.role === 'RendezvousPoint' ? 'Hop #3 • Rendezvous Point' : selectedHop.hop_index ? `Hop #${selectedHop.hop_index} • ${selectedHop.role} Relay` : selectedHop.role}
                 </div>
               </div>
@@ -236,33 +203,39 @@ export default function CircuitVisualizer({ circuitHops, torReady, via }) {
               <div style={{
                 fontSize: '11px',
                 padding: '3px 8px',
-                borderRadius: '4px',
-                background: 'var(--tint-strong)',
-                color: 'var(--success)'
+                borderRadius: '5px',
+                background: 'rgba(47, 178, 127, 0.15)',
+                border: '1px solid rgba(47, 178, 127, 0.3)',
+                color: 'var(--success, #2fb27f)',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '4px',
+                fontWeight: 600
               }}>
-                ⚡ {selectedHop.rtt_ms} ms RTT
+                <Activity size={11} />
+                <span>{selectedHop.rtt_ms} ms RTT</span>
               </div>
             )}
           </div>
 
           {/* Details Grid */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '8px' }}>
-            <div style={{ background: 'var(--surface-1)', padding: '8px 10px', borderRadius: '5px', border: '1px solid var(--panel-border)' }}>
+            <div style={{ background: 'rgba(255, 255, 255, 0.03)', padding: '8px 10px', borderRadius: '6px', border: '1px solid rgba(255, 255, 255, 0.06)' }}>
               <div style={{ fontSize: '10px', color: 'var(--text-secondary)' }}>LOCATION & JURISDICTION</div>
               <div style={{ fontSize: '12px', fontWeight: 500, color: 'var(--text-primary)', marginTop: '2px' }}>
                 {selectedHop.country_name} ({selectedHop.country_code})
               </div>
             </div>
 
-            <div style={{ background: 'var(--surface-1)', padding: '8px 10px', borderRadius: '5px', border: '1px solid var(--panel-border)' }}>
+            <div style={{ background: 'rgba(255, 255, 255, 0.03)', padding: '8px 10px', borderRadius: '6px', border: '1px solid rgba(255, 255, 255, 0.06)' }}>
               <div style={{ fontSize: '10px', color: 'var(--text-secondary)' }}>HANDSHAKE / PROTOCOL</div>
-              <div style={{ fontSize: '12px', fontWeight: 500, color: 'var(--accent)', marginTop: '2px' }}>
+              <div style={{ fontSize: '12px', fontWeight: 500, color: 'var(--accent-ink, #38d6ac)', marginTop: '2px' }}>
                 {selectedHop.protocol || 'ntor-v3 (Curve25519)'}
               </div>
             </div>
 
             {selectedHop.version && (
-              <div style={{ background: 'var(--surface-1)', padding: '8px 10px', borderRadius: '5px', border: '1px solid var(--panel-border)' }}>
+              <div style={{ background: 'rgba(255, 255, 255, 0.03)', padding: '8px 10px', borderRadius: '6px', border: '1px solid rgba(255, 255, 255, 0.06)' }}>
                 <div style={{ fontSize: '10px', color: 'var(--text-secondary)' }}>SOFTWARE VERSION</div>
                 <div style={{ fontSize: '12px', fontWeight: 500, color: 'var(--text-primary)', marginTop: '2px' }}>
                   {selectedHop.version}
@@ -274,7 +247,7 @@ export default function CircuitVisualizer({ circuitHops, torReady, via }) {
           {/* Consensus Flags */}
           {selectedHop.flags && selectedHop.flags.length > 0 && (
             <div>
-              <div style={{ fontSize: '10px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
+              <div style={{ fontSize: '10px', color: 'var(--text-secondary)', marginBottom: '5px' }}>
                 DIRECTORY CONSENSUS FLAGS
               </div>
               <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
@@ -283,14 +256,18 @@ export default function CircuitVisualizer({ circuitHops, torReady, via }) {
                     key={i}
                     style={{
                       fontSize: '10px',
-                      padding: '2px 7px',
+                      padding: '2px 8px',
                       borderRadius: '4px',
-                      background: 'var(--tint)',
-                      border: '1px solid var(--panel-border)',
-                      color: 'var(--text-primary)'
+                      background: 'rgba(255, 255, 255, 0.05)',
+                      border: '1px solid rgba(255, 255, 255, 0.08)',
+                      color: 'var(--text-primary)',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '4px'
                     }}
                   >
-                    ✓ {flag}
+                    <CheckCircle2 size={10} color="var(--accent-ink, #38d6ac)" />
+                    <span>{flag}</span>
                   </span>
                 ))}
               </div>
@@ -300,19 +277,19 @@ export default function CircuitVisualizer({ circuitHops, torReady, via }) {
           {/* Fingerprint / Identity */}
           {selectedHop.fingerprint && (
             <div>
-              <div style={{ fontSize: '10px', color: 'var(--text-secondary)', marginBottom: '3px' }}>
+              <div style={{ fontSize: '10px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
                 RELAY RSA FINGERPRINT
               </div>
               <div style={{
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
-                background: 'var(--surface-1)',
+                background: 'rgba(255, 255, 255, 0.03)',
                 padding: '6px 10px',
-                borderRadius: '5px',
-                border: '1px solid var(--panel-border)'
+                borderRadius: '6px',
+                border: '1px solid rgba(255, 255, 255, 0.06)'
               }}>
-                <span style={{ fontSize: '11px', fontFamily: 'monospace', color: 'var(--text-primary)', letterSpacing: '0.5px' }}>
+                <span style={{ fontSize: '11px', fontFamily: 'var(--font-mono)', color: 'var(--text-primary)', letterSpacing: '0.5px' }}>
                   {selectedHop.fingerprint}
                 </span>
                 <button
@@ -320,41 +297,32 @@ export default function CircuitVisualizer({ circuitHops, torReady, via }) {
                   style={{
                     background: 'transparent',
                     border: 'none',
+                    color: 'var(--text-secondary)',
                     cursor: 'pointer',
-                    color: copiedFp ? 'var(--success)' : 'var(--text-secondary)',
-                    padding: '2px 4px',
                     display: 'flex',
                     alignItems: 'center',
                     gap: '4px',
-                    fontSize: '11px'
+                    fontSize: '11px',
+                    padding: '2px 6px',
+                    borderRadius: '4px'
                   }}
-                  title="Copy fingerprint"
+                  title="Copy relay fingerprint"
                 >
-                  {copiedFp ? <Check size={13} /> : <Copy size={13} />}
+                  {copiedFp ? <Check size={12} color="var(--success, #2fb27f)" /> : <Copy size={12} />}
                   <span>{copiedFp ? 'Copied' : 'Copy'}</span>
                 </button>
               </div>
             </div>
           )}
 
-          {/* Role specific context */}
-          <div style={{ fontSize: '10px', color: 'var(--text-secondary)', lineHeight: 1.4, opacity: 0.85 }}>
-            {selectedHop.description || (
-              selectedHop.role === 'Guard'
-                ? 'Your entry relay. Only node that sees your connection, but cannot see destination or payload. Selected via Tor path selection algorithm.'
-                : selectedHop.role === 'Middle'
-                ? 'Intermediate anonymizing hop. Separates Guard from Rendezvous Point to guarantee forward secrecy and isolate endpoints.'
-                : selectedHop.role === 'RendezvousPoint'
-                ? 'Cryptographic rendezvous where your 3-hop circuit meets the peer\'s 3-hop circuit. Neither party knows the other\'s entry/middle relays.'
-                : 'Verified via local Tor directory consensus & GeoIP database.'
-            )}
-          </div>
+          {/* Description */}
+          {selectedHop.description && (
+            <div style={{ fontSize: '11px', color: 'var(--text-secondary)', lineHeight: 1.4, marginTop: '2px' }}>
+              {selectedHop.description}
+            </div>
+          )}
         </div>
       )}
-
-      <div style={{ fontSize: '11px', color: 'var(--text-secondary)', textAlign: 'center', opacity: 0.75 }}>
-        Zero-leakage telemetry: IPs strictly suppressed. Resolved via local Tor directory consensus & GeoIP database.
-      </div>
     </div>
   );
 }

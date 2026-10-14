@@ -59,7 +59,7 @@ const redactSecrets = (text, secrets) => {
 function App() {
   const [activeTab, setActiveTab] = useState('identity');
   const [notification, setNotification] = useState(null);
-  const [keepAlive, setKeepAlive] = useState(false); // Toggle for preserving chat state
+  const [keepAlive, setKeepAlive] = useState(true); // Preserve chat state & active message listeners across tabs
   const [theme, setTheme] = useState(loadTheme);
 
   useEffect(() => { applyTheme(theme); }, [theme]);
@@ -528,8 +528,8 @@ function App() {
                       <Lock size={14}/> Cryptographic Keys (Hex):
                     </p>
                     {isEphemeral && (
-                      <span style={{ fontSize: '0.7rem', padding: '2px 8px', borderRadius: '4px', background: 'var(--warn-wash)', color: 'var(--warn)', border: '1px solid var(--warn-line)', fontWeight: 600 }}>
-                        🔒 RAM-Only Ephemeral Keypair (Volatile)
+                      <span style={{ fontSize: '0.7rem', padding: '2px 8px', borderRadius: '4px', background: 'var(--warn-wash)', color: 'var(--warn)', border: '1px solid var(--warn-line)', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                        <Lock size={12} /> RAM-Only Ephemeral Keypair (Volatile)
                       </span>
                     )}
                   </div>
@@ -551,7 +551,7 @@ function App() {
           <div style={{ display: activeTab === 'files' ? 'flex' : 'none', flexDirection: 'column', gap: '2rem' }}>
               {/* Module 1: Zero-Knowledge Key & Identity Vault */}
               <div>
-                <h2>🔐 Secure Vault Command Center</h2>
+                <h2 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><Lock size={20} color="var(--accent)" /> Secure Vault Command Center</h2>
                 <p className="subtitle" style={{marginBottom: '1rem'}}>Manage in-memory cryptographic identities and local encrypted KDBX vaults (Argon2 + XChaCha20Poly1305).</p>
                 
                 {isEphemeral && (

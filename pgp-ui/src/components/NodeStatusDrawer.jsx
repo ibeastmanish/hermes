@@ -1,7 +1,9 @@
 import React, { useState } from 'react';
 import { X, Shield, Cpu, RefreshCw, Lock, Radio, Server, CheckCircle2, ArrowUpRight, ArrowDownLeft, Activity } from 'lucide-react';
 import CircuitVisualizer from './CircuitVisualizer';
+import ClickSpark from './ClickSpark';
 import { invoke } from '@tauri-apps/api/core';
+import './Glassmorphism.css';
 
 function formatBytes(bytes) {
   if (!bytes || bytes === 0) return '0 B';
@@ -32,41 +34,16 @@ export default function NodeStatusDrawer({ isOpen, onClose, tor, torPhase, onLoc
   const torReady = torPhase === 'online' && !!tor?.ready;
 
   return (
-    <div style={{
-      position: 'fixed',
-      inset: 0,
-      backgroundColor: 'rgba(0, 0, 0, 0.7)',
-      backdropFilter: 'blur(4px)',
-      zIndex: 1000,
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      animation: 'fadeIn 0.2s ease-out'
-    }}>
-      <div style={{
-        background: 'var(--surface-1)',
-        border: '1px solid var(--panel-border)',
-        borderRadius: '12px',
-        width: '90%',
-        maxWidth: '720px',
-        maxHeight: '85vh',
-        overflowY: 'auto',
-        boxShadow: '0 20px 40px rgba(0, 0, 0, 0.5)',
-        display: 'flex',
-        flexDirection: 'column'
-      }}>
+    <div className="glass-modal-overlay" onClick={onClose}>
+      <div className="glass-modal-window" onClick={e => e.stopPropagation()}>
+        
         {/* Drawer Header */}
-        <div style={{
-          padding: '1.25rem 1.5rem',
-          borderBottom: '1px solid var(--panel-border)',
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          background: 'var(--inset)'
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Server size={18} color="var(--accent)" />
-            <span style={{ fontSize: '16px', fontWeight: 600 }}>Hermes Node Status & Network Telemetry</span>
+        <div className="glass-modal-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <Server size={18} color="var(--accent-ink, #38d6ac)" />
+            <span style={{ fontSize: '15px', fontWeight: 600, letterSpacing: '-0.01em', color: 'var(--text-primary)' }}>
+              Hermes Node Status & Network Telemetry
+            </span>
           </div>
           <button
             onClick={onClose}
@@ -75,8 +52,14 @@ export default function NodeStatusDrawer({ isOpen, onClose, tor, torPhase, onLoc
               border: 'none',
               color: 'var(--text-secondary)',
               cursor: 'pointer',
-              padding: '4px'
+              padding: '6px',
+              borderRadius: '6px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              transition: 'all 0.15s ease'
             }}
+            title="Close telemetry inspector"
           >
             <X size={18} />
           </button>
@@ -93,55 +76,47 @@ export default function NodeStatusDrawer({ isOpen, onClose, tor, torPhase, onLoc
           />
 
           {/* Section 2: Session Data Transfer & Tor Bandwidth */}
-          <div style={{
-            background: 'var(--surface-2)',
-            borderRadius: '8px',
-            padding: '1.25rem',
-            border: '1px solid var(--panel-border)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '0.75rem'
-          }}>
+          <div className="glass-card-section">
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', fontWeight: 600 }}>
-                <Activity size={15} color="var(--accent)" />
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600 }}>
+                <Activity size={15} color="var(--accent-ink, #38d6ac)" />
                 <span>Session Data Transfer & Tor Bandwidth</span>
               </div>
-              <div style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
+              <div style={{ fontSize: '11px', color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)' }}>
                 Total: {formatBytes((tor?.bytes_sent || 0) + (tor?.bytes_recv || 0))}
               </div>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '0.75rem' }}>
-              <div style={{ background: 'var(--inset)', padding: '10px', borderRadius: '6px', border: '1px solid var(--panel-border)' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '10px', color: 'var(--text-secondary)' }}>
-                  <ArrowUpRight size={12} color="var(--accent)" />
+              <div className="glass-chip" style={{ cursor: 'default' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '10px', color: 'var(--text-secondary)' }}>
+                  <ArrowUpRight size={13} color="var(--accent-ink, #38d6ac)" />
                   <span>UPLOADED (SENT)</span>
                 </div>
-                <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--text-primary)', marginTop: '3px' }}>
+                <div style={{ fontSize: '16px', fontWeight: 700, color: 'var(--text-primary)', marginTop: '4px', fontFamily: 'var(--font-mono)' }}>
                   {formatBytes(tor?.bytes_sent || 0)}
                 </div>
-                <div style={{ fontSize: '9px', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                <div style={{ fontSize: '10px', color: 'var(--text-secondary)', marginTop: '2px' }}>
                   Over 3-hop Tor stream
                 </div>
               </div>
-              <div style={{ background: 'var(--inset)', padding: '10px', borderRadius: '6px', border: '1px solid var(--panel-border)' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '10px', color: 'var(--success)' }}>
-                  <ArrowDownLeft size={12} color="var(--success)" />
+              <div className="glass-chip" style={{ cursor: 'default' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '10px', color: 'var(--success, #2fb27f)' }}>
+                  <ArrowDownLeft size={13} color="var(--success, #2fb27f)" />
                   <span>DOWNLOADED (RECV)</span>
                 </div>
-                <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--text-primary)', marginTop: '3px' }}>
+                <div style={{ fontSize: '16px', fontWeight: 700, color: 'var(--text-primary)', marginTop: '4px', fontFamily: 'var(--font-mono)' }}>
                   {formatBytes(tor?.bytes_recv || 0)}
                 </div>
-                <div style={{ fontSize: '9px', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                <div style={{ fontSize: '10px', color: 'var(--text-secondary)', marginTop: '2px' }}>
                   From hidden service stream
                 </div>
               </div>
-              <div style={{ background: 'var(--inset)', padding: '10px', borderRadius: '6px', border: '1px solid var(--panel-border)' }}>
+              <div className="glass-chip" style={{ cursor: 'default' }}>
                 <div style={{ fontSize: '10px', color: 'var(--text-secondary)' }}>PEER LATENCY (RTT)</div>
-                <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--success)', marginTop: '3px' }}>
+                <div style={{ fontSize: '16px', fontWeight: 700, color: 'var(--success, #2fb27f)', marginTop: '4px', fontFamily: 'var(--font-mono)' }}>
                   {tor?.peer_rtt_ms ? `${tor.peer_rtt_ms} ms` : 'Standby'}
                 </div>
-                <div style={{ fontSize: '9px', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                <div style={{ fontSize: '10px', color: 'var(--text-secondary)', marginTop: '2px' }}>
                   Rendezvous ping round-trip
                 </div>
               </div>
@@ -149,77 +124,61 @@ export default function NodeStatusDrawer({ isOpen, onClose, tor, torPhase, onLoc
           </div>
 
           {/* Section 3: Kernel Memory Armor & Anti-Forensics */}
-          <div style={{
-            background: 'var(--surface-2)',
-            borderRadius: '8px',
-            padding: '1.25rem',
-            border: '1px solid var(--panel-border)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '0.75rem'
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', fontWeight: 600 }}>
-              <Cpu size={15} color="var(--accent)" />
+          <div className="glass-card-section">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600 }}>
+              <Cpu size={15} color="var(--accent-ink, #38d6ac)" />
               <span>Kernel Memory Armor & Anti-Forensics</span>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.75rem' }}>
-              <div style={{ background: 'var(--inset)', padding: '10px', borderRadius: '6px', border: '1px solid var(--panel-border)' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', color: 'var(--success)' }}>
+              <div className="glass-chip" style={{ cursor: 'default' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', color: 'var(--success, #2fb27f)', fontWeight: 600 }}>
                   <CheckCircle2 size={13} /> MaskedMemory XOR Pad
                 </div>
-                <div style={{ fontSize: '10px', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                <div style={{ fontSize: '10px', color: 'var(--text-secondary)', marginTop: '3px', lineHeight: 1.4 }}>
                   Sensitive keys randomized in RAM to prevent memory dump extraction.
                 </div>
               </div>
-              <div style={{ background: 'var(--inset)', padding: '10px', borderRadius: '6px', border: '1px solid var(--panel-border)' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', color: 'var(--success)' }}>
+              <div className="glass-chip" style={{ cursor: 'default' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', color: 'var(--success, #2fb27f)', fontWeight: 600 }}>
                   <CheckCircle2 size={13} /> ZeroizeOnDrop Active
                 </div>
-                <div style={{ fontSize: '10px', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                <div style={{ fontSize: '10px', color: 'var(--text-secondary)', marginTop: '3px', lineHeight: 1.4 }}>
                   Cryptographic buffers wiped with zeros immediately upon deallocation.
                 </div>
               </div>
-              <div style={{ background: 'var(--inset)', padding: '10px', borderRadius: '6px', border: '1px solid var(--panel-border)' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', color: 'var(--success)' }}>
+              <div className="glass-chip" style={{ cursor: 'default' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', color: 'var(--success, #2fb27f)', fontWeight: 600 }}>
                   <CheckCircle2 size={13} /> Process Anti-Debugger
                 </div>
-                <div style={{ fontSize: '10px', color: 'var(--text-secondary)', marginTop: '2px' }}>
-                  Remote debugger detection armed (exits on attached tracer).
+                <div style={{ fontSize: '10px', color: 'var(--text-secondary)', marginTop: '3px', lineHeight: 1.4 }}>
+                  Remote debugger detection armed (terminates immediately on tracer).
                 </div>
               </div>
             </div>
           </div>
 
           {/* Section 4: Tor Network Telemetry */}
-          <div style={{
-            background: 'var(--surface-2)',
-            borderRadius: '8px',
-            padding: '1.25rem',
-            border: '1px solid var(--panel-border)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '0.75rem'
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', fontWeight: 600 }}>
-              <Radio size={15} color="var(--accent)" />
+          <div className="glass-card-section">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600 }}>
+              <Radio size={15} color="var(--accent-ink, #38d6ac)" />
               <span>Tor Network & Transport Telemetry</span>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '0.75rem' }}>
-              <div style={{ background: 'var(--inset)', padding: '10px', borderRadius: '6px', border: '1px solid var(--panel-border)' }}>
+              <div className="glass-chip" style={{ cursor: 'default' }}>
                 <div style={{ fontSize: '10px', color: 'var(--text-secondary)' }}>CONSENSUS RELAYS</div>
-                <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-primary)', marginTop: '2px' }}>
+                <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-primary)', marginTop: '4px', fontFamily: 'var(--font-mono)' }}>
                   {tor?.relays ? `${tor.relays.toLocaleString()} verified` : 'Downloading...'}
                 </div>
               </div>
-              <div style={{ background: 'var(--inset)', padding: '10px', borderRadius: '6px', border: '1px solid var(--panel-border)' }}>
+              <div className="glass-chip" style={{ cursor: 'default' }}>
                 <div style={{ fontSize: '10px', color: 'var(--text-secondary)' }}>TRANSPORT</div>
-                <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--accent)', marginTop: '2px' }}>
+                <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--accent-ink, #38d6ac)', marginTop: '4px' }}>
                   {tor?.via || 'Direct'}
                 </div>
               </div>
-              <div style={{ background: 'var(--inset)', padding: '10px', borderRadius: '6px', border: '1px solid var(--panel-border)' }}>
+              <div className="glass-chip" style={{ cursor: 'default' }}>
                 <div style={{ fontSize: '10px', color: 'var(--text-secondary)' }}>ONION STATUS</div>
-                <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--success)', marginTop: '2px' }}>
+                <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--success, #2fb27f)', marginTop: '4px' }}>
                   {tor?.onion || 'Starting'}
                 </div>
               </div>
@@ -228,48 +187,59 @@ export default function NodeStatusDrawer({ isOpen, onClose, tor, torPhase, onLoc
 
           {/* Section 5: Quick Actions */}
           <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
-            <button
-              onClick={handleFreshStart}
-              disabled={rebuilding}
-              style={{
-                flex: 1,
-                padding: '10px 16px',
-                background: 'var(--tint-strong)',
-                color: 'var(--text-primary)',
-                border: '1px solid var(--panel-border)',
-                borderRadius: '6px',
-                fontSize: '13px',
-                cursor: rebuilding ? 'not-allowed' : 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '8px'
-              }}
-            >
-              <RefreshCw size={14} className={rebuilding ? 'spin' : ''} />
-              <span>{rebuilding ? 'Rebuilding Circuits...' : 'Fresh Start (Rebuild Circuits)'}</span>
-            </button>
-            <button
-              onClick={() => {
-                onClose();
-                onLockClient();
-              }}
-              style={{
-                padding: '10px 16px',
-                background: 'var(--error-wash)',
-                color: 'var(--error)',
-                border: '1px solid var(--error-line)',
-                borderRadius: '6px',
-                fontSize: '13px',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px'
-              }}
-            >
-              <Lock size={14} />
-              <span>Lock Client Now</span>
-            </button>
+            <ClickSpark sparkColor="var(--accent-ink, #38d6ac)" sparkCount={10} style={{ flex: 1 }}>
+              <button
+                onClick={handleFreshStart}
+                disabled={rebuilding}
+                style={{
+                  width: '100%',
+                  padding: '11px 18px',
+                  background: 'rgba(255, 255, 255, 0.05)',
+                  color: 'var(--text-primary)',
+                  border: '1px solid rgba(255, 255, 255, 0.12)',
+                  borderRadius: '8px',
+                  fontSize: '13px',
+                  fontWeight: 500,
+                  cursor: rebuilding ? 'not-allowed' : 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '8px',
+                  transition: 'all 0.2s ease',
+                  boxShadow: 'inset 0 1px 0 rgba(255, 255, 255, 0.1)'
+                }}
+              >
+                <RefreshCw size={14} className={rebuilding ? 'spin' : ''} />
+                <span>{rebuilding ? 'Rebuilding Circuits...' : 'Fresh Start (Rebuild Circuits)'}</span>
+              </button>
+            </ClickSpark>
+            
+            <ClickSpark sparkColor="#ff5a5f" sparkCount={10}>
+              <button
+                onClick={() => {
+                  onClose();
+                  onLockClient();
+                }}
+                style={{
+                  padding: '11px 18px',
+                  background: 'rgba(239, 68, 68, 0.15)',
+                  color: '#ff5a5f',
+                  border: '1px solid rgba(239, 68, 68, 0.35)',
+                  borderRadius: '8px',
+                  fontSize: '13px',
+                  fontWeight: 500,
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '7px',
+                  transition: 'all 0.2s ease',
+                  boxShadow: 'inset 0 1px 0 rgba(255, 255, 255, 0.1)'
+                }}
+              >
+                <Lock size={14} />
+                <span>Lock Client Now</span>
+              </button>
+            </ClickSpark>
           </div>
 
         </div>

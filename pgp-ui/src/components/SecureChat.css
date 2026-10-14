@@ -374,3 +374,226 @@
   background: var(--accent);
   color: var(--on-accent);
 }
+
+/* --- Cryptographic Animations --- */
+.badge-pgp-verified {
+  animation: badgePop 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+}
+
+@keyframes badgePop {
+  0% {
+    transform: scale(0.5);
+    opacity: 0;
+  }
+  60% {
+    transform: scale(1.15);
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.shield-icon-anim {
+  filter: drop-shadow(0 0 5px var(--success-line, #38d6ac));
+  animation: shieldGlow 1.5s infinite alternate ease-in-out;
+}
+
+@keyframes shieldGlow {
+  from {
+    filter: drop-shadow(0 0 2px var(--success-line, #38d6ac));
+  }
+  to {
+    filter: drop-shadow(0 0 6px var(--success, #22c55e));
+  }
+}
+
+.scramble-text.scrambling {
+  letter-spacing: 0.5px;
+  opacity: 0.9;
+  text-shadow: 0 0 8px rgba(56, 214, 172, 0.6);
+}
+
+.scramble-text.decrypted {
+  animation: decryptReveal 0.2s ease-out;
+}
+
+@keyframes decryptReveal {
+  from {
+    opacity: 0.8;
+    filter: blur(1px);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0);
+  }
+}
+
+/* --- Disappearing Messages (Self-Destructing / Ephemeral) --- */
+.disappearing-ttl-selector {
+  position: relative;
+  display: inline-block;
+}
+
+.btn-ttl-trigger {
+  background: var(--surface-2);
+  border: 1px solid var(--panel-border);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.btn-ttl-trigger.active {
+  background: rgba(255, 90, 95, 0.12);
+  border-color: rgba(255, 90, 95, 0.4);
+  color: #ff5a5f;
+}
+
+.btn-ttl-trigger:hover {
+  background: var(--tint-strong);
+  color: var(--text-primary);
+}
+
+.ttl-dropdown-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 1000;
+  background: var(--surface);
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+  padding: 4px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  min-width: 150px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ttl-dropdown-item {
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  padding: 6px 10px;
+  font-size: 12px;
+  text-align: left;
+  color: var(--text-primary);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  transition: background 0.15s ease;
+}
+
+.ttl-dropdown-item:hover {
+  background: var(--surface-2);
+}
+
+.ttl-dropdown-item.selected {
+  background: rgba(255, 90, 95, 0.15);
+  color: #ff5a5f;
+  font-weight: 600;
+}
+
+/* Ephemeral Message Countdown & Visual Burn Bar */
+.disappearing-timer-wrapper {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+}
+
+.burn-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  font-family: var(--font-mono, monospace);
+  color: #ff7b00;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(255, 123, 0, 0.1);
+  width: fit-content;
+}
+
+.burn-flame-icon {
+  color: #ff7b00;
+}
+
+.burn-progress-track {
+  width: 100%;
+  height: 2px;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.burn-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #ff5a5f, #ff7b00);
+  transition: width 1s linear;
+}
+
+.disappearing-timer-wrapper.urgent .burn-indicator {
+  background: rgba(255, 50, 50, 0.2);
+  color: #ff3344;
+}
+
+.disappearing-timer-wrapper.urgent .burn-progress-fill {
+  background: #ff2233;
+}
+
+.flame-flicker {
+  animation: flameFlicker 0.4s infinite alternate ease-in-out;
+}
+
+@keyframes flameFlicker {
+  0% { transform: scale(1) rotate(-4deg); opacity: 0.8; }
+  100% { transform: scale(1.3) rotate(4deg); opacity: 1; filter: drop-shadow(0 0 4px #ff3344); }
+}
+
+/* Vaporize / Incinerate Animation */
+.msg-container.vaporizing {
+  animation: vaporizeMessage 0.38s forwards cubic-bezier(0.4, 0, 0.2, 1);
+  pointer-events: none;
+}
+
+@keyframes vaporizeMessage {
+  0% {
+    transform: scale(1);
+    opacity: 1;
+    filter: blur(0px);
+  }
+  40% {
+    transform: scale(1.02);
+    filter: blur(2px) drop-shadow(0 0 10px #ff5a5f);
+    opacity: 0.85;
+  }
+  100% {
+    transform: scale(0.85) translateY(-8px);
+    opacity: 0;
+    filter: blur(10px) brightness(1.8);
+  }
+}
+
+/* Disappearing System Message Notification */
+.system-event-pill {
+  align-self: center;
+  background: var(--surface-2);
+  border: 1px solid var(--panel-border);
+  color: var(--text-secondary);
+  font-size: 11px;
+  padding: 4px 12px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0;
+}

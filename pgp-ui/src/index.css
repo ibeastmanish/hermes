@@ -1,13 +1,9 @@
+@import './components/Glassmorphism.css';
+
 /* ============================================================================
    Hermes — "obsidian & verdigris" cryptographic instrument
    Near-black obsidian surfaces, one verdigris (patina teal-green) accent,
-   serif display + monospace technical labels. No external fonts, no
-   glassmorphism, no blue/purple gradient. Class + variable names are kept
-   from the old theme so existing markup inherits the new look.
-
-   This :root block is the default theme. The alternative themes in
-   themes.css override these same tokens under [data-theme="..."], so every
-   colour below must stay a token rather than a literal.
+   serif display + monospace technical labels. No external fonts.
    ========================================================================== */
 
 :root {

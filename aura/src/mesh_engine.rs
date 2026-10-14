@@ -968,10 +968,9 @@ impl TorMeshNode {
         if pad_len > 0 {
             let mut pad_buf = vec![0u8; pad_len.min(65536)];
             let mut remaining = pad_len;
-            let mut rng = rand::thread_rng();
             while remaining > 0 {
                 let to_write = remaining.min(pad_buf.len());
-                rng.fill_bytes(&mut pad_buf[..to_write]);
+                rand::rngs::OsRng.fill_bytes(&mut pad_buf[..to_write]);
                 stream.write_all(&pad_buf[..to_write]).await?;
                 remaining -= to_write;
             }

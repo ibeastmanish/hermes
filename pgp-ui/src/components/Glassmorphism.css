@@ -1,0 +1,147 @@
+/* ============================================================================
+   Glassmorphism 2.0 — High-Assurance Frosted Acrylic & Cybernetic HUD
+   Ultra-deep optical blur, specular rim highlights, and ambient light depth.
+   ========================================================================== */
+
+/* Modal Backdrop Blur */
+.glass-modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(4, 7, 13, 0.75);
+  backdrop-filter: blur(16px) saturate(190%);
+  -webkit-backdrop-filter: blur(16px) saturate(190%);
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  animation: glassFadeIn 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+  padding: 1rem;
+}
+
+@keyframes glassFadeIn {
+  from {
+    opacity: 0;
+    backdrop-filter: blur(0px);
+  }
+  to {
+    opacity: 1;
+    backdrop-filter: blur(16px) saturate(190%);
+  }
+}
+
+/* Glass Floating Window Container */
+.glass-modal-window {
+  background: linear-gradient(135deg, rgba(22, 29, 41, 0.86) 0%, rgba(11, 15, 23, 0.94) 100%);
+  backdrop-filter: blur(36px) saturate(210%);
+  -webkit-backdrop-filter: blur(36px) saturate(210%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 18px;
+  width: 100%;
+  max-width: 740px;
+  max-height: 85vh;
+  overflow-y: auto;
+  box-shadow: 
+    0 32px 72px -12px rgba(0, 0, 0, 0.85),
+    0 0 0 1px rgba(255, 255, 255, 0.08) inset,
+    0 1px 0 rgba(255, 255, 255, 0.22) inset;
+  display: flex;
+  flex-direction: column;
+  animation: glassPop 0.24s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes glassPop {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+/* Glass Header */
+.glass-modal-header {
+  padding: 1.25rem 1.5rem;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.04) 0%, rgba(255, 255, 255, 0.01) 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+/* Glass Inner Sections */
+.glass-card-section {
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.04) 0%, rgba(255, 255, 255, 0.012) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 14px;
+  padding: 1.25rem;
+  box-shadow: 
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 4px 16px rgba(0, 0, 0, 0.25);
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  backdrop-filter: blur(16px);
+}
+
+/* Glass Hop & Metric Chips */
+.glass-chip {
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.035) 0%, rgba(255, 255, 255, 0.01) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  padding: 11px 12px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  cursor: pointer;
+}
+
+.glass-chip:hover {
+  background: linear-gradient(145deg, rgba(56, 214, 172, 0.12) 0%, rgba(56, 214, 172, 0.03) 100%);
+  border-color: rgba(56, 214, 172, 0.4);
+  box-shadow: 
+    0 0 18px rgba(56, 214, 172, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  transform: translateY(-1px);
+}
+
+.glass-chip.selected {
+  background: linear-gradient(145deg, rgba(56, 214, 172, 0.18) 0%, rgba(56, 214, 172, 0.06) 100%);
+  border-color: var(--accent-ink, #38d6ac);
+  box-shadow: 
+    0 0 24px rgba(56, 214, 172, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.3);
+}
+
+/* Minimalist Country ISO Badge */
+.country-code-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 7px;
+  background: rgba(56, 214, 172, 0.12);
+  border: 1px solid rgba(56, 214, 172, 0.28);
+  color: var(--accent-ink, #38d6ac);
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.8px;
+  border-radius: 5px;
+  box-shadow: 0 0 8px rgba(56, 214, 172, 0.12);
+}
+
+/* Frosted Acrylic Custom Scrollbar */
+.glass-modal-window::-webkit-scrollbar {
+  width: 6px;
+}
+.glass-modal-window::-webkit-scrollbar-track {
+  background: transparent;
+}
+.glass-modal-window::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.15);
+  border-radius: 8px;
+}
+.glass-modal-window::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+}
