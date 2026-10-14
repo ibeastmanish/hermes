@@ -1,9 +1,10 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Globe, RefreshCw, Send, ShieldCheck, Check, Copy, Wifi, WifiOff, Link2, Key, Lock } from 'lucide-react';
+import { Globe, RefreshCw, Send, ShieldCheck, Check, Copy, Wifi, WifiOff, Link2, Key, Lock, BookUser, Share2 } from 'lucide-react';
 import './SecureChat.css';
 import { toHex, fromHex, textBytes } from '../hex';
+import PhoneBook from './PhoneBook';
 
 // Images are signed, encrypted and sent inside one Tor message (10 MB limit after encoding).
 const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
@@ -18,6 +19,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
   const [messages, setMessages] = useState([]);
   const [copied, setCopied] = useState(false);
   const [sending, setSending] = useState(false);
+  const [showPhoneBook, setShowPhoneBook] = useState(false);
 
   const torOnline = torPhase === 'online';
   const myId = onionAddress || (torPhase === 'error' ? 'Tor is not connected' : 'Connecting to Tor...');
@@ -37,14 +39,14 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
   // The message listener subscribes once and reads the current identity and pinned peer key
   // through refs, so typing in a field never re-subscribes it (which could double-deliver).
   const latest = useRef({});
-  latest.current = { keys, passphrase, friendPubKey, showNotification };
+  latest.current = { keys, passphrase, friendPubKey, friendId, showNotification };
 
   // Listen for incoming messages from Tor Circuit
   useEffect(() => {
     let unlisten;
     let cancelled = false;
     listen('mesh-message-received', async (event) => {
-      const { keys, passphrase, friendPubKey, showNotification } = latest.current;
+      const { keys, passphrase, friendPubKey, friendId, showNotification } = latest.current;
       const rawBytes = event.payload; // encrypted bytes
 
       // Enforce end-to-end encryption: a message can ONLY be read after it
@@ -95,6 +97,31 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         } catch { isVerified = false; }
       }
 
+      // Strictly Passive Presence: update lastActive for the contact in local storage
+      // without performing any active ping or network roundtrip.
+      try {
+        const rawContacts = localStorage.getItem('hermes_contacts');
+        if (rawContacts) {
+          const parsed = JSON.parse(rawContacts);
+          const senderPub = (payloadObj.pubHex || '').toLowerCase();
+          let modified = false;
+          const updated = parsed.map(c => {
+            const matchesPub = c.pubKeyHex && c.pubKeyHex.toLowerCase() === senderPub;
+            const matchesOnion = c.onion && friendId && c.onion.toLowerCase() === friendId.toLowerCase();
+            if (matchesPub || matchesOnion) {
+              modified = true;
+              return { ...c, lastActive: Date.now() };
+            }
+            return c;
+          });
+          if (modified) {
+            localStorage.setItem('hermes_contacts', JSON.stringify(updated));
+          }
+        }
+      } catch (e) {
+        console.error('Failed to update passive presence:', e);
+      }
+
       setMessages(prev => [...prev, {
         id: Date.now() + Math.random(),
         text,
@@ -127,6 +154,37 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
     } catch (e) {
       showNotification('Could not copy: ' + e, 'error');
     }
+  };
+
+  const copyHermesId = async () => {
+    if (!onionAddress || !keys?.pub) return;
+    try {
+      const hid = await invoke('format_hermes_id', { onion: onionAddress, pubKeyHex: keys.pub });
+      await navigator.clipboard.writeText(hid);
+      showNotification('Hermes ID copied! Share this unified ID with your peer.', 'success');
+    } catch (e) {
+      showNotification(`Failed to format Hermes ID: ${e}`, 'error');
+    }
+  };
+
+  const handlePeerInput = async (value) => {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('hermes:') || trimmed.startsWith('hermes://')) {
+      try {
+        const parsed = await invoke('parse_hermes_id', { input: trimmed });
+        if (parsed.onion) {
+          setFriendId(parsed.onion);
+          if (parsed.pub_key_hex) {
+            setFriendPubKey(parsed.pub_key_hex);
+          }
+          showNotification('Hermes ID unpacked: Onion address and PGP public key configured!', 'success');
+          return;
+        }
+      } catch (err) {
+        // Still typing or invalid formatting
+      }
+    }
+    setFriendId(trimmed);
   };
 
   const connectToFriend = async () => {
@@ -265,19 +323,42 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
             <button onClick={onCopyPublicKey} disabled={!keys?.pub} title={keys?.pub ? 'Copy your public key for your peer' : 'Create or load an identity first'} style={{ flex: 'none', background: 'var(--tint-strong)', border: 'none', color: 'var(--text-primary)', padding: '5px 10px', borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11px', fontWeight: 500 }}>
               <Key size={13}/> Copy Public Key
             </button>
+            <button onClick={copyHermesId} disabled={!onionAddress || !keys?.pub} title={onionAddress && keys?.pub ? "Copy combined Hermes ID (onion + public key)" : "Requires active Tor onion address and PGP public key"} style={{ flex: 'none', background: 'var(--tint-strong)', border: 'none', color: 'var(--text-primary)', padding: '5px 10px', borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11px', fontWeight: 500 }}>
+              <Share2 size={13}/> Copy Hermes ID
+            </button>
           </div>
         </div>
 
         {/* Connect to Friend */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', minWidth: 0 }}>
-          <div style={{ fontSize: '11px', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '4px' }}>
-            <Link2 size={13} color="var(--accent)"/> Connect to Peer via Tor Onion Link:
+          <div style={{ fontSize: '11px', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+              <Link2 size={13} color="var(--accent)"/> Connect to Peer via Tor Onion Link or Hermes ID:
+            </span>
+            <button
+              onClick={() => setShowPhoneBook(true)}
+              title="Open Phone Book / Contacts"
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: 'var(--accent-ink)',
+                fontSize: '11px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '4px',
+                cursor: 'pointer',
+                padding: '2px 6px',
+                borderRadius: '4px'
+              }}
+            >
+              <BookUser size={13} /> Phone Book
+            </button>
           </div>
           <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
             <input
               value={friendId}
-              onChange={e => setFriendId(e.target.value.trim())}
-              placeholder="Peer's address (…xyz.onion)"
+              onChange={e => handlePeerInput(e.target.value)}
+              placeholder="Peer's address (…xyz.onion or hermes:…)"
               disabled={conn || connecting}
               spellCheck={false}
               style={{ flex: '2 1 280px', minWidth: 0, background: 'var(--surface-2)', border: '1px solid var(--panel-border)', color: 'var(--text-primary)', padding: '8px 10px', borderRadius: '6px', fontSize: '12px', fontFamily: 'var(--font-mono)' }}
@@ -376,6 +457,18 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         </form>
 
       </div>
+
+      <PhoneBook
+        isOpen={showPhoneBook}
+        onClose={() => setShowPhoneBook(false)}
+        onSelectContact={(c) => {
+          setFriendId(c.onion);
+          if (c.pubKeyHex) setFriendPubKey(c.pubKeyHex);
+          setShowPhoneBook(false);
+          showNotification(`Loaded contact '${c.alias}'`, 'success');
+        }}
+        showNotification={showNotification}
+      />
     </div>
   );
 }

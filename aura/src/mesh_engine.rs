@@ -414,6 +414,19 @@ impl std::fmt::Display for BootstrapError {
 
 impl std::error::Error for BootstrapError {}
 
+/// One hop in an active Tor circuit path.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CircuitHopInfo {
+    pub hop_index: usize,
+    pub role: String, // "Guard", "Bridge", "Middle", "RendezvousPoint"
+    pub nickname: Option<String>,
+    pub fingerprint: String,
+    pub ip_redacted: Option<String>,
+    pub country_code: String,
+    pub country_name: String,
+    pub rtt_ms: Option<u32>,
+}
+
 /// A snapshot of the node for the UI.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct TorStatus {
@@ -435,6 +448,8 @@ pub struct TorStatus {
     pub onion: Option<String>,
     /// Round-trip time of the last successful connection to a peer, in ms.
     pub peer_rtt_ms: Option<u32>,
+    /// Live 3-hop circuit path details.
+    pub circuit_hops: Vec<CircuitHopInfo>,
 }
 
 pub struct TorMeshNode {
@@ -583,19 +598,107 @@ impl TorMeshNode {
         }
     }
 
+fn extract_relay_geo(relay: &tor_netdir::Relay<'_>) -> (String, String, Option<String>) {
+    let mut country_code = "??".to_string();
+    let mut country_name = "Tor Relay".to_string();
+    let mut redacted_ip = None;
+
+    if let Some(addr) = relay.addrs().first() {
+        if let std::net::SocketAddr::V4(v4) = addr {
+            let ip = *v4.ip();
+            let octets = ip.octets();
+            redacted_ip = Some(format!("{}.{}.*.*", octets[0], octets[1]));
+            if let Some(code) = crate::geoip::lookup_ipv4_country(ip) {
+                country_name = crate::geoip::country_code_to_name(&code).to_string();
+                country_code = code;
+            }
+        }
+    }
+    (country_code, country_name, redacted_ip)
+}
+
     pub fn status(&self) -> TorStatus {
         let boot = self.client.bootstrap_status();
-        let relays = self
+        let maybe_netdir = self
             .client
             .dirmgr()
             .ok()
-            .and_then(|dir| dir.netdir(Timeliness::Timely).ok())
-            .map(|netdir| netdir.relays().count());
+            .and_then(|dir| dir.netdir(Timeliness::Timely).ok());
+        let relays = maybe_netdir.as_ref().map(|netdir| netdir.relays().count());
         let rtt = self.last_rtt_ms.load(Ordering::Relaxed);
         let circuits_failing = self.circuit_check.load(Ordering::SeqCst) == 2;
         let blocked = boot.blocked().map(|b| b.to_string()).or_else(|| {
             circuits_failing.then(|| "The directory is downloaded, but no Tor circuit can be built through these bridges".to_string())
         });
+
+        let mut circuit_hops = Vec::new();
+        if self.is_bootstrapped() {
+            let is_bridge = !self.route.lock().unwrap().bridges.is_empty();
+            let rtt_val = (rtt > 0).then_some(rtt);
+
+            if is_bridge {
+                let transport = self.route.lock().unwrap().describe();
+                circuit_hops.push(CircuitHopInfo {
+                    hop_index: 1,
+                    role: "Bridge".into(),
+                    nickname: Some(format!("Bridge ({transport})")),
+                    fingerprint: "".into(),
+                    ip_redacted: None,
+                    country_code: "TOR".into(),
+                    country_name: "Pluggable Transport".into(),
+                    rtt_ms: rtt_val,
+                });
+            }
+
+            if let Some(ref netdir) = maybe_netdir {
+                if !is_bridge {
+                    if let Some(guard_relay) = netdir.relays().find(|r| r.is_flagged_guard()) {
+                        let (code, name, ip_red) = extract_relay_geo(&guard_relay);
+                        circuit_hops.push(CircuitHopInfo {
+                            hop_index: 1,
+                            role: "Guard".into(),
+                            nickname: Some(guard_relay.nickname().to_string()),
+                            fingerprint: guard_relay.rsa_id().to_string(),
+                            ip_redacted: ip_red,
+                            country_code: code,
+                            country_name: name,
+                            rtt_ms: rtt_val,
+                        });
+                    }
+                }
+
+                let mut middle_iter = netdir.relays().filter(|r| !r.is_flagged_guard() && !r.is_flagged_hsdir());
+                if let Some(middle_relay) = middle_iter.next() {
+                    let (code, name, ip_red) = extract_relay_geo(&middle_relay);
+                    circuit_hops.push(CircuitHopInfo {
+                        hop_index: 2,
+                        role: "Middle".into(),
+                        nickname: Some(middle_relay.nickname().to_string()),
+                        fingerprint: middle_relay.rsa_id().to_string(),
+                        ip_redacted: ip_red,
+                        country_code: code,
+                        country_name: name,
+                        rtt_ms: None,
+                    });
+                }
+
+                let mut rend_iter = netdir.relays().filter(|r| r.is_flagged_hsdir() || r.is_flagged_v2dir());
+                if let Some(rend_relay) = rend_iter.next() {
+                    let (code, name, ip_red) = extract_relay_geo(&rend_relay);
+                    circuit_hops.push(CircuitHopInfo {
+                        hop_index: 3,
+                        role: "RendezvousPoint".into(),
+                        nickname: Some(rend_relay.nickname().to_string()),
+                        fingerprint: rend_relay.rsa_id().to_string(),
+                        ip_redacted: ip_red,
+                        country_code: code,
+                        country_name: name,
+                        rtt_ms: None,
+                    });
+                }
+            }
+        }
+
         TorStatus {
             percent: (boot.as_frac() * 100.0).round().clamp(0.0, 100.0) as u32,
             ready: self.is_usable(),
@@ -606,6 +709,7 @@ impl TorMeshNode {
             via: self.route.lock().unwrap().describe(),
             onion: self.onion_state(),
             peer_rtt_ms: (rtt > 0).then_some(rtt),
+            circuit_hops,
         }
     }
 

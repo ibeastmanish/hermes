@@ -521,6 +521,83 @@ fn toggle_headless(app_handle: AppHandle, hide: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn format_hermes_id(onion: String, pub_key_hex: String) -> Result<String, String> {
+    aura::hermes_id::format_hermes_id(&onion, &pub_key_hex).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn parse_hermes_id(input: String) -> Result<aura::hermes_id::HermesIdentityBundle, String> {
+    aura::hermes_id::parse_hermes_id(&input).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_lock_status(app: AppHandle) -> Result<serde_json::Value, String> {
+    let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let lock_file = app_dir.join("hermes_app.lock");
+    Ok(serde_json::json!({
+        "is_configured": lock_file.exists(),
+    }))
+}
+
+#[tauri::command]
+async fn setup_master_lock(password: String, app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        let app_dir = app.path().app_data_dir().map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        std::fs::create_dir_all(&app_dir)?;
+        let lock_file = app_dir.join("hermes_app.lock");
+
+        use argon2::Argon2;
+        use rand::Rng;
+        let mut salt = [0u8; 16];
+        rand::thread_rng().fill(&mut salt);
+        let mut hash_bytes = [0u8; 32];
+        Argon2::default().hash_password_into(password.as_bytes(), &salt, &mut hash_bytes)
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
+        let mut record = Vec::with_capacity(48);
+        record.extend_from_slice(&salt);
+        record.extend_from_slice(&hash_bytes);
+        std::fs::write(&lock_file, record)?;
+        Ok(())
+    }).await
+}
+
+#[tauri::command]
+async fn verify_master_lock(password: String, app: AppHandle) -> Result<bool, String> {
+    blocking(move || {
+        let app_dir = app.path().app_data_dir().map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        let lock_file = app_dir.join("hermes_app.lock");
+        if !lock_file.exists() {
+            return Ok(true);
+        }
+
+        let record = std::fs::read(&lock_file)?;
+        if record.len() < 48 {
+            return Ok(false);
+        }
+
+        let salt = &record[0..16];
+        let expected_hash = &record[16..48];
+
+        use argon2::Argon2;
+        let mut actual_hash = [0u8; 32];
+        Argon2::default().hash_password_into(password.as_bytes(), salt, &mut actual_hash)
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
+        Ok(actual_hash == expected_hash)
+    }).await
+}
+
+#[tauri::command]
+async fn fresh_start_tor(state: tauri::State<'_, AppState>, app: AppHandle) -> Result<String, String> {
+    {
+        let mut node_lock = state.tor_node.lock().await;
+        *node_lock = None;
+    }
+    start_tor_node(false, Vec::new(), None, Some(true), Some(true), state, app).await
+}
+
 const MOAT_DEFAULTS_URL: &str = "https://bridges.torproject.org/moat/circumvention/defaults";
 
 /// POST to Moat, through `proxy` if given.
@@ -673,7 +750,13 @@ pub fn run() {
       send_mesh_message,
       get_telemetry,
       toggle_headless,
-      request_bridges
+      request_bridges,
+      format_hermes_id,
+      parse_hermes_id,
+      get_lock_status,
+      setup_master_lock,
+      verify_master_lock,
+      fresh_start_tor
     ])
     .build(tauri::generate_context!())
     .expect("error while running tauri application")

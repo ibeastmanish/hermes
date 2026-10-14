@@ -6,6 +6,8 @@ import SecureChat from './components/SecureChat';
 import SystemLogs from './components/SystemLogs';
 import Settings from './components/Settings';
 import TextCryptography from './components/TextCryptography';
+import NodeStatusDrawer from './components/NodeStatusDrawer';
+import AppLockModal from './components/AppLockModal';
 import { applyTheme, loadTheme } from './themes';
 import { PREF_KEYS, readPref, torStartOptions } from './prefs';
 import { toHex, fromHex } from './hex';
@@ -70,6 +72,9 @@ function App() {
   
   const [inFile, setInFile] = useState('');
   const [outFile, setOutFile] = useState('');
+  const [isEphemeral, setIsEphemeral] = useState(false);
+  const [isAppLocked, setIsAppLocked] = useState(false);
+  const [isDrawerOpen, setIsDrawerOpen] = useState(false);
 
   // System Audit Logs State
   const [logs, setLogs] = useState([
@@ -182,6 +187,30 @@ function App() {
     setTimeout(() => setNotification(null), 3500);
   }, []);
 
+  // Check if master lock is configured on startup and engage lock screen
+  useEffect(() => {
+    invoke('get_lock_status')
+      .then(res => {
+        if (res?.is_configured) {
+          setIsAppLocked(true);
+        }
+      })
+      .catch(console.error);
+  }, []);
+
+  // Panic Lock keyboard shortcut: Ctrl+L or Cmd+L
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        setIsAppLocked(true);
+        showNotification('Node Panic Locked! Passphrase required.', 'info');
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [showNotification]);
+
   // Start Tor (or re-apply changed bridge settings). Safe to call again, even while connecting:
   // the backend keeps one node, and a newer call replaces an older one that is still waiting.
   // `nextMethod`: the user asked to reconnect, so if Tor is still stuck, try another way in.
@@ -236,6 +265,7 @@ function App() {
       if (algo === 'rsa') showNotification('Generating an RSA-4096 key; this can take a while on slower machines...', 'success');
       const res = await invoke('create_identity', { passphrase, userId: userId.trim() || 'Anonymous', algo });
       setKeys({ pub: toHex(res[0]), priv: toHex(res[1]) });
+      setIsEphemeral(false);
       showNotification('Permanent node identity created successfully!');
       addLog('SUCCESS', 'CRYPTO', 'Permanent OpenPGP Node Identity generated', `Alias: ${userId || 'Anonymous'}`);
       addLog('INFO', 'SECURITY', 'Private key is protected by your passphrase (OpenPGP S2K)');
@@ -249,8 +279,9 @@ function App() {
     try {
       const res = await invoke('start_temporary_chat');
       setKeys({ pub: toHex(res[0]), priv: toHex(res[1]) });
-      showNotification('Temporary ephemeral session keys generated');
-      addLog('INFO', 'CRYPTO', 'Temporary ephemeral keypair generated (Memory-Only)');
+      setIsEphemeral(true);
+      showNotification('Temporary ephemeral session keys generated (RAM-Only)');
+      addLog('INFO', 'CRYPTO', 'Temporary ephemeral keypair generated (Memory-Only, Zero Disk Footprint)');
     } catch (e) { 
       showNotification(e.toString(), 'error'); 
       addLog('ERROR', 'CRYPTO', 'Failed to generate ephemeral keys', e.toString());
@@ -259,6 +290,9 @@ function App() {
 
   const handleSaveVault = async () => {
     try {
+      if (isEphemeral) {
+        throw new Error("Ephemeral session keys exist strictly in volatile RAM. Saving to disk vault is prohibited to prevent forensic leaks.");
+      }
       if (!keys?.pub || !keys?.priv) throw new Error("No active cryptographic keys to save. Generate or create an identity first.");
       if (!passphrase) throw new Error("Master Passphrase is required to encrypt the vault.");
       const targetPath = vaultPath.trim() || 'my_vault.kdbx';
@@ -278,6 +312,7 @@ function App() {
       const targetPath = vaultPath.trim() || 'my_vault.kdbx';
       const [pub, priv, loadedFrom] = await invoke('load_vault', { passphrase, path: targetPath });
       setKeys({ pub: toHex(pub), priv: toHex(priv) });
+      setIsEphemeral(false);
       setVaultLocation(loadedFrom);
       showNotification(`Vault decrypted and loaded from ${loadedFrom}`, 'success');
       addLog('SUCCESS', 'VAULT', 'Vault decrypted & identity keys restored to active memory', loadedFrom);
@@ -356,6 +391,9 @@ function App() {
         <button className={`nav-btn ${activeTab === 'settings' ? 'active' : ''}`} onClick={() => setActiveTab('settings')}>
           <SettingsIcon size={18} /> Settings
         </button>
+        <button className="nav-btn" onClick={() => setIsAppLocked(true)} title="Panic Lock Node (Ctrl+L)" style={{ color: 'var(--warn, #f59e0b)' }}>
+          <Lock size={18} /> Lock Node
+        </button>
 
         <div style={{ margin: '1rem 0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0.5rem', background: 'var(--inset)', borderRadius: '6px', border: '1px solid var(--panel-border)' }}>
           <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Chat Keep-Alive</span>
@@ -369,19 +407,37 @@ function App() {
           </label>
         </div>
 
-        <div style={{ marginTop: 'auto', padding: '1rem', background: 'var(--inset-strong)', borderRadius: '8px', border: '1px solid var(--panel-border)', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+        <div 
+          onClick={() => setIsDrawerOpen(true)}
+          title="Click to view Tor 3-Hop Circuit Visualizer & Security Telemetry"
+          style={{ 
+            marginTop: 'auto', 
+            padding: '1rem', 
+            background: 'var(--inset-strong)', 
+            borderRadius: '8px', 
+            border: '1px solid var(--panel-border)', 
+            display: 'flex', 
+            flexDirection: 'column', 
+            gap: '0.5rem',
+            cursor: 'pointer',
+            transition: 'border-color 0.2s'
+          }}
+          onMouseEnter={e => e.currentTarget.style.borderColor = 'var(--accent)'}
+          onMouseLeave={e => e.currentTarget.style.borderColor = 'var(--panel-border)'}
+        >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
               <Server size={14}/> SYSTEM STATUS
             </span>
             <button
               title="Run in Headless Node Mode: hide the window and keep routing. Click the Dock icon to bring it back."
-              onClick={async () => {
+              onClick={async (e) => {
+                e.stopPropagation();
                 try {
                   await invoke('toggle_headless', { hide: true });
                   addLog('INFO', 'NETWORK', 'Window hidden: node running headless in the background');
-                } catch (e) {
-                  showNotification('Headless mode failed: ' + e, 'error');
+                } catch (err) {
+                  showNotification('Headless mode failed: ' + err, 'error');
                 }
               }}
               style={{ background: 'transparent', border: '1px solid var(--accent)', color: 'var(--accent-ink)', fontSize: '0.65rem', padding: '2px 8px', borderRadius: '4px' }}>
@@ -396,10 +452,13 @@ function App() {
             <p style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', lineHeight: 1.4, overflowWrap: 'anywhere' }}>{torDetail}</p>
           )}
           {(torPhase === 'error' || tor?.blocked) && (
-            <button onClick={reconnectTor} style={{ background: 'transparent', border: '1px solid var(--accent)', color: 'var(--accent-ink)', fontSize: '0.75rem', padding: '4px 8px', borderRadius: '4px' }}>
+            <button onClick={(e) => { e.stopPropagation(); reconnectTor(); }} style={{ background: 'transparent', border: '1px solid var(--accent)', color: 'var(--accent-ink)', fontSize: '0.75rem', padding: '4px 8px', borderRadius: '4px' }}>
               <RefreshCw size={12}/> {torPhase === 'error' ? 'Retry Tor' : 'Reconnect'}
             </button>
           )}
+          <div style={{ marginTop: '2px', fontSize: '0.7rem', color: 'var(--accent)', display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '4px' }}>
+            <span>Telemetry Drawer ↗</span>
+          </div>
         </div>
       </div>
 
@@ -464,9 +523,16 @@ function App() {
               />
               {keys && (
                 <div className="result-box">
-                  <p style={{color: 'var(--success)', marginBottom: '0.5rem', display: 'flex', alignItems: 'center', gap: '0.5rem'}}>
-                    <Lock size={14}/> Cryptographic Keys (Hex):
-                  </p>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+                    <p style={{color: 'var(--success)', margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem'}}>
+                      <Lock size={14}/> Cryptographic Keys (Hex):
+                    </p>
+                    {isEphemeral && (
+                      <span style={{ fontSize: '0.7rem', padding: '2px 8px', borderRadius: '4px', background: 'var(--warn-wash)', color: 'var(--warn)', border: '1px solid var(--warn-line)', fontWeight: 600 }}>
+                        🔒 RAM-Only Ephemeral Keypair (Volatile)
+                      </span>
+                    )}
+                  </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                     <span><strong>Public:</strong> {keys.pub.substring(0, 32)}...</span>
                     <button onClick={copyPublicKey} style={{ padding: '2px 10px', fontSize: '0.75rem', background: 'var(--tint-strong)', color: 'var(--text-primary)', border: '1px solid var(--panel-border)' }}>
@@ -488,6 +554,13 @@ function App() {
                 <h2>🔐 Secure Vault Command Center</h2>
                 <p className="subtitle" style={{marginBottom: '1rem'}}>Manage in-memory cryptographic identities and local encrypted KDBX vaults (Argon2 + XChaCha20Poly1305).</p>
                 
+                {isEphemeral && (
+                  <div style={{ padding: '0.75rem 1rem', background: 'var(--warn-wash)', border: '1px solid var(--warn-line)', borderRadius: '8px', color: 'var(--warn)', fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '1.25rem' }}>
+                    <AlertCircle size={16} style={{ flexShrink: 0 }} />
+                    <span><strong>Forensic Protection Active:</strong> Ephemeral session keys exist strictly in volatile RAM to guarantee forward secrecy and zero disk residue. Saving them to disk vault is prohibited.</span>
+                  </div>
+                )}
+
                 <div style={{ background: 'var(--inset)', padding: '1rem', borderRadius: '8px', border: '1px solid var(--panel-border)', marginBottom: '1.25rem' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
                     <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
@@ -498,11 +571,11 @@ function App() {
                       fontFamily: 'monospace', 
                       padding: '2px 8px', 
                       borderRadius: '4px',
-                      background: keys?.pub ? 'var(--success-wash)' : 'var(--error-wash)',
-                      color: keys?.pub ? 'var(--success)' : 'var(--error)',
-                      border: `1px solid ${keys?.pub ? 'var(--success-line)' : 'var(--error-line)'}`
+                      background: keys?.pub ? (isEphemeral ? 'var(--warn-wash)' : 'var(--success-wash)') : 'var(--error-wash)',
+                      color: keys?.pub ? (isEphemeral ? 'var(--warn)' : 'var(--success)') : 'var(--error)',
+                      border: `1px solid ${keys?.pub ? (isEphemeral ? 'var(--warn-line)' : 'var(--success-line)') : 'var(--error-line)'}`
                     }}>
-                      {keys?.pub ? '● IDENTITY LOADED IN MEMORY' : '○ NO ACTIVE IDENTITY'}
+                      {keys?.pub ? (isEphemeral ? '● EPHEMERAL IN-RAM' : '● IDENTITY LOADED IN MEMORY') : '○ NO ACTIVE IDENTITY'}
                     </span>
                   </div>
                   {keys?.pub && (
@@ -535,7 +608,19 @@ function App() {
                 </div>
 
                 <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
-                  <button onClick={handleSaveVault} style={{ background: 'var(--accent)', flex: 1, minWidth: '180px' }}>
+                  <button 
+                    onClick={handleSaveVault} 
+                    disabled={isEphemeral || !keys?.pub}
+                    title={isEphemeral ? "Ephemeral keys cannot be saved to disk" : "Save identity keys to encrypted KDBX vault"}
+                    style={{ 
+                      background: isEphemeral ? 'var(--tint-strong)' : 'var(--accent)', 
+                      color: isEphemeral ? 'var(--text-secondary)' : 'var(--on-accent)',
+                      opacity: isEphemeral ? 0.6 : 1,
+                      cursor: isEphemeral ? 'not-allowed' : 'pointer',
+                      flex: 1, 
+                      minWidth: '180px' 
+                    }}
+                  >
                     <Save size={16} /> Save Identity to Vault
                   </button>
                   <button onClick={handleLoadVault} style={{ background: 'var(--accent)', flex: 1, minWidth: '180px' }}>
@@ -602,6 +687,21 @@ function App() {
             Created by <strong>._neutron_.</strong> (GitHub: <a href="https://github.com/futuretonight" target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', textDecoration: 'none' }}>futuretonight</a>)
           </div>
         </div>
+
+      <NodeStatusDrawer
+        isOpen={isDrawerOpen}
+        onClose={() => setIsDrawerOpen(false)}
+        tor={tor}
+        torPhase={torPhase}
+        onLockClient={() => setIsAppLocked(true)}
+        showNotification={showNotification}
+      />
+
+      <AppLockModal
+        isLocked={isAppLocked}
+        onUnlock={() => setIsAppLocked(false)}
+        showNotification={showNotification}
+      />
 
       {notification && (
         <div className={`notification ${notification.type} show-notification`}>

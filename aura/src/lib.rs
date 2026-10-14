@@ -6,6 +6,8 @@ use std::path::Path;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub mod mesh_engine;
+pub mod geoip;
+pub mod hermes_id;
 
 pub struct PublicKey {
     pub bytes: Vec<u8>,
