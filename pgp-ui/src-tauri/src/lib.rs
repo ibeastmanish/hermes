@@ -543,21 +543,10 @@ fn get_lock_status(app: AppHandle) -> Result<serde_json::Value, String> {
 #[tauri::command]
 async fn setup_master_lock(password: String, app: AppHandle) -> Result<(), String> {
     blocking(move || {
-        let app_dir = app.path().app_data_dir().map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        let app_dir = app.path().app_data_dir().map_err(|e| anyhow::anyhow!("{e}"))?;
         std::fs::create_dir_all(&app_dir)?;
         let lock_file = app_dir.join("hermes_app.lock");
-
-        use argon2::Argon2;
-        use rand::Rng;
-        let mut salt = [0u8; 16];
-        rand::thread_rng().fill(&mut salt);
-        let mut hash_bytes = [0u8; 32];
-        Argon2::default().hash_password_into(password.as_bytes(), &salt, &mut hash_bytes)
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-
-        let mut record = Vec::with_capacity(48);
-        record.extend_from_slice(&salt);
-        record.extend_from_slice(&hash_bytes);
+        let record = aura::create_app_lock_record(&password)?;
         std::fs::write(&lock_file, record)?;
         Ok(())
     }).await
@@ -566,26 +555,15 @@ async fn setup_master_lock(password: String, app: AppHandle) -> Result<(), Strin
 #[tauri::command]
 async fn verify_master_lock(password: String, app: AppHandle) -> Result<bool, String> {
     blocking(move || {
-        let app_dir = app.path().app_data_dir().map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        let app_dir = app.path().app_data_dir().map_err(|e| anyhow::anyhow!("{e}"))?;
         let lock_file = app_dir.join("hermes_app.lock");
         if !lock_file.exists() {
             return Ok(true);
         }
 
         let record = std::fs::read(&lock_file)?;
-        if record.len() < 48 {
-            return Ok(false);
-        }
-
-        let salt = &record[0..16];
-        let expected_hash = &record[16..48];
-
-        use argon2::Argon2;
-        let mut actual_hash = [0u8; 32];
-        Argon2::default().hash_password_into(password.as_bytes(), salt, &mut actual_hash)
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-
-        Ok(actual_hash == expected_hash)
+        let valid = aura::verify_app_lock_record(&password, &record)?;
+        Ok(valid)
     }).await
 }
 

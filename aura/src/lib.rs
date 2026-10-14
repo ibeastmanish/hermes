@@ -496,6 +496,37 @@ pub fn load_identity_from_vault(passphrase: &str, path: &Path) -> Result<Identit
     })
 }
 
+/// Creates a 48-byte Master Lock verification record: 16-byte random salt + 32-byte Argon2id hash.
+pub fn create_app_lock_record(password: &str) -> Result<Vec<u8>> {
+    let mut salt = [0u8; 16];
+    rand::thread_rng().fill(&mut salt);
+    let mut hash_bytes = [0u8; 32];
+    Argon2::default()
+        .hash_password_into(password.as_bytes(), &salt, &mut hash_bytes)
+        .map_err(|e| anyhow::anyhow!("Argon2 error: {e}"))?;
+
+    let mut record = Vec::with_capacity(48);
+    record.extend_from_slice(&salt);
+    record.extend_from_slice(&hash_bytes);
+    Ok(record)
+}
+
+/// Verifies a password against a 48-byte Master Lock record.
+pub fn verify_app_lock_record(password: &str, record: &[u8]) -> Result<bool> {
+    if record.len() < 48 {
+        return Ok(false);
+    }
+    let salt = &record[0..16];
+    let expected_hash = &record[16..48];
+
+    let mut actual_hash = [0u8; 32];
+    Argon2::default()
+        .hash_password_into(password.as_bytes(), salt, &mut actual_hash)
+        .map_err(|e| anyhow::anyhow!("Argon2 error: {e}"))?;
+
+    Ok(actual_hash == expected_hash)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

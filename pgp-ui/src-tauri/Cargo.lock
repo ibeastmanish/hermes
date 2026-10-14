@@ -7868,6 +7868,7 @@ dependencies = [
  "tor-units",
  "tracing",
  "typed-index-collections",
+ "visibility",
  "web-time-compat",
 ]
 
