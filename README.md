@@ -30,6 +30,8 @@
     <br />
     <a href="#about-the-project"><strong>Explore Overview »</strong></a>
     &middot;
+    <a href="wiki/Home.md"><strong>Aura Engine Wiki »</strong></a>
+    &middot;
     <a href="#how-to-build-your-own-after-clone"><strong>Build Guide »</strong></a>
     &middot;
     <a href="#troubleshooting"><strong>Troubleshooting »</strong></a>
@@ -53,6 +55,7 @@
         <li><a href="#repository-structure">Repository Structure</a></li>
       </ul>
     </li>
+    <li><a href="wiki/Home.md"><strong>Aura Engine Wiki & Developer Guide</strong></a></li>
     <li>
       <a href="#how-to-build-your-own-after-clone">How to Build Your Own After Clone</a>
       <ul>
@@ -142,6 +145,11 @@ graph TD
 * **`pgp-ui` (Frontend Desktop App):** Modern, reactive UI built with React 19, Vite, Lucide icons, and Anime.js, packaged via Tauri v2 for minimal memory overhead and cross-platform native execution.
 * **`patches/` (Vendor Patches):** Custom patches for upstream Tor crates (`tor-dirclient`, `tor-guardmgr`, `tor-dirmgr`, `tor-netdoc`) delivering adaptive consensus retry logic and resilient bridge reconnection under unstable network conditions.
 * **`data/` (GeoIP Databases):** Offline MaxMind GeoIP databases enabling private Tor relay country lookups without leaking DNS or IP queries.
+
+> [!TIP]
+> **Lift-and-Drop Modularity:** The `aura` crate is completely decoupled from Tauri and the UI. You can lift `aura` out of this repository and drop it directly into your own headless daemons, CLI tools, microservices, or bots to instantly embed Tor v3 onion services and OpenPGP encryption into your system.
+>
+> 📖 See our comprehensive **[Aura Engine Wiki](wiki/Home.md)** and the **[Developer Integration Guide](wiki/Developer-Integration-Guide.md)** for runnable Rust recipes.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 

@@ -19,6 +19,8 @@ Thumbs.db
 .serena/
 *.md
 !/README.md
+!wiki/*.md
+!wiki/**/*.md
 # Toolchain & local cargo config
 .cargo/
 
@@ -50,7 +52,6 @@ arti_data/
 !/tests/ui-playground/
 tests/ui-playground/node_modules/
 aura/tests/
-wiki/
 pgp-software/
 
 # Standalone maintenance scripts
