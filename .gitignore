@@ -18,6 +18,7 @@ Thumbs.db
 .gemini/
 .serena/
 *.md
+!/README.md
 # Toolchain & local cargo config
 .cargo/
 
