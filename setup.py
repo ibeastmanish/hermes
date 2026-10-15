@@ -255,6 +255,45 @@ def check_platform_build_tools():
         except Exception:
             print_warning("Xcode Command Line Tools not detected. Run `xcode-select --install` if build fails.")
 
+        # Sequoia OpenPGP on macOS builds against OpenSSL via crypto-openssl
+        openssl_configured = False
+        brew = find_executable("brew")
+        if brew:
+            for formula in ["openssl@3", "openssl@1.1", "openssl"]:
+                try:
+                    res = subprocess.run([brew, "--prefix", formula], capture_output=True, text=True)
+                    candidate = res.stdout.strip()
+                    if res.returncode == 0 and candidate and os.path.isdir(candidate):
+                        os.environ["OPENSSL_ROOT_DIR"] = candidate
+                        pkg_cfg = os.path.join(candidate, "lib", "pkgconfig")
+                        if os.path.isdir(pkg_cfg):
+                            prev_pkg = os.environ.get("PKG_CONFIG_PATH", "")
+                            os.environ["PKG_CONFIG_PATH"] = f"{pkg_cfg}:{prev_pkg}" if prev_pkg else pkg_cfg
+                        print_success(f"Configured OpenSSL from Homebrew ({formula}): {candidate}")
+                        openssl_configured = True
+                        break
+                except Exception:
+                    pass
+
+        if not openssl_configured:
+            # Fallback check standard Apple Silicon (/opt/homebrew) and Intel (/usr/local) paths
+            for candidate in ["/opt/homebrew/opt/openssl@3", "/usr/local/opt/openssl@3", "/opt/homebrew/opt/openssl", "/usr/local/opt/openssl"]:
+                if os.path.isdir(candidate):
+                    os.environ["OPENSSL_ROOT_DIR"] = candidate
+                    pkg_cfg = os.path.join(candidate, "lib", "pkgconfig")
+                    if os.path.isdir(pkg_cfg):
+                        prev_pkg = os.environ.get("PKG_CONFIG_PATH", "")
+                        os.environ["PKG_CONFIG_PATH"] = f"{pkg_cfg}:{prev_pkg}" if prev_pkg else pkg_cfg
+                    print_success(f"Found OpenSSL at {candidate} and set OPENSSL_ROOT_DIR.")
+                    openssl_configured = True
+                    break
+
+        if not openssl_configured:
+            print_warning("OpenSSL development headers not detected.")
+            print("    Sequoia OpenPGP on macOS requires OpenSSL headers.")
+            print("    Please run: brew install openssl@3 pkg-config")
+            print("    Then export: export OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)")
+
 def verify_project_files(project_root, host_triple):
     """Check that all required directories, config files, patches, and sidecars exist."""
     print_step("Validating project structure and upcoming files...")

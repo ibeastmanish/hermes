@@ -58,6 +58,7 @@
       <ul>
         <li><a href="#system-prerequisites">System Prerequisites</a></li>
         <li><a href="#platform-specific-dependencies">Platform-Specific Dependencies</a></li>
+        <li><a href="#dedicated-macos-build--setup-guide-apple-silicon--intel">Dedicated macOS Build & Setup Guide (Apple Silicon & Intel)</a></li>
         <li><a href="#option-1-one-click-automated-setup-recommended">Option 1: One-Click Automated Setup (Recommended)</a></li>
         <li><a href="#option-2-manual-step-by-step-developer-build">Option 2: Manual Step-by-Step Developer Build</a></li>
         <li><a href="#option-3-standalone-ui-playground-browser-testing">Option 3: Standalone UI Playground (Browser Testing)</a></li>
@@ -258,13 +259,109 @@ sudo dnf install -y gcc gcc-c++ openssl-devel webkit2gtk4.1-devel gtk3-devel lib
 sudo pacman -S --needed base-devel webkit2gtk-4.1 openssl gtk3 librsvg
 ```
 
-#### macOS
-Install the Xcode Command Line Tools:
+#### macOS (Apple Silicon & Intel)
+See the full walkthrough in the [Dedicated macOS Build & Setup Guide](#dedicated-macos-build--setup-guide-apple-silicon--intel) below.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+---
+
+### Dedicated macOS Build & Setup Guide (Apple Silicon & Intel)
+
+Hermes is fully supported on macOS for both **Apple Silicon (M1 / M2 / M3 / M4, `aarch64-apple-darwin`)** and **Intel Macs (`x86_64-apple-darwin`)**. The cryptographic engine, Tor Arti integration, dock icon behavior, and pluggable transport sidecars are natively optimized for macOS.
+
+Follow this step-by-step walkthrough to get Hermes running on your Mac:
+
+#### Step 1: Install Xcode Command Line Tools
+Open Terminal and install Apple's native compilation tools:
 ```bash
 xcode-select --install
 ```
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
+#### Step 2: Install Homebrew (if not already installed)
+If you don't have Homebrew, install it:
+```bash
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+```
+
+#### Step 3: Install OpenSSL & pkg-config (Crucial for Sequoia OpenPGP)
+> [!IMPORTANT]
+> macOS does **not** ship OpenSSL development headers by default (Apple deprecated OpenSSL in favor of CommonCrypto). On Unix platforms, Sequoia OpenPGP compiles against OpenSSL. You **must** install OpenSSL 3 and `pkg-config` via Homebrew:
+
+```bash
+brew install openssl@3 pkg-config
+```
+
+#### Step 4: Configure OpenSSL Environment Variables
+Add the OpenSSL paths to your `~/.zshrc` (or `~/.bash_profile`) so Cargo and the C compiler can locate the headers and libraries across both Apple Silicon (`/opt/homebrew`) and Intel (`/usr/local`):
+
+```bash
+echo 'export OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"' >> ~/.zshrc
+echo 'export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig:$PKG_CONFIG_PATH"' >> ~/.zshrc
+source ~/.zshrc
+```
+
+*(Note: If you run `./setup_and_run.sh` or `python3 setup.py`, these OpenSSL paths are automatically discovered and configured for you).*
+
+#### Step 5: Install Rust Toolchain & Node.js
+1. Install Rust via `rustup` (Rust >= 1.92 is required by Arti 0.47):
+   ```bash
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   source "$HOME/.cargo/env"
+   rustup default stable
+   rustup update stable
+   ```
+2. Verify the correct host target is active:
+   * Apple Silicon: `aarch64-apple-darwin`
+   * Intel Mac: `x86_64-apple-darwin`
+3. Install Node.js:
+   ```bash
+   brew install node
+   ```
+
+#### Step 6: Clone & Run (Automated Launcher)
+```bash
+git clone https://github.com/futuretonight/hermes.git
+cd hermes
+chmod +x setup_and_run.sh
+./setup_and_run.sh
+```
+
+#### Step 7: Manual Developer Workflow (Alternative)
+```bash
+cd hermes/pgp-ui
+npm install
+
+# Downloads the pinned Lyrebird sidecar for your Mac architecture (M-series or Intel)
+npm run sidecars
+
+# Verify backend crates
+cargo check --manifest-path src-tauri/Cargo.toml
+
+# Start Hermes in development mode
+npm run tauri dev
+```
+
+#### Building Standalone macOS App (`.dmg` & `.app`)
+To produce a standalone macOS installer and app bundle:
+```bash
+cd hermes/pgp-ui
+npm run tauri build
+```
+The output will be placed in:
+```text
+pgp-ui/src-tauri/target/release/bundle/dmg/Hermes_0.1.2_aarch64.dmg   # (Apple Silicon)
+pgp-ui/src-tauri/target/release/bundle/dmg/Hermes_0.1.2_x64.dmg       # (Intel)
+```
+
+#### macOS Gatekeeper & Permissions Note
+* **Unidentified Developer Prompt:** Since local self-builds are not signed with an Apple Developer ID certificate, macOS Gatekeeper may show a warning when opening the `.app` or `.dmg`. To run it:
+  * Right-click (or Control-click) `Hermes.app` in Finder and select **Open**, then click **Open**.
+  * Or clear the quarantine attribute via Terminal:
+    ```bash
+    xattr -cr /Applications/Hermes.app
+    ```
+* **Dock Click Behavior:** Clicking the Hermes icon in the macOS Dock when the window is hidden will automatically bring the application window back into focus.
 
 ---
 
@@ -455,6 +552,24 @@ This compiles optimized binaries with full release optimizations and packages th
   * Ubuntu / Debian: `sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev`
   * Fedora: `sudo dnf install webkit2gtk4.1-devel gtk3-devel`
   * Arch: `sudo pacman -S webkit2gtk-4.1 gtk3`
+
+### macOS: `Could not find directory of OpenSSL installation`
+* **Cause:** Sequoia OpenPGP uses OpenSSL on Unix platforms, but macOS does not ship OpenSSL C headers by default.
+* **Solution:** Install OpenSSL 3 and configure your environment:
+  ```bash
+  brew install openssl@3 pkg-config
+  export OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+  export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig:$PKG_CONFIG_PATH"
+  ```
+
+### macOS: `"Hermes.app" is damaged and cannot be opened` or Unidentified Developer Warning
+* **Cause:** macOS Gatekeeper blocks locally compiled or unsigned applications by default.
+* **Solution:**
+  * In Finder, right-click (or Control-click) `Hermes.app` and select **Open**, then click **Open** in the modal.
+  * Or clear the quarantine attribute via Terminal:
+    ```bash
+    xattr -cr /Applications/Hermes.app
+    ```
 
 ### Sidecar Download Blocked or Failed (`fetch-sidecars.mjs`)
 * **Cause:** Your network or ISP is blocking downloads from `dist.torproject.org`.
