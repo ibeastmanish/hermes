@@ -96,7 +96,7 @@ Traditional messaging platforms—even those offering end-to-end encryption—re
 * **No Accounts or Phone Numbers:** Your identity is anchored strictly in cryptographic keypairs and your unique 56-character v3 `.onion` service address.
 * **No Central Servers or Relays:** Messages and connection requests travel strictly peer-to-peer across the decentralized Tor network.
 * **Guaranteed Fail-Closed Security:** No clearnet traffic is ever transmitted. If Tor consensus is unreachable or a circuit fails, no fallback connections occur.
-* **Zero Cloud Storage:** Chat logs, identities, and contacts reside exclusively on your local filesystem inside an authenticated, encrypted zero-knowledge vault.
+* **Zero Cloud Storage:** Chat logs, identities, and contacts reside exclusively on your local filesystem inside an authenticated, encrypted local vault.
 * **Memory & Forensic Hardening:** RAM obfuscation via random XOR pads, memory zeroization on drop, and anti-debugging protections defend against physical memory dumps.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
@@ -158,7 +158,7 @@ graph TD
 * **Embedded Tor Onion Services (Arti 0.47):** Publishes ephemeral or persistent v3 hidden services (`.onion`) directly from the client without requiring an external Tor Browser or system Tor daemon.
 * **Pluggable Transports Integration:** Bundles `lyrebird` sidecars to bypass state-level censorship via `obfs4`, `Snowflake`, `Webtunnel`, and `meek_lite` bridge protocols.
 * **Sequoia OpenPGP Cryptography:** Native support for modern **Curve25519** (Ed25519 signatures & X25519 encryption), **RSA-4096**, and **NIST P-384** key generation, signing, and packet encryption.
-* **Encrypted Zero-Knowledge Vault:** Encrypts identities, private keys, contact phonebooks, and chat journals with **Argon2id** password hashing (memory-hard, GPU-resistant) and **XChaCha20-Poly1305** authenticated symmetric encryption.
+* **Authenticated Encrypted Vault:** Encrypts identities, private keys, contact phonebooks, and chat journals with **Argon2id** password hashing (memory-hard, GPU-resistant) and **XChaCha20-Poly1305** authenticated symmetric encryption.
 * **Anti-Forensic Defense & RAM Hardening:**
   * Sensitive byte buffers use `MaskedMemory` with random XOR bitmasks to mitigate cold-boot attacks and RAM dumping.
   * Automatic heap zeroization upon variable drop (`ZeroizeOnDrop`).
@@ -613,7 +613,7 @@ Hermes adheres to strict security and privacy principles:
 - [x] Pluggable Transports integration (`lyrebird` sidecars for obfs4 & Snowflake)
 - [x] v3 Onion Service hosting and P2P rendezvous circuit routing
 - [x] Sequoia OpenPGP integration (Curve25519 / RSA-4096 / NIST P-384)
-- [x] Argon2id + XChaCha20-Poly1305 zero-knowledge encrypted vault
+- [x] Argon2id + XChaCha20-Poly1305 authenticated encrypted vault
 - [x] Anti-forensic RAM protection (`MaskedMemory` XOR pads, `ZeroizeOnDrop`)
 - [x] Glassmorphism 2.0 UI & real-time circuit telemetry visualizer
 - [x] Disappearing messages burn timers

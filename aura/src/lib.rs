@@ -9,6 +9,7 @@ pub mod mesh_engine;
 pub mod geoip;
 pub mod hermes_id;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicKey {
     pub bytes: Vec<u8>,
 }
@@ -20,8 +21,12 @@ pub struct PrivateKey {
 
 use rand::RngCore;
 
-/// Stores data masked with a random XOR pad to prevent plain RAM dumping.
-/// Upon dropping, both mask and data are zeroized.
+/// In-memory XOR obfuscation to mitigate plaintext heap scanning.
+///
+/// Stores sensitive buffers masked with a random XOR pad in memory.
+/// Upon dropping, both the mask and masked data are securely zeroized.
+/// Calling `unmask()` returns a `Zeroizing<Vec<u8>>` ensuring that the
+/// temporary plaintext allocation is also zeroized upon drop.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct MaskedMemory {
     mask: Vec<u8>,
@@ -42,8 +47,10 @@ impl MaskedMemory {
         Self { mask, masked_data }
     }
 
-    pub fn unmask(&self) -> Vec<u8> {
-        let mut unmasked = Vec::with_capacity(self.masked_data.len());
+    /// Unmasks the data into a zeroizing heap buffer to mitigate plaintext heap scanning.
+    /// The returned `Zeroizing<Vec<u8>>` automatically zeroes out the memory on drop.
+    pub fn unmask(&self) -> Zeroizing<Vec<u8>> {
+        let mut unmasked = Zeroizing::new(Vec::with_capacity(self.masked_data.len()));
         for (i, &b) in self.masked_data.iter().enumerate() {
             unmasked.push(b ^ self.mask[i]);
         }
@@ -373,6 +380,206 @@ pub fn verify_message(message: &[u8], signature: &[u8], public_key: &PublicKey) 
     Ok(true)
 }
 
+/// Extracts and normalizes the OpenPGP certificate fingerprint to a 32-byte array (left-aligned).
+///
+/// V4 fingerprints are 20 bytes (SHA-1) and padded with 12 trailing zero bytes.
+/// V5/V6 fingerprints are 32 bytes (SHA-256) and occupy the full 32 bytes.
+pub fn cert_fingerprint_32(cert: &sequoia_openpgp::Cert) -> [u8; 32] {
+    let binding = cert.fingerprint();
+    let raw = binding.as_bytes();
+    let mut fp = [0u8; 32];
+    let len = raw.len().min(32);
+    fp[..len].copy_from_slice(&raw[..len]);
+    fp
+}
+
+/// Extracts and normalizes the fingerprint of a PublicKey to 32 bytes.
+pub fn public_key_fingerprint(public_key: &PublicKey) -> Result<[u8; 32]> {
+    use sequoia_openpgp::cert::Cert;
+    use sequoia_openpgp::parse::Parse;
+    let cert = Cert::from_bytes(&public_key.bytes)?;
+    Ok(cert_fingerprint_32(&cert))
+}
+
+/// Constant-time slice comparison to prevent timing side channels on cryptographic identifiers.
+#[inline(never)]
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    diff == 0
+}
+
+/// Signs an envelope binding recipient fingerprint, timestamp, nonce, and payload,
+/// bundles it with the detached signature, and encrypts the bundle to the recipient.
+///
+/// Envelope: `[Recipient PGP Fingerprint (32B) || Timestamp (8B u64 BE) || Nonce (16B) || Payload Len (4B u32 BE) || Payload]`
+/// Bundle:   `[Sig Len (4B u32 BE) || Detached Signature (SB) || Envelope (60+NB)]`
+/// Ciphertext: OpenPGP encryption of Bundle addressed to `recipient_public_key`.
+pub fn pack_authenticated_message(
+    payload: &[u8],
+    recipient_public_key: &PublicKey,
+    sender_private_key: &PrivateKey,
+    sender_passphrase: &str,
+) -> Result<Vec<u8>> {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| anyhow::anyhow!("System time error: {e}"))?
+        .as_secs();
+    let mut nonce = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    pack_authenticated_message_inner(
+        payload,
+        recipient_public_key,
+        sender_private_key,
+        sender_passphrase,
+        timestamp,
+        nonce,
+    )
+}
+
+/// Internal/configurable variant of `pack_authenticated_message` permitting custom timestamps
+/// and nonces for testing (e.g., verifying anti-replay skew rejection).
+pub fn pack_authenticated_message_inner(
+    payload: &[u8],
+    recipient_public_key: &PublicKey,
+    sender_private_key: &PrivateKey,
+    sender_passphrase: &str,
+    timestamp: u64,
+    nonce: [u8; 16],
+) -> Result<Vec<u8>> {
+    use sequoia_openpgp::cert::Cert;
+    use sequoia_openpgp::parse::Parse;
+
+    // 1. Extract recipient fingerprint (32 bytes normalized)
+    let recipient_cert = Cert::from_bytes(&recipient_public_key.bytes)?;
+    let recipient_fp = cert_fingerprint_32(&recipient_cert);
+
+    // 2. Build envelope: [Recipient FP (32B) || Timestamp (8B u64 BE) || Nonce (16B) || Payload Len (4B u32 BE) || Payload]
+    let payload_len = u32::try_from(payload.len())
+        .map_err(|_| anyhow::anyhow!("Payload exceeds maximum u32 length"))?;
+    let mut envelope = Zeroizing::new(Vec::with_capacity(60 + payload.len()));
+    envelope.extend_from_slice(&recipient_fp);
+    envelope.extend_from_slice(&timestamp.to_be_bytes());
+    envelope.extend_from_slice(&nonce);
+    envelope.extend_from_slice(&payload_len.to_be_bytes());
+    envelope.extend_from_slice(payload);
+
+    // 3. Detached signature over the envelope
+    let signature = sign_message(&envelope, sender_private_key, sender_passphrase)?;
+    let sig_len = u32::try_from(signature.len())
+        .map_err(|_| anyhow::anyhow!("Signature exceeds maximum u32 length"))?;
+
+    // 4. Bundle: [Sig Len (4B u32 BE) || Detached Signature (SB) || Envelope (60+NB)]
+    let mut bundle = Zeroizing::new(Vec::with_capacity(4 + signature.len() + envelope.len()));
+    bundle.extend_from_slice(&sig_len.to_be_bytes());
+    bundle.extend_from_slice(&signature);
+    bundle.extend_from_slice(&envelope);
+
+    // 5. Encrypt bundle to recipient public key
+    let ciphertext = encrypt_message(&bundle, std::slice::from_ref(recipient_public_key))?;
+    Ok(ciphertext)
+}
+
+/// Decrypts an authenticated message bundle, validates the envelope recipient fingerprint matches
+/// the recipient identity, validates freshness within a 300-second skew window, verifies the
+/// detached signature against known verified contacts, and returns the verified sender public key
+/// and payload.
+///
+/// Drops the message immediately if sender is unknown or signature verification fails.
+pub fn unpack_authenticated_message(
+    ciphertext: &[u8],
+    recipient_identity: &Identity,
+    recipient_passphrase: &str,
+    verified_contacts: &[PublicKey],
+) -> Result<(PublicKey, Vec<u8>)> {
+    use sequoia_openpgp::cert::Cert;
+    use sequoia_openpgp::parse::Parse;
+
+    // 1. Decrypt outer bundle
+    let bundle = Zeroizing::new(decrypt_message(
+        ciphertext,
+        &recipient_identity.private_key,
+        recipient_passphrase,
+    )?);
+
+    // 2. Validate bundle bounds and extract signature and envelope
+    if bundle.len() < 4 + 60 {
+        anyhow::bail!("Bundle too short: corrupt or malformed message");
+    }
+    let sig_len = u32::from_be_bytes([bundle[0], bundle[1], bundle[2], bundle[3]]) as usize;
+    if bundle.len() < 4 + sig_len + 60 {
+        anyhow::bail!("Bundle truncated: signature length exceeds message bounds");
+    }
+    let signature = &bundle[4..4 + sig_len];
+    let envelope = &bundle[4 + sig_len..];
+
+    // 3. Parse envelope fields
+    if envelope.len() < 60 {
+        anyhow::bail!("Envelope too short: malformed envelope header");
+    }
+    let env_recipient_fp = &envelope[0..32];
+    let timestamp = u64::from_be_bytes(envelope[32..40].try_into().unwrap());
+    let _nonce = &envelope[40..56];
+    let payload_len = u32::from_be_bytes(envelope[56..60].try_into().unwrap()) as usize;
+
+    if envelope.len() != 60 + payload_len {
+        anyhow::bail!(
+            "Envelope payload length mismatch: expected {}, got {}",
+            payload_len,
+            envelope.len().saturating_sub(60)
+        );
+    }
+    let payload = &envelope[60..60 + payload_len];
+
+    // 4. Check 1 (Anti-Forwarding): Verify recipient_fp matches recipient identity
+    let recipient_cert = Cert::from_bytes(&recipient_identity.public_key.bytes)?;
+    let own_fp = cert_fingerprint_32(&recipient_cert);
+    if !constant_time_eq(env_recipient_fp, &own_fp) {
+        anyhow::bail!("Recipient fingerprint mismatch: message not addressed to recipient");
+    }
+
+    // 5. Check 2 (Anti-Replay): Verify timestamp is within 300s skew of current system time
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| anyhow::anyhow!("System time error: {e}"))?
+        .as_secs();
+
+    let is_skewed = if timestamp > now {
+        timestamp - now > 300
+    } else {
+        now - timestamp > 300
+    };
+
+    if is_skewed {
+        anyhow::bail!("Message timestamp outside acceptable 300s skew window");
+    }
+
+    // 6. Check 3 (Sender Authentication): Verify signature against verified_contacts
+    if verified_contacts.is_empty() {
+        anyhow::bail!("Sender unknown or signature verification failed");
+    }
+
+    let mut verified_sender = None;
+    for contact in verified_contacts {
+        if let Ok(true) = verify_message(envelope, signature, contact) {
+            verified_sender = Some(contact.clone());
+            break;
+        }
+    }
+
+    match verified_sender {
+        Some(sender) => Ok((sender, payload.to_vec())),
+        None => anyhow::bail!("Sender unknown or signature verification failed"),
+    }
+}
+
+
 
 /// Starts a temporary chat session: generates ephemeral keys, returns an Identity.
 pub fn start_temporary_chat() -> Result<Identity> {
@@ -395,13 +602,67 @@ pub fn start_temporary_chat() -> Result<Identity> {
 
 use argon2::Argon2;
 use chacha20poly1305::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
     XChaCha20Poly1305, XNonce,
 };
 use rand::Rng;
 
-/// Vault file layout: 16-byte Argon2id salt, 24-byte XChaCha20 nonce, then the ciphertext of
-/// `u32 LE len | public key | u32 LE len | private key`.
+// --- Vault Constants ---
+pub const VAULT_MAGIC: &[u8; 4] = b"AVLT";
+pub const VAULT_VERSION_V2: u16 = 2;
+pub const VAULT_FLAGS_NONE: u16 = 0;
+pub const VAULT_HEADER_LEN: usize = 60;
+
+pub const VAULT_MIN_M_COST: u32 = 64 * 1024;     // 64 MiB = 65,536 KiB
+pub const VAULT_MAX_M_COST: u32 = 1024 * 1024;   // 1 GiB = 1,048,576 KiB
+pub const VAULT_DEFAULT_M_COST: u32 = 64 * 1024; // 64 MiB
+pub const VAULT_DEFAULT_T_COST: u32 = 3;
+pub const VAULT_DEFAULT_P_COST: u32 = 1;
+
+/// Parses an identity from serialized plaintext:
+/// `[pub_len (4B LE) || pub_bytes || priv_len (4B LE) || priv_bytes]`.
+fn parse_vault_identity(plaintext: &[u8]) -> Result<Identity> {
+    if plaintext.len() < 8 {
+        anyhow::bail!("Corrupt vault data");
+    }
+    let pub_len =
+        u32::from_le_bytes([plaintext[0], plaintext[1], plaintext[2], plaintext[3]]) as usize;
+    if plaintext.len() < 4 + pub_len + 4 {
+        anyhow::bail!("Corrupt vault data");
+    }
+    let pub_bytes = plaintext[4..4 + pub_len].to_vec();
+
+    let priv_len_start = 4 + pub_len;
+    let priv_len = u32::from_le_bytes([
+        plaintext[priv_len_start],
+        plaintext[priv_len_start + 1],
+        plaintext[priv_len_start + 2],
+        plaintext[priv_len_start + 3],
+    ]) as usize;
+    if plaintext.len() < priv_len_start + 4 + priv_len {
+        anyhow::bail!("Corrupt vault data");
+    }
+    let priv_bytes = plaintext[priv_len_start + 4..priv_len_start + 4 + priv_len].to_vec();
+
+    Ok(Identity {
+        public_key: PublicKey { bytes: pub_bytes },
+        private_key: PrivateKey { bytes: priv_bytes },
+    })
+}
+
+/// Saves an identity to an authenticated v2 encrypted vault.
+///
+/// Vault v2 layout (all integers in little-endian):
+/// - Header (60 bytes, unencrypted, authenticated as AAD):
+///   - Magic: 4 bytes (`b"AVLT"`)
+///   - Version: 2 bytes (`2u16`)
+///   - Flags: 2 bytes (`0u16`)
+///   - m_cost: 4 bytes (`65536u32` KiB = 64 MiB)
+///   - t_cost: 4 bytes (`3u32`)
+///   - p_cost: 4 bytes (`1u32`)
+///   - Salt: 16 bytes
+///   - Nonce: 24 bytes (`XNonce`)
+/// - Ciphertext: XChaCha20Poly1305 encrypted payload with 60-byte header as AAD.
 pub fn save_identity_to_vault(identity: &Identity, passphrase: &str, path: &Path) -> Result<()> {
     use std::io::Write;
 
@@ -412,23 +673,49 @@ pub fn save_identity_to_vault(identity: &Identity, passphrase: &str, path: &Path
     data.extend_from_slice(&(identity.private_key.bytes.len() as u32).to_le_bytes());
     data.extend_from_slice(&identity.private_key.bytes);
 
-    // 2. Derive key using Argon2
+    // 2. Prepare v2 Header
     let mut salt_bytes = [0u8; 16];
     rand::thread_rng().fill(&mut salt_bytes);
-
-    let mut key_bytes = Zeroizing::new([0u8; 32]);
-    Argon2::default().hash_password_into(passphrase.as_bytes(), &salt_bytes, &mut *key_bytes)
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-
-    // 3. Encrypt with XChaCha20Poly1305
-    let cipher = XChaCha20Poly1305::new(&(*key_bytes).into());
     let mut nonce_bytes = [0u8; 24];
     rand::thread_rng().fill(&mut nonce_bytes);
+
+    let mut header = Vec::with_capacity(VAULT_HEADER_LEN);
+    header.extend_from_slice(VAULT_MAGIC);
+    header.extend_from_slice(&VAULT_VERSION_V2.to_le_bytes());
+    header.extend_from_slice(&VAULT_FLAGS_NONE.to_le_bytes());
+    header.extend_from_slice(&VAULT_DEFAULT_M_COST.to_le_bytes());
+    header.extend_from_slice(&VAULT_DEFAULT_T_COST.to_le_bytes());
+    header.extend_from_slice(&VAULT_DEFAULT_P_COST.to_le_bytes());
+    header.extend_from_slice(&salt_bytes);
+    header.extend_from_slice(&nonce_bytes);
+
+    // 3. Derive key using calibrated Argon2id
+    let params = argon2::Params::new(
+        VAULT_DEFAULT_M_COST,
+        VAULT_DEFAULT_T_COST,
+        VAULT_DEFAULT_P_COST,
+        Some(32),
+    )
+    .map_err(|e| anyhow::anyhow!("Argon2 params error: {e}"))?;
+    let argon2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+
+    let mut key_bytes = Zeroizing::new([0u8; 32]);
+    argon2
+        .hash_password_into(passphrase.as_bytes(), &salt_bytes, &mut *key_bytes)
+        .map_err(|e| anyhow::anyhow!("Argon2 derivation error: {e}"))?;
+
+    // 4. Encrypt with AAD bound to the entire header
+    let cipher = XChaCha20Poly1305::new(&(*key_bytes).into());
     let nonce = XNonce::from(nonce_bytes);
+    let payload = Payload {
+        msg: data.as_ref(),
+        aad: &header,
+    };
+    let ciphertext = cipher
+        .encrypt(&nonce, payload)
+        .map_err(|e| anyhow::anyhow!("Vault encryption error: {e}"))?;
 
-    let ciphertext = cipher.encrypt(&nonce, data.as_ref()).map_err(|e| anyhow::anyhow!(e.to_string()))?;
-
-    // 4. Write Salt + Nonce + Ciphertext to a temporary file, then rename it into place, so a
+    // 5. Write Header + Ciphertext to a temporary file, then rename it into place, so a
     //    crash mid-write never destroys an existing vault.
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
@@ -443,8 +730,7 @@ pub fn save_identity_to_vault(identity: &Identity, passphrase: &str, path: &Path
             options.mode(0o600);
         }
         let mut out_file = options.open(&tmp_path)?;
-        out_file.write_all(&salt_bytes)?;
-        out_file.write_all(&nonce_bytes)?;
+        out_file.write_all(&header)?;
         out_file.write_all(&ciphertext)?;
         out_file.sync_all()?;
     }
@@ -454,46 +740,116 @@ pub fn save_identity_to_vault(identity: &Identity, passphrase: &str, path: &Path
 }
 
 pub fn load_identity_from_vault(passphrase: &str, path: &Path) -> Result<Identity> {
-    use std::io::Read;
-    let mut in_file = std::fs::File::open(path)
+    let raw_bytes = std::fs::read(path)
         .map_err(|e| anyhow::anyhow!("Could not open vault {}: {e}", path.display()))?;
-    
-    let mut salt_bytes = [0u8; 16];
-    in_file.read_exact(&mut salt_bytes)?;
 
-    let mut nonce_bytes = [0u8; 24];
-    in_file.read_exact(&mut nonce_bytes)?;
+    if raw_bytes.len() < 40 {
+        anyhow::bail!("Corrupt vault data: file smaller than minimum vault size");
+    }
 
-    let mut ciphertext = Vec::new();
-    in_file.read_to_end(&mut ciphertext)?;
+    if raw_bytes.starts_with(VAULT_MAGIC) {
+        // --- V2 VAULT ---
+        if raw_bytes.len() < VAULT_HEADER_LEN {
+            anyhow::bail!("Corrupt v2 vault header");
+        }
+        let header = &raw_bytes[..VAULT_HEADER_LEN];
+        let version = u16::from_le_bytes(header[4..6].try_into().unwrap());
+        if version != VAULT_VERSION_V2 {
+            anyhow::bail!("Unsupported vault version: {version}");
+        }
+        let _flags = u16::from_le_bytes(header[6..8].try_into().unwrap());
+        let m_cost = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        let t_cost = u32::from_le_bytes(header[12..16].try_into().unwrap());
+        let p_cost = u32::from_le_bytes(header[16..20].try_into().unwrap());
 
-    // Derive key using Argon2
-    let mut key_bytes = Zeroizing::new([0u8; 32]);
-    Argon2::default().hash_password_into(passphrase.as_bytes(), &salt_bytes, &mut *key_bytes)
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        if !(VAULT_MIN_M_COST..=VAULT_MAX_M_COST).contains(&m_cost) {
+            anyhow::bail!(
+                "Vault m_cost {} KiB is outside allowable bounds [64 MiB, 1 GiB]",
+                m_cost
+            );
+        }
 
-    // Decrypt
-    let cipher = XChaCha20Poly1305::new(&(*key_bytes).into());
-    let nonce = XNonce::from(nonce_bytes);
-    let plaintext = Zeroizing::new(
-        cipher.decrypt(&nonce, ciphertext.as_ref()).map_err(|_| anyhow::anyhow!("Wrong passphrase or corrupt vault"))?,
-    );
+        let salt_bytes: [u8; 16] = header[20..36].try_into().unwrap();
+        let nonce_bytes: [u8; 24] = header[36..60].try_into().unwrap();
+        let ciphertext = &raw_bytes[VAULT_HEADER_LEN..];
 
-    // Parse identity
-    if plaintext.len() < 8 { anyhow::bail!("Corrupt vault data"); }
-    let pub_len = u32::from_le_bytes([plaintext[0], plaintext[1], plaintext[2], plaintext[3]]) as usize;
-    if plaintext.len() < 4 + pub_len + 4 { anyhow::bail!("Corrupt vault data"); }
-    let pub_bytes = plaintext[4..4+pub_len].to_vec();
-    
-    let priv_len_start = 4 + pub_len;
-    let priv_len = u32::from_le_bytes([plaintext[priv_len_start], plaintext[priv_len_start+1], plaintext[priv_len_start+2], plaintext[priv_len_start+3]]) as usize;
-    if plaintext.len() < priv_len_start + 4 + priv_len { anyhow::bail!("Corrupt vault data"); }
-    let priv_bytes = plaintext[priv_len_start+4 .. priv_len_start+4+priv_len].to_vec();
+        let params = argon2::Params::new(m_cost, t_cost, p_cost, Some(32))
+            .map_err(|e| anyhow::anyhow!("Invalid Argon2 parameters: {e}"))?;
+        let argon2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
 
-    Ok(Identity {
-        public_key: PublicKey { bytes: pub_bytes },
-        private_key: PrivateKey { bytes: priv_bytes },
-    })
+        let mut key_bytes = Zeroizing::new([0u8; 32]);
+        argon2
+            .hash_password_into(passphrase.as_bytes(), &salt_bytes, &mut *key_bytes)
+            .map_err(|e| anyhow::anyhow!("Argon2 derivation error: {e}"))?;
+
+        let cipher = XChaCha20Poly1305::new(&(*key_bytes).into());
+        let nonce = XNonce::from(nonce_bytes);
+        let payload = Payload {
+            msg: ciphertext,
+            aad: header,
+        };
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(&nonce, payload)
+                .map_err(|_| anyhow::anyhow!("Wrong passphrase or corrupt vault"))?,
+        );
+
+        parse_vault_identity(&plaintext)
+    } else {
+        // --- LEGACY V1 MIGRATION ---
+        let salt_bytes: [u8; 16] = raw_bytes[0..16].try_into().unwrap();
+        let nonce_bytes: [u8; 24] = raw_bytes[16..40].try_into().unwrap();
+        let ciphertext = &raw_bytes[40..];
+
+        let mut key_bytes = Zeroizing::new([0u8; 32]);
+        Argon2::default()
+            .hash_password_into(passphrase.as_bytes(), &salt_bytes, &mut *key_bytes)
+            .map_err(|e| anyhow::anyhow!("Argon2 error: {e}"))?;
+
+        let cipher = XChaCha20Poly1305::new(&(*key_bytes).into());
+        let nonce = XNonce::from(nonce_bytes);
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(&nonce, ciphertext)
+                .map_err(|_| anyhow::anyhow!("Wrong passphrase or corrupt vault"))?,
+        );
+
+        let identity = parse_vault_identity(&plaintext)?;
+
+        // Decryption verified in memory! Execute 7-step atomic migration:
+        // Step 1: Copy legacy file to <path>.bak
+        let bak_path = path.with_extension("bak");
+        std::fs::copy(path, &bak_path)
+            .map_err(|e| anyhow::anyhow!("Failed to create vault backup: {e}"))?;
+
+        // Step 2: Re-encrypt to v2 format with calibrated parameters and AAD via save_identity_to_vault
+        if let Err(e) = save_identity_to_vault(&identity, passphrase, path) {
+            let _ = std::fs::copy(&bak_path, path);
+            anyhow::bail!("Failed to migrate vault to v2 format: {e}");
+        }
+
+        // Step 3: Verify newly written v2 vault by reading back and decrypting with load_identity_from_vault
+        match load_identity_from_vault(passphrase, path) {
+            Ok(verified)
+                if verified.public_key.bytes == identity.public_key.bytes
+                    && verified.private_key.bytes == identity.private_key.bytes =>
+            {
+                // Step 4: If verified, remove <path>.bak
+                let _ = std::fs::remove_file(&bak_path);
+                Ok(identity)
+            }
+            Ok(_) => {
+                // Verification failed: mismatch. Restore from backup.
+                let _ = std::fs::copy(&bak_path, path);
+                anyhow::bail!("Verification failed: data mismatch after migration");
+            }
+            Err(e) => {
+                // Verification failed: decryption error. Restore from backup.
+                let _ = std::fs::copy(&bak_path, path);
+                anyhow::bail!("Verification failed on newly migrated vault: {e}");
+            }
+        }
+    }
 }
 
 /// Creates a 48-byte Master Lock verification record: 16-byte random salt + 32-byte Argon2id hash.
@@ -535,6 +891,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("aura-test-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn extract_err<T>(res: Result<T>) -> String {
+        match res {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("expected Err, got Ok"),
+        }
     }
 
     #[test]
@@ -583,5 +946,486 @@ mod tests {
         assert_eq!(loaded.private_key.bytes, id.private_key.bytes);
         assert!(load_identity_from_vault("nope", &path).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_vault_v2_header_bounds_and_tamper_detection() {
+        let dir = temp_dir("vault-v2-bounds");
+        let path = dir.join("id.vault");
+        let id = create_identity("correct_pass", "alice", "ecc").unwrap();
+
+        // 1. Save identity and verify header structure on disk
+        save_identity_to_vault(&id, "correct_pass", &path).unwrap();
+        let file_bytes = std::fs::read(&path).unwrap();
+
+        assert!(file_bytes.len() >= VAULT_HEADER_LEN);
+        assert_eq!(&file_bytes[0..4], VAULT_MAGIC);
+        let version = u16::from_le_bytes(file_bytes[4..6].try_into().unwrap());
+        assert_eq!(version, VAULT_VERSION_V2);
+        let flags = u16::from_le_bytes(file_bytes[6..8].try_into().unwrap());
+        assert_eq!(flags, VAULT_FLAGS_NONE);
+        let m_cost = u32::from_le_bytes(file_bytes[8..12].try_into().unwrap());
+        assert_eq!(m_cost, VAULT_DEFAULT_M_COST);
+        let t_cost = u32::from_le_bytes(file_bytes[12..16].try_into().unwrap());
+        assert_eq!(t_cost, VAULT_DEFAULT_T_COST);
+        let p_cost = u32::from_le_bytes(file_bytes[16..20].try_into().unwrap());
+        assert_eq!(p_cost, VAULT_DEFAULT_P_COST);
+
+        // 2. Normal load succeeds
+        let loaded = load_identity_from_vault("correct_pass", &path).unwrap();
+        assert_eq!(loaded.public_key.bytes, id.public_key.bytes);
+        assert_eq!(loaded.private_key.bytes, id.private_key.bytes);
+
+        // 3. Tamper test: flip 1 bit in header nonce -> load fails MAC verification
+        let mut tampered_nonce = file_bytes.clone();
+        tampered_nonce[40] ^= 0x01; // inside nonce (bytes 36..60)
+        let tampered_nonce_path = dir.join("tampered_nonce.vault");
+        std::fs::write(&tampered_nonce_path, &tampered_nonce).unwrap();
+        let res = load_identity_from_vault("correct_pass", &tampered_nonce_path);
+        assert!(res.is_err());
+        assert_eq!(
+            extract_err(res),
+            "Wrong passphrase or corrupt vault"
+        );
+
+        // Tamper test: modify header m_cost within allowable bounds (e.g. 70000 KiB) -> AAD mismatch produces MAC failure
+        let mut tampered_m_cost = file_bytes.clone();
+        tampered_m_cost[8..12].copy_from_slice(&(70_000u32).to_le_bytes());
+        let tampered_m_cost_path = dir.join("tampered_m_cost.vault");
+        std::fs::write(&tampered_m_cost_path, &tampered_m_cost).unwrap();
+        let res = load_identity_from_vault("correct_pass", &tampered_m_cost_path);
+        assert!(res.is_err());
+        assert_eq!(
+            extract_err(res),
+            "Wrong passphrase or corrupt vault"
+        );
+
+        // Tamper test: modify header t_cost -> AAD mismatch produces MAC failure
+        let mut tampered_t_cost = file_bytes.clone();
+        tampered_t_cost[12..16].copy_from_slice(&(4u32).to_le_bytes());
+        let tampered_t_cost_path = dir.join("tampered_t_cost.vault");
+        std::fs::write(&tampered_t_cost_path, &tampered_t_cost).unwrap();
+        let res = load_identity_from_vault("correct_pass", &tampered_t_cost_path);
+        assert!(res.is_err());
+        assert_eq!(
+            extract_err(res),
+            "Wrong passphrase or corrupt vault"
+        );
+
+        // 4. Memory bound test: m_cost = 32768 (32 MiB, below VAULT_MIN_M_COST)
+        let mut low_m_cost = file_bytes.clone();
+        low_m_cost[8..12].copy_from_slice(&(32 * 1024u32).to_le_bytes());
+        let low_path = dir.join("low_m_cost.vault");
+        std::fs::write(&low_path, &low_m_cost).unwrap();
+        let res = load_identity_from_vault("correct_pass", &low_path);
+        assert!(res.is_err());
+        let err = extract_err(res);
+        assert!(
+            err.contains("outside allowable bounds"),
+            "Expected bounds error, got: {err}"
+        );
+
+        // 5. Memory bound test: m_cost = 2 * 1024 * 1024 (2 GiB, above VAULT_MAX_M_COST)
+        let mut high_m_cost = file_bytes.clone();
+        high_m_cost[8..12].copy_from_slice(&(2 * 1024 * 1024u32).to_le_bytes());
+        let high_path = dir.join("high_m_cost.vault");
+        std::fs::write(&high_path, &high_m_cost).unwrap();
+        let res = load_identity_from_vault("correct_pass", &high_path);
+        assert!(res.is_err());
+        let err = extract_err(res);
+        assert!(
+            err.contains("outside allowable bounds"),
+            "Expected bounds error, got: {err}"
+        );
+
+        // 6. Truncation and version tests
+        let truncated_v2 = file_bytes[..50].to_vec(); // < 60B
+        let trunc_path = dir.join("trunc.vault");
+        std::fs::write(&trunc_path, &truncated_v2).unwrap();
+        let res = load_identity_from_vault("correct_pass", &trunc_path);
+        assert!(res.is_err());
+        assert!(extract_err(res).contains("Corrupt v2 vault header"));
+
+        let mut unsupported_ver = file_bytes.clone();
+        unsupported_ver[4..6].copy_from_slice(&(99u16).to_le_bytes());
+        let unver_path = dir.join("unver.vault");
+        std::fs::write(&unver_path, &unsupported_ver).unwrap();
+        let res = load_identity_from_vault("correct_pass", &unver_path);
+        assert!(res.is_err());
+        assert!(extract_err(res).contains("Unsupported vault version"));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_legacy_v1_vault_migration() {
+        let dir = temp_dir("vault-v1-migration");
+        let path = dir.join("legacy.vault");
+        let bak_path = path.with_extension("bak");
+        let id = create_identity("legacy_passphrase", "charlie", "ecc").unwrap();
+
+        // Synthesize mock legacy v1 file: [16B salt || 24B nonce || ciphertext]
+        let mut plaintext = Vec::new();
+        plaintext.extend_from_slice(&(id.public_key.bytes.len() as u32).to_le_bytes());
+        plaintext.extend_from_slice(&id.public_key.bytes);
+        plaintext.extend_from_slice(&(id.private_key.bytes.len() as u32).to_le_bytes());
+        plaintext.extend_from_slice(&id.private_key.bytes);
+
+        let salt = [0x77u8; 16]; // guaranteed not b"AVLT"
+        let nonce = [0x88u8; 24];
+        let mut key_bytes = [0u8; 32];
+        Argon2::default()
+            .hash_password_into(b"legacy_passphrase", &salt, &mut key_bytes)
+            .unwrap();
+
+        let cipher = XChaCha20Poly1305::new((&key_bytes).into());
+        let ciphertext = cipher
+            .encrypt(&XNonce::from(nonce), plaintext.as_slice())
+            .unwrap();
+
+        let mut v1_file_data = Vec::new();
+        v1_file_data.extend_from_slice(&salt);
+        v1_file_data.extend_from_slice(&nonce);
+        v1_file_data.extend_from_slice(&ciphertext);
+        std::fs::write(&path, &v1_file_data).unwrap();
+
+        // 1. Attempt to load with WRONG passphrase
+        let err_res = load_identity_from_vault("wrong_passphrase", &path);
+        assert!(err_res.is_err());
+        assert_eq!(
+            extract_err(err_res),
+            "Wrong passphrase or corrupt vault"
+        );
+        // Ensure file is untouched legacy format and no .bak was created
+        let untouched_bytes = std::fs::read(&path).unwrap();
+        assert_eq!(untouched_bytes, v1_file_data);
+        assert!(!bak_path.exists(), "Backup file must not be created on failed decryption");
+
+        // 2. Load with CORRECT passphrase -> triggers 7-step atomic migration to v2
+        let migrated_id = load_identity_from_vault("legacy_passphrase", &path).unwrap();
+        assert_eq!(migrated_id.public_key.bytes, id.public_key.bytes);
+        assert_eq!(migrated_id.private_key.bytes, id.private_key.bytes);
+
+        // 3. Inspect migrated file on disk: must now be v2 format
+        let disk_bytes = std::fs::read(&path).unwrap();
+        assert!(disk_bytes.len() >= VAULT_HEADER_LEN);
+        assert_eq!(&disk_bytes[0..4], VAULT_MAGIC);
+        let version = u16::from_le_bytes(disk_bytes[4..6].try_into().unwrap());
+        assert_eq!(version, VAULT_VERSION_V2);
+        let m_cost = u32::from_le_bytes(disk_bytes[8..12].try_into().unwrap());
+        assert_eq!(m_cost, VAULT_DEFAULT_M_COST);
+
+        // 4. Ensure backup file was cleanly removed after successful verification
+        assert!(!bak_path.exists(), "Backup file must be removed after successful migration");
+
+        // 5. Subsequent load reads cleanly as v2
+        let reloaded_id = load_identity_from_vault("legacy_passphrase", &path).unwrap();
+        assert_eq!(reloaded_id.public_key.bytes, id.public_key.bytes);
+        assert_eq!(reloaded_id.private_key.bytes, id.private_key.bytes);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_masked_memory_unmask_zeroizing() {
+        let secret = b"super_sensitive_key_material_12345";
+        let masked = MaskedMemory::new(secret);
+
+        // Ensure memory is obfuscated internally
+        assert_ne!(masked.masked_data, secret);
+        assert_eq!(masked.masked_data.len(), secret.len());
+        assert_eq!(masked.mask.len(), secret.len());
+
+        // Unmask and verify return type is Zeroizing<Vec<u8>> and matches plaintext
+        let unmasked: Zeroizing<Vec<u8>> = masked.unmask();
+        assert_eq!(&*unmasked, secret);
+        assert_eq!(unmasked.as_slice(), secret);
+    }
+
+    #[test]
+    fn test_pack_unpack_authenticated_message_roundtrip() {
+        let alice = create_identity("alice_pw", "alice@aura.local", "ecc").unwrap();
+        let bob = create_identity("bob_pw", "bob@aura.local", "ecc").unwrap();
+
+        let payload = b"Hello Bob, this is a confidential and authenticated message from Alice.";
+        let ciphertext = pack_authenticated_message(
+            payload,
+            &bob.public_key,
+            &alice.private_key,
+            "alice_pw",
+        ).unwrap();
+
+        let verified_contacts = vec![alice.public_key.clone()];
+        let (sender_pubkey, unpacked_payload) = unpack_authenticated_message(
+            &ciphertext,
+            &bob,
+            "bob_pw",
+            &verified_contacts,
+        ).unwrap();
+
+        assert_eq!(sender_pubkey, alice.public_key);
+        assert_eq!(unpacked_payload, payload);
+    }
+
+    #[test]
+    fn test_unpack_rejects_forged_sender() {
+        let alice = create_identity("alice_pw", "alice@aura.local", "ecc").unwrap();
+        let bob = create_identity("bob_pw", "bob@aura.local", "ecc").unwrap();
+        let eve = create_identity("eve_pw", "eve@aura.local", "ecc").unwrap();
+
+        let payload = b"Hello Bob, this is definitely Alice (forged by Eve).";
+        // Eve signs with Eve's key, but encrypts to Bob
+        let ciphertext = pack_authenticated_message(
+            payload,
+            &bob.public_key,
+            &eve.private_key,
+            "eve_pw",
+        ).unwrap();
+
+        // Bob only trusts Alice
+        let verified_contacts = vec![alice.public_key.clone()];
+        let result = unpack_authenticated_message(
+            &ciphertext,
+            &bob,
+            "bob_pw",
+            &verified_contacts,
+        );
+
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("Sender unknown or signature verification failed"),
+            "Expected sender unknown error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_unpack_rejects_forwarded_message() {
+        let alice = create_identity("alice_pw", "alice@aura.local", "ecc").unwrap();
+        let bob = create_identity("bob_pw", "bob@aura.local", "ecc").unwrap();
+        let eve = create_identity("eve_pw", "eve@aura.local", "ecc").unwrap();
+
+        let payload = b"Hey Eve, this message is meant only for you!";
+        // Alice sends signed & encrypted message addressed to Eve
+        let ciphertext_to_eve = pack_authenticated_message(
+            payload,
+            &eve.public_key,
+            &alice.private_key,
+            "alice_pw",
+        ).unwrap();
+
+        // Eve decrypts the bundle intended for Eve
+        let decrypted_bundle = decrypt_message(&ciphertext_to_eve, &eve.private_key, "eve_pw").unwrap();
+
+        // Eve forwards/replays Alice's signed bundle to Bob by re-encrypting it to Bob's public key
+        let forwarded_ciphertext = encrypt_message(&decrypted_bundle, &[bob.public_key.clone()]).unwrap();
+
+        // Bob attempts to unpack. Bob trusts Alice as a verified contact.
+        let verified_contacts = vec![alice.public_key.clone()];
+        let result = unpack_authenticated_message(
+            &forwarded_ciphertext,
+            &bob,
+            "bob_pw",
+            &verified_contacts,
+        );
+
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("Recipient fingerprint mismatch: message not addressed to recipient"),
+            "Expected fingerprint mismatch error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_unpack_rejects_skewed_timestamp() {
+        let alice = create_identity("alice_pw", "alice@aura.local", "ecc").unwrap();
+        let bob = create_identity("bob_pw", "bob@aura.local", "ecc").unwrap();
+
+        let payload = b"Replay test payload";
+        let nonce = [42u8; 16];
+
+        // 1. Timestamp 350 seconds in the past (> 300s skew)
+        let now_past = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let past_timestamp = now_past - 350;
+        let ciphertext_past = pack_authenticated_message_inner(
+            payload,
+            &bob.public_key,
+            &alice.private_key,
+            "alice_pw",
+            past_timestamp,
+            nonce,
+        ).unwrap();
+
+        let verified_contacts = vec![alice.public_key.clone()];
+        let res_past = unpack_authenticated_message(
+            &ciphertext_past,
+            &bob,
+            "bob_pw",
+            &verified_contacts,
+        );
+        assert!(res_past.is_err());
+        let err_past = res_past.unwrap_err().to_string();
+        assert!(
+            err_past.contains("Message timestamp outside acceptable 300s skew window"),
+            "Expected skew error for past timestamp, got: {err_past}"
+        );
+
+        // 2. Timestamp 350 seconds in the future (> 300s skew)
+        let now_future = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let future_timestamp = now_future + 350;
+        let ciphertext_future = pack_authenticated_message_inner(
+            payload,
+            &bob.public_key,
+            &alice.private_key,
+            "alice_pw",
+            future_timestamp,
+            nonce,
+        ).unwrap();
+
+        let res_future = unpack_authenticated_message(
+            &ciphertext_future,
+            &bob,
+            "bob_pw",
+            &verified_contacts,
+        );
+        assert!(res_future.is_err());
+        let err_future = res_future.unwrap_err().to_string();
+        assert!(
+            err_future.contains("Message timestamp outside acceptable 300s skew window"),
+            "Expected skew error for future timestamp, got: {err_future}"
+        );
+
+        // 3. Timestamp within acceptable skew window (now - 100s)
+        let now_valid = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let valid_timestamp = now_valid - 100;
+        let ciphertext_valid = pack_authenticated_message_inner(
+            payload,
+            &bob.public_key,
+            &alice.private_key,
+            "alice_pw",
+            valid_timestamp,
+            nonce,
+        ).unwrap();
+
+        let (sender_pk, unpacked) = unpack_authenticated_message(
+            &ciphertext_valid,
+            &bob,
+            "bob_pw",
+            &verified_contacts,
+        ).unwrap();
+        assert_eq!(sender_pk, alice.public_key);
+        assert_eq!(unpacked, payload);
+    }
+
+    #[test]
+    fn test_unpack_rejects_tampered_payload() {
+        let alice = create_identity("alice_pw", "alice@aura.local", "ecc").unwrap();
+        let bob = create_identity("bob_pw", "bob@aura.local", "ecc").unwrap();
+
+        let payload = b"Original pristine payload message from Alice.";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let nonce = [7u8; 16];
+
+        // Construct original envelope
+        use sequoia_openpgp::cert::Cert;
+        use sequoia_openpgp::parse::Parse;
+        let bob_cert = Cert::from_bytes(&bob.public_key.bytes).unwrap();
+        let bob_fp = cert_fingerprint_32(&bob_cert);
+
+        let mut envelope = Vec::new();
+        envelope.extend_from_slice(&bob_fp);
+        envelope.extend_from_slice(&now.to_be_bytes());
+        envelope.extend_from_slice(&nonce);
+        envelope.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        envelope.extend_from_slice(payload);
+
+        // Sign the pristine envelope with Alice's key
+        let signature = sign_message(&envelope, &alice.private_key, "alice_pw").unwrap();
+
+        // Tamper with 1 byte of the envelope's payload
+        let mut tampered_envelope = envelope.clone();
+        let last_idx = tampered_envelope.len() - 1;
+        tampered_envelope[last_idx] ^= 0x01; // flip 1 bit
+
+        // Bundle Alice's valid signature with the tampered envelope
+        let mut bundle = Vec::new();
+        let sig_len = signature.len() as u32;
+        bundle.extend_from_slice(&sig_len.to_be_bytes());
+        bundle.extend_from_slice(&signature);
+        bundle.extend_from_slice(&tampered_envelope);
+
+        // Encrypt the bundle to Bob
+        let ciphertext = encrypt_message(&bundle, &[bob.public_key.clone()]).unwrap();
+
+        // Bob attempts to unpack
+        let verified_contacts = vec![alice.public_key.clone()];
+        let result = unpack_authenticated_message(
+            &ciphertext,
+            &bob,
+            "bob_pw",
+            &verified_contacts,
+        );
+
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("Sender unknown or signature verification failed"),
+            "Expected signature verification failure, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_cert_fingerprint_32_and_public_key_fingerprint() {
+        use sequoia_openpgp::cert::Cert;
+        use sequoia_openpgp::parse::Parse;
+
+        let alice = create_identity("alice_pw", "alice@aura.local", "ecc").unwrap();
+        let cert = Cert::from_bytes(&alice.public_key.bytes).unwrap();
+
+        let fp1 = cert_fingerprint_32(&cert);
+        let fp2 = public_key_fingerprint(&alice.public_key).unwrap();
+
+        assert_eq!(fp1, fp2);
+        assert_eq!(fp1.len(), 32);
+        // Fingerprint should not be all zeros
+        assert_ne!(fp1, [0u8; 32]);
+    }
+
+    #[test]
+    fn test_unpack_rejects_empty_contacts() {
+        let alice = create_identity("alice_pw", "alice@aura.local", "ecc").unwrap();
+        let bob = create_identity("bob_pw", "bob@aura.local", "ecc").unwrap();
+
+        let payload = b"Message to Bob";
+        let ciphertext = pack_authenticated_message(
+            payload,
+            &bob.public_key,
+            &alice.private_key,
+            "alice_pw",
+        ).unwrap();
+
+        let result = unpack_authenticated_message(
+            &ciphertext,
+            &bob,
+            "bob_pw",
+            &[], // empty verified contacts
+        );
+
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("Sender unknown or signature verification failed"));
     }
 }

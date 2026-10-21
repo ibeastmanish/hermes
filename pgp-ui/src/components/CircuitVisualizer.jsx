@@ -41,7 +41,7 @@ export default function CircuitVisualizer({ circuitHops, torReady, via }) {
     country_name: 'Tor Hidden Service',
     country_code: 'TOR',
     protocol: 'End-to-End E2EE Payload',
-    flags: ['Onion v3', 'E2EE', 'Zero-Knowledge RP'],
+    flags: ['Onion v3', 'E2EE', 'Authenticated RP'],
     description: 'Remote Hermes onion service. Meets at the Rendezvous Point over a reciprocal 3-hop circuit (6 hops total).'
   };
 

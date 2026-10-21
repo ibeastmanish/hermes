@@ -100,7 +100,7 @@ export default function SystemLogs({ logs = [], onClearLogs }) {
               <Terminal size={24} color="var(--accent)"/> Real-Time System & Security Logs
             </h2>
             <p className="subtitle" style={{ marginBottom: 0 }}>
-              Live telemetry, cryptographic proof verification, Zero-Knowledge vault audits, and Tor/P2P routing events.
+              Live telemetry, cryptographic proof verification, Authenticated vault audits, and Tor/P2P routing events.
             </p>
           </div>
 

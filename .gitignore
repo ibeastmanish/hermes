@@ -19,6 +19,7 @@ Thumbs.db
 .serena/
 *.md
 !/README.md
+!/task.md
 !wiki/*.md
 !wiki/**/*.md
 # Toolchain & local cargo config
@@ -65,3 +66,4 @@ pgp-software/
 .gitsync_config.ini
 .gitsync_backups/
 .gitsync_templates/
+

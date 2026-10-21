@@ -1,12 +1,12 @@
 # Cryptographic Vault & Memory Guard Specification
 
-This document details the zero-knowledge local storage architecture, atomic commit guarantees, and in-memory anti-forensic safeguards implemented in **Aura** (`aura::lib`).
+This document details the authenticated local storage architecture, atomic commit guarantees, and in-memory anti-forensic safeguards implemented in **Aura** (`aura::lib`).
 
 ---
 
-## 🔐 1. Zero-Knowledge Local Vault
+## 🔐 1. Authenticated Local Vault
 
-The Aura vault format (`.vault`) stores OpenPGP identities, secret keys, contacts, and metadata on disk with authenticated encryption. The storage engine operates under a strict **Zero-Knowledge Guarantee**:
+The Aura vault format (`.vault`) stores OpenPGP identities, secret keys, contacts, and metadata on disk with authenticated encryption. The storage engine operates under a strict **Zero-Trust Local Storage Model**:
 
 * The decryption key never touches disk.
 * Keys are derived ephemerally in RAM using **Argon2id**.

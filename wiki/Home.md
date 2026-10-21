@@ -8,7 +8,7 @@ Welcome to the official technical documentation and architectural reference for 
 
 Hermes is built upon a fundamental architectural separation:
 1. **The Application Layer (`pgp-ui`):** A modern, responsive desktop interface built with React 19 and packaged via Tauri v2.
-2. **The Privacy Engine Layer (`aura`):** A completely autonomous, modular Rust engine containing all Tor networking, onion service publication, OpenPGP cryptographic suites, zero-knowledge encrypted vaults, and in-memory anti-forensic safeguards.
+2. **The Privacy Engine Layer (`aura`):** A completely autonomous, modular Rust engine containing all Tor networking, onion service publication, OpenPGP cryptographic suites, authenticated encrypted vaults (Argon2id + XChaCha20-Poly1305), and in-memory XOR obfuscation safeguards.
 
 > [!IMPORTANT]
 > **The Lift-and-Drop Principle:** The `aura` crate was deliberately designed with **zero dependency on Tauri, React, or the UI layer**. Any developer can lift `aura` out of this repository and drop it directly into their own Rust backend, CLI utility, autonomous bot, IoT gateway, or microservice to instantly equip it with decentralized, serverless Tor v3 onion messaging and military-grade cryptography.
@@ -45,7 +45,7 @@ graph TD
 | **[Aura Engine Architecture](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Aura-Engine-Architecture.md)** | Architectural deep-dive into how `aura` organizes Tor Arti, Sequoia PGP, and system security into decoupled components. |
 | **[Developer Integration Guide](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Developer-Integration-Guide.md)** | Step-by-step tutorial with ready-to-compile Rust recipes showing how to lift `aura` and embed it in your own software. |
 | **[Wire Protocol & Traffic Padding](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Wire-Protocol-&-Traffic-Padding.md)** | Specification of the `HPAD` binary wire framing, discrete bucket size quantization (1 KiB to 1 MiB), and rendezvous circuit semantics. |
-| **[Cryptographic Vault & Memory Guard](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Cryptographic-Vault-&-Memory-Guard.md)** | Technical specification of the Argon2id + XChaCha20-Poly1305 zero-knowledge vault, `MaskedMemory` XOR obfuscation, and anti-forensics. |
+| **[Cryptographic Vault & Memory Guard](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Cryptographic-Vault-&-Memory-Guard.md)** | Technical specification of the Argon2id + XChaCha20-Poly1305 authenticated vault, `MaskedMemory` in-memory XOR obfuscation, and anti-forensics. |
 | **[Hermes ID Specification](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Hermes-ID-Specification.md)** | Binary and string format definition for `hermes:<base32>-<crc32>` unified address handles. |
 
 ---
@@ -65,7 +65,7 @@ graph TD
 * **Suite B:** NIST P-384.
 * In-memory buffer streaming and secure temporary file encryption.
 
-### 3. Zero-Knowledge Local Vaults
+### 3. Authenticated Local Vaults
 * High-entropy **Argon2id** password hashing.
 * **XChaCha20-Poly1305** authenticated symmetric encryption with 192-bit random nonces.
 * Atomic commit semantics (`.vault-tmp` -> `fsync` -> rename) preventing corruption during system crashes.

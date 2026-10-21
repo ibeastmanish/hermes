@@ -64,7 +64,7 @@ This module provides cryptographic primitives using **Sequoia OpenPGP**, **Argon
   * `P384` (NIST P-384).
 * **Streaming Encryption & Decryption (`encrypt_message`, `decrypt_message`, `encrypt_file`, `decrypt_file`)**: High-performance OpenPGP serialization and deserialization over arbitrary byte slices and file streams.
 * **Signatures & Verification (`sign_message`, `verify_message`)**: Detached OpenPGP signature generation and policy-validated verification.
-* **Zero-Knowledge Vault (`save_identity_to_vault`, `load_identity_from_vault`)**:
+* **Authenticated Vault (`save_identity_to_vault`, `load_identity_from_vault`)**:
   * Derives a 256-bit symmetric key using **Argon2id** with a 16-byte random salt.
   * Encrypts the payload using **XChaCha20-Poly1305** with a 24-byte random nonce (`XNonce`).
   * Employs an atomic commit pattern (write to `.vault-tmp`, flush to disk via `fsync`, rename to `.vault`) to prevent file corruption.

@@ -549,7 +549,7 @@ function App() {
           )}
 
           <div style={{ display: activeTab === 'files' ? 'flex' : 'none', flexDirection: 'column', gap: '2rem' }}>
-              {/* Module 1: Zero-Knowledge Key & Identity Vault */}
+              {/* Module 1: Authenticated Key & Identity Vault */}
               <div>
                 <h2 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><Lock size={20} color="var(--accent)" /> Secure Vault Command Center</h2>
                 <p className="subtitle" style={{marginBottom: '1rem'}}>Manage in-memory cryptographic identities and local encrypted KDBX vaults (Argon2 + XChaCha20Poly1305).</p>
@@ -629,10 +629,10 @@ function App() {
                 </div>
               </div>
 
-              {/* Module 2: Zero-Knowledge File Encryption */}
+              {/* Module 2: Authenticated File Armor */}
               <div style={{ borderTop: '1px solid var(--panel-border)', paddingTop: '1.5rem' }}>
                 <h3 style={{ fontSize: '1.25rem', marginBottom: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                  <FileText size={20} color="var(--accent)"/> Zero-Knowledge File Armor
+                  <FileText size={20} color="var(--accent)"/> Authenticated File Armor
                 </h3>
                 <p className="subtitle" style={{marginBottom: '1rem'}}>Encrypt files to your public key and decrypt them with your private key (Sequoia OpenPGP, AES-256).</p>
                 

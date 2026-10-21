@@ -45,12 +45,18 @@ pub fn calculate_padded_size(payload_len: usize) -> usize {
 
 /// Port peers connect to on each other's onion service.
 const PEER_PORT: u16 = 80;
-/// Largest message we accept from a peer.
-pub const MAX_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
+/// Largest chat message we accept or send (256 KiB).
+pub const MAX_CHAT_MESSAGE_BYTES: usize = 256 * 1024;
+/// Deprecated alias for `MAX_CHAT_MESSAGE_BYTES`, preserved for backwards compatibility.
+pub const MAX_MESSAGE_BYTES: usize = MAX_CHAT_MESSAGE_BYTES;
+/// Read chunk size (8 KiB) to prevent unbounded memory pre-allocation.
+pub const READ_CHUNK_SIZE: usize = 8 * 1024;
+/// Timeout for reading any single chunk from an incoming stream (30s).
+pub const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum concurrent incoming streams processed simultaneously.
+pub const MAX_CONCURRENT_STREAMS: usize = 32;
 /// How long to wait for a peer's onion service (descriptor lookup + rendezvous).
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
-/// How long an incoming stream may take to deliver its message.
-const PEER_READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// Resolved through Tor to prove a full circuit works (see `check_circuits`).
 const CIRCUIT_CHECK_HOST: &str = "www.torproject.org";
 /// How long lyrebird may take to report its SOCKS ports.
@@ -502,6 +508,7 @@ pub struct TorMeshNode {
     // Channel for pushing incoming messages to Tauri
     incoming_tx: mpsc::Sender<Vec<u8>>,
     incoming_rx: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
+    pub stream_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl TorMeshNode {
@@ -517,6 +524,7 @@ impl TorMeshNode {
         let (tx, rx) = mpsc::channel(100);
         let bytes_sent = Arc::new(AtomicU64::new(0));
         let bytes_recv = Arc::new(AtomicU64::new(0));
+        let stream_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STREAMS));
 
         Ok(Self {
             client,
@@ -531,6 +539,7 @@ impl TorMeshNode {
             onion_service: Mutex::new(None),
             incoming_tx: tx,
             incoming_rx: Mutex::new(Some(rx)),
+            stream_semaphore,
         })
     }
 
@@ -851,67 +860,28 @@ impl TorMeshNode {
 
         let tx = self.incoming_tx.clone();
         let bytes_recv = self.bytes_recv.clone();
+        let stream_semaphore = self.stream_semaphore.clone();
 
-        // Each rendezvous request carries streams; each stream is one framed message:
-        // a 4-byte little-endian length followed by the payload.
+        // Each rendezvous request carries streams; each stream is one framed message.
         tokio::spawn(async move {
             while let Some(rend_request) = rend_requests.next().await {
                 let tx = tx.clone();
                 let bytes_recv = bytes_recv.clone();
+                let stream_semaphore = stream_semaphore.clone();
                 tokio::spawn(async move {
                     let Ok(mut stream_requests) = rend_request.accept().await else { return };
                     while let Some(stream_request) = stream_requests.next().await {
+                        let Ok(permit) = stream_semaphore.clone().try_acquire_owned() else {
+                            // Capacity reached: drop stream immediately without accepting or panicking
+                            continue;
+                        };
                         let tx = tx.clone();
                         let bytes_recv = bytes_recv.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let connected = tor_cell::relaycell::msg::Connected::new_empty();
                             let Ok(mut stream) = stream_request.accept(connected).await else { return };
-                            let read = async {
-                                let mut header_buf = [0u8; 4];
-                                stream.read_exact(&mut header_buf).await.ok()?;
-
-                                if header_buf == PADDING_MAGIC {
-                                    // Padded Hermes frame
-                                    let mut len_buf = [0u8; 4];
-                                    stream.read_exact(&mut len_buf).await.ok()?;
-                                    let payload_len = u32::from_le_bytes(len_buf) as usize;
-
-                                    let mut pad_buf = [0u8; 4];
-                                    stream.read_exact(&mut pad_buf).await.ok()?;
-                                    let padded_size = u32::from_le_bytes(pad_buf) as usize;
-
-                                    if payload_len == 0 || payload_len > MAX_MESSAGE_BYTES || padded_size < payload_len || padded_size > MAX_MESSAGE_BYTES * 2 {
-                                        return None;
-                                    }
-
-                                    let mut payload = vec![0u8; payload_len];
-                                    stream.read_exact(&mut payload).await.ok()?;
-
-                                    let pad_len = padded_size - payload_len;
-                                    if pad_len > 0 {
-                                        let mut sink = vec![0u8; pad_len.min(65536)];
-                                        let mut remaining = pad_len;
-                                        while remaining > 0 {
-                                            let to_read = remaining.min(sink.len());
-                                            stream.read_exact(&mut sink[..to_read]).await.ok()?;
-                                            remaining -= to_read;
-                                        }
-                                    }
-
-                                    Some((payload, 12 + padded_size))
-                                } else {
-                                    // Legacy unpadded frame: first 4 bytes were length
-                                    let len = u32::from_le_bytes(header_buf) as usize;
-                                    if len == 0 || len > MAX_MESSAGE_BYTES {
-                                        return None;
-                                    }
-                                    let mut payload = vec![0u8; len];
-                                    stream.read_exact(&mut payload).await.ok()?;
-                                    Some((payload, 4 + len))
-                                }
-                            };
-                            // A peer that stalls mid-message must not hold this task forever.
-                            if let Ok(Some((payload, wire_bytes))) = tokio::time::timeout(PEER_READ_TIMEOUT, read).await {
+                            if let Ok((payload, wire_bytes)) = read_framed_message(&mut stream).await {
                                 bytes_recv.fetch_add(wire_bytes as u64, Ordering::Relaxed);
                                 let _ = tx.send(payload).await;
                             }
@@ -950,8 +920,8 @@ impl TorMeshNode {
 
     /// Sends a direct message over the Tor circuit to a remote Onion Service with traffic padding
     pub async fn send_direct_message(&self, target_onion: &str, payload: &[u8]) -> Result<()> {
-        if payload.is_empty() || payload.len() > MAX_MESSAGE_BYTES {
-            bail!("Message is {} bytes; the limit is {} bytes", payload.len(), MAX_MESSAGE_BYTES);
+        if payload.is_empty() || payload.len() > MAX_CHAT_MESSAGE_BYTES {
+            bail!("Message is {} bytes; the limit is {} bytes", payload.len(), MAX_CHAT_MESSAGE_BYTES);
         }
         let mut stream = self.open_peer_stream(target_onion).await?;
 
@@ -987,6 +957,118 @@ impl TorMeshNode {
     pub fn take_receiver(&self) -> Option<mpsc::Receiver<Vec<u8>>> {
         self.incoming_rx.lock().unwrap().take()
     }
+}
+
+/// Calculates the overall transfer deadline based on payload size:
+/// 30s + (payload_len / 50_000s).
+pub fn calculate_overall_deadline(payload_len: usize) -> Duration {
+    let overall_secs = 30 + (payload_len as u64 / 50_000);
+    let overall_millis = ((payload_len as u64 % 50_000) * 1000) / 50_000;
+    Duration::from_secs(overall_secs) + Duration::from_millis(overall_millis)
+}
+
+/// Read a framed and padded Hermes message from an incoming async stream with standard timeouts.
+///
+/// Enforces:
+/// 1. Strict `HPAD` magic check with `CHUNK_IDLE_TIMEOUT` (30s). Immediate bail on mismatch.
+/// 2. Header parsing: `payload_len <= MAX_CHAT_MESSAGE_BYTES` and valid `padded_size`.
+/// 3. Dual-tier timeout: 30s chunk idle timeout + size-scaled overall deadline `30s + (payload_len / 50_000s)`.
+/// 4. Bounded 8 KiB chunked read loop into a capacity-limited vector to prevent memory pre-allocation DoS.
+/// 5. Zero-heap padding drain using a stack buffer.
+pub async fn read_framed_message<R: tokio::io::AsyncRead + Unpin>(
+    stream: &mut R,
+) -> Result<(Vec<u8>, usize)> {
+    read_framed_message_with_timeouts(stream, CHUNK_IDLE_TIMEOUT, None).await
+}
+
+/// Read a framed and padded Hermes message with configurable timeouts (for testing and custom channels).
+pub async fn read_framed_message_with_timeouts<R: tokio::io::AsyncRead + Unpin>(
+    stream: &mut R,
+    chunk_idle_timeout: Duration,
+    custom_overall_deadline: Option<Duration>,
+) -> Result<(Vec<u8>, usize)> {
+    // Step 1: Read Magic (4 bytes) with chunk_idle_timeout
+    let mut magic = [0u8; 4];
+    tokio::time::timeout(chunk_idle_timeout, stream.read_exact(&mut magic))
+        .await
+        .map_err(|_| anyhow!("Timeout reading frame magic"))?
+        .context("Failed to read frame magic")?;
+
+    if magic != PADDING_MAGIC {
+        bail!("Invalid frame magic; expected HPAD, got {:?}", magic);
+    }
+
+    // Step 2: Read payload_len (4 bytes LE) with chunk_idle_timeout
+    let mut len_buf = [0u8; 4];
+    tokio::time::timeout(chunk_idle_timeout, stream.read_exact(&mut len_buf))
+        .await
+        .map_err(|_| anyhow!("Timeout reading payload length"))?
+        .context("Failed to read payload length")?;
+    let payload_len = u32::from_le_bytes(len_buf) as usize;
+
+    if payload_len == 0 || payload_len > MAX_CHAT_MESSAGE_BYTES {
+        bail!("Invalid payload length: {payload_len} (max {MAX_CHAT_MESSAGE_BYTES})");
+    }
+
+    // Step 2b: Read padded_size (4 bytes LE) with chunk_idle_timeout
+    let mut pad_buf = [0u8; 4];
+    tokio::time::timeout(chunk_idle_timeout, stream.read_exact(&mut pad_buf))
+        .await
+        .map_err(|_| anyhow!("Timeout reading padded size"))?
+        .context("Failed to read padded size")?;
+    let padded_size = u32::from_le_bytes(pad_buf) as usize;
+
+    if padded_size < payload_len || padded_size > MAX_CHAT_MESSAGE_BYTES * 2 {
+        bail!("Invalid padded size: {padded_size}");
+    }
+
+    // Step 3: Dual-Tier Timeout: Size-scaled overall deadline
+    let overall_deadline = custom_overall_deadline.unwrap_or_else(|| calculate_overall_deadline(payload_len));
+
+    // Step 4 & 5: Bounded chunked read loop + zero-heap padding drain within overall deadline
+    let read_body = async {
+        let mut payload = Vec::with_capacity(payload_len.min(READ_CHUNK_SIZE));
+        let mut remaining = payload_len;
+        let mut chunk_buf = [0u8; READ_CHUNK_SIZE];
+
+        while remaining > 0 {
+            let to_read = remaining.min(chunk_buf.len());
+            let n = tokio::time::timeout(chunk_idle_timeout, stream.read(&mut chunk_buf[..to_read]))
+                .await
+                .map_err(|_| anyhow!("Chunk read idle timeout"))?
+                .context("Stream read error")?;
+            if n == 0 {
+                bail!("Premature EOF reading payload");
+            }
+            payload.extend_from_slice(&chunk_buf[..n]);
+            remaining -= n;
+        }
+
+        let pad_len = padded_size - payload_len;
+        if pad_len > 0 {
+            let mut sink = [0u8; READ_CHUNK_SIZE];
+            let mut pad_remaining = pad_len;
+            while pad_remaining > 0 {
+                let to_read = pad_remaining.min(sink.len());
+                let n = tokio::time::timeout(chunk_idle_timeout, stream.read(&mut sink[..to_read]))
+                    .await
+                    .map_err(|_| anyhow!("Padding read idle timeout"))?
+                    .context("Stream read error")?;
+                if n == 0 {
+                    bail!("Premature EOF draining padding");
+                }
+                pad_remaining -= n;
+            }
+        }
+
+        Ok(payload)
+    };
+
+    let payload = tokio::time::timeout(overall_deadline, read_body)
+        .await
+        .map_err(|_| anyhow!("Overall stream deadline exceeded"))??;
+
+    Ok((payload, 12 + padded_size))
 }
 
 #[cfg(test)]
@@ -1059,5 +1141,224 @@ mod tests {
         assert_eq!(calculate_padded_size(16385), 65536);
         assert_eq!(calculate_padded_size(65536), 65536);
         assert_eq!(calculate_padded_size(65537), 262144);
+    }
+
+    #[tokio::test]
+    async fn test_read_framed_message_success_roundtrip() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+
+        let payload = b"Hello, authenticated and padded Tor mesh network!";
+        let payload_len = payload.len();
+        let padded_size = calculate_padded_size(payload_len);
+        let pad_len = padded_size - payload_len;
+
+        let client_task = tokio::spawn(async move {
+            client.write_all(&PADDING_MAGIC).await.unwrap();
+            client.write_all(&(payload_len as u32).to_le_bytes()).await.unwrap();
+            client.write_all(&(padded_size as u32).to_le_bytes()).await.unwrap();
+            client.write_all(payload).await.unwrap();
+            let padding = vec![0x55u8; pad_len];
+            client.write_all(&padding).await.unwrap();
+            client.flush().await.unwrap();
+        });
+
+        let (recv_payload, wire_bytes) = read_framed_message(&mut server).await.unwrap();
+        client_task.await.unwrap();
+
+        assert_eq!(recv_payload, payload);
+        assert_eq!(wire_bytes, 12 + padded_size);
+    }
+
+    #[tokio::test]
+    async fn test_read_framed_message_rejects_missing_hpad_magic() {
+        // Test 1: Non-HPAD magic bytes (e.g. b"UNPD")
+        {
+            let (mut client, mut server) = tokio::io::duplex(1024);
+            tokio::spawn(async move {
+                client.write_all(b"UNPD").await.unwrap();
+                client.write_all(&10u32.to_le_bytes()).await.unwrap();
+                client.write_all(&1024u32.to_le_bytes()).await.unwrap();
+            });
+
+            let result = read_framed_message(&mut server).await;
+            assert!(result.is_err(), "Non-HPAD magic must be rejected");
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("Invalid frame magic") || err.contains("HPAD"), "Unexpected err: {err}");
+        }
+
+        // Test 2: Legacy unpadded frame where first 4 bytes were payload length
+        {
+            let (mut client, mut server) = tokio::io::duplex(1024);
+            tokio::spawn(async move {
+                client.write_all(&128u32.to_le_bytes()).await.unwrap();
+                client.write_all(&[0xAA; 128]).await.unwrap();
+            });
+
+            let result = read_framed_message(&mut server).await;
+            assert!(result.is_err(), "Legacy unpadded frame without HPAD magic must be rejected");
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("Invalid frame magic") || err.contains("HPAD"), "Unexpected err: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_framed_message_rejects_oversized_payload() {
+        // Case 1: payload_len > MAX_CHAT_MESSAGE_BYTES (256 KiB + 1)
+        {
+            let (mut client, mut server) = tokio::io::duplex(1024);
+            tokio::spawn(async move {
+                client.write_all(&PADDING_MAGIC).await.unwrap();
+                let oversized = (MAX_CHAT_MESSAGE_BYTES + 1) as u32;
+                client.write_all(&oversized.to_le_bytes()).await.unwrap();
+                client.write_all(&oversized.to_le_bytes()).await.unwrap();
+            });
+
+            let result = read_framed_message(&mut server).await;
+            assert!(result.is_err());
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("Invalid payload length"), "Unexpected err: {err}");
+        }
+
+        // Case 2: payload_len == 0
+        {
+            let (mut client, mut server) = tokio::io::duplex(1024);
+            tokio::spawn(async move {
+                client.write_all(&PADDING_MAGIC).await.unwrap();
+                client.write_all(&0u32.to_le_bytes()).await.unwrap();
+                client.write_all(&1024u32.to_le_bytes()).await.unwrap();
+            });
+
+            let result = read_framed_message(&mut server).await;
+            assert!(result.is_err());
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("Invalid payload length"), "Unexpected err: {err}");
+        }
+
+        // Case 3: padded_size < payload_len
+        {
+            let (mut client, mut server) = tokio::io::duplex(1024);
+            tokio::spawn(async move {
+                client.write_all(&PADDING_MAGIC).await.unwrap();
+                client.write_all(&100u32.to_le_bytes()).await.unwrap();
+                client.write_all(&50u32.to_le_bytes()).await.unwrap();
+            });
+
+            let result = read_framed_message(&mut server).await;
+            assert!(result.is_err());
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("Invalid padded size"), "Unexpected err: {err}");
+        }
+
+        // Case 4: padded_size > MAX_CHAT_MESSAGE_BYTES * 2
+        {
+            let (mut client, mut server) = tokio::io::duplex(1024);
+            tokio::spawn(async move {
+                client.write_all(&PADDING_MAGIC).await.unwrap();
+                client.write_all(&100u32.to_le_bytes()).await.unwrap();
+                let excessive_pad = (MAX_CHAT_MESSAGE_BYTES * 2 + 1) as u32;
+                client.write_all(&excessive_pad.to_le_bytes()).await.unwrap();
+            });
+
+            let result = read_framed_message(&mut server).await;
+            assert!(result.is_err());
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("Invalid padded size"), "Unexpected err: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_framed_message_chunk_idle_timeout() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+
+        // Client sends magic, headers, and 10 bytes of a declared 100-byte payload, then stalls
+        client.write_all(&PADDING_MAGIC).await.unwrap();
+        client.write_all(&100u32.to_le_bytes()).await.unwrap();
+        client.write_all(&1024u32.to_le_bytes()).await.unwrap();
+        client.write_all(&[42u8; 10]).await.unwrap();
+
+        // Test with 50ms chunk idle timeout to deterministically verify stall detection
+        let res = read_framed_message_with_timeouts(&mut server, Duration::from_millis(50), None).await;
+        assert!(res.is_err(), "Slowloris chunk stall must be rejected by idle timeout");
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("idle timeout") || err.contains("timed out"), "Unexpected err: {err}");
+    }
+
+    #[tokio::test]
+    async fn test_read_framed_message_overall_deadline() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let payload_len: usize = 50_000;
+        let padded_size: usize = 65_536;
+
+        let client_task = tokio::spawn(async move {
+            client.write_all(&PADDING_MAGIC).await.unwrap();
+            client.write_all(&(payload_len as u32).to_le_bytes()).await.unwrap();
+            client.write_all(&(padded_size as u32).to_le_bytes()).await.unwrap();
+
+            // Trickle small chunks with 20ms delays (below chunk idle timeout of 5s)
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if client.write_all(&[42u8; 1000]).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Use a 50ms overall deadline with 5s chunk idle timeout
+        let res = read_framed_message_with_timeouts(
+            &mut server,
+            Duration::from_secs(5),
+            Some(Duration::from_millis(50)),
+        ).await;
+
+        assert!(res.is_err(), "Byte trickle Slowloris must fail overall deadline");
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains("Overall stream deadline exceeded") || err.contains("deadline exceeded"),
+            "Unexpected err: {err}"
+        );
+
+        let _ = client_task.await;
+    }
+
+    #[test]
+    fn test_overall_deadline_calculation() {
+        let d0 = calculate_overall_deadline(0);
+        assert_eq!(d0, Duration::from_secs(30));
+        let d50k = calculate_overall_deadline(50_000);
+        assert_eq!(d50k, Duration::from_secs(31));
+        let d256k = calculate_overall_deadline(256 * 1024);
+        assert_eq!(d256k, Duration::from_secs(35) + Duration::from_millis(242));
+    }
+
+    #[tokio::test]
+    async fn test_stream_semaphore_concurrency_cap_and_drop() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STREAMS));
+        assert_eq!(sem.available_permits(), 32);
+
+        let mut permits = Vec::new();
+        for _ in 0..MAX_CONCURRENT_STREAMS {
+            let permit = sem.clone().try_acquire_owned();
+            assert!(permit.is_ok(), "Should acquire up to MAX_CONCURRENT_STREAMS permits");
+            permits.push(permit.unwrap());
+        }
+
+        assert_eq!(sem.available_permits(), 0);
+
+        // 33rd permit attempt must fail without blocking or panicking
+        let excess_attempt = sem.clone().try_acquire_owned();
+        assert!(excess_attempt.is_err(), "33rd connection attempt must be rejected");
+
+        // Release 1 permit
+        permits.pop();
+        assert_eq!(sem.available_permits(), 1);
+
+        // Now an incoming stream can acquire the released permit
+        let new_permit = sem.clone().try_acquire_owned();
+        assert!(new_permit.is_ok());
+
+        // Clean drop of all permits returns capacity to 32
+        drop(permits);
+        drop(new_permit);
+        assert_eq!(sem.available_permits(), MAX_CONCURRENT_STREAMS);
     }
 }

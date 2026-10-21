@@ -173,7 +173,7 @@ async fn main() -> Result<()> {
 
 ---
 
-### Recipe 4: Zero-Knowledge Local Vault (Argon2id + XChaCha20-Poly1305)
+### Recipe 4: Authenticated Local Vault (Argon2id + XChaCha20-Poly1305)
 How to store sensitive identities and keyrings on disk with authenticated encryption:
 
 ```rust

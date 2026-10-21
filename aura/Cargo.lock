@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "aura"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "argon2 0.6.0",
@@ -5162,6 +5162,7 @@ dependencies = [
  "tor-units",
  "tracing",
  "typed-index-collections",
+ "visibility",
  "web-time-compat",
 ]
 
