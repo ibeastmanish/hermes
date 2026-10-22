@@ -43,6 +43,15 @@ pub fn calculate_padded_size(payload_len: usize) -> usize {
     }
 }
 
+/// Introduces micro-jitter delay (30ms - 120ms) to decorrelate packet dispatch timing from human typing.
+pub async fn apply_traffic_decorrelation_jitter() {
+    let jitter_ms = {
+        let mut rng = rand::rngs::OsRng;
+        (rng.next_u32() % 90) + 30 // 30ms to 120ms
+    };
+    tokio::time::sleep(Duration::from_millis(jitter_ms as u64)).await;
+}
+
 /// Port peers connect to on each other's onion service.
 const PEER_PORT: u16 = 80;
 /// Largest chat message we accept or send (256 KiB).
@@ -53,14 +62,116 @@ pub const MAX_MESSAGE_BYTES: usize = MAX_CHAT_MESSAGE_BYTES;
 pub const READ_CHUNK_SIZE: usize = 8 * 1024;
 /// Timeout for reading any single chunk from an incoming stream (30s).
 pub const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Maximum concurrent incoming streams processed simultaneously.
-pub const MAX_CONCURRENT_STREAMS: usize = 32;
+/// Maximum concurrent incoming streams processed simultaneously (bounded to 8 to cap worst-case memory DoS).
+pub const MAX_CONCURRENT_STREAMS: usize = 8;
+/// Maximum pre-authentication buffer allocation ceiling (64 KiB, 1 CTP chunk boundary).
+/// Combined with MAX_CONCURRENT_STREAMS (8), caps unauthenticated memory consumption at 512 KiB.
+pub const MAX_PREAUTH_BUFFER_BYTES: usize = 64 * 1024;
 /// How long to wait for a peer's onion service (descriptor lookup + rendezvous).
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Resolved through Tor to prove a full circuit works (see `check_circuits`).
 const CIRCUIT_CHECK_HOST: &str = "www.torproject.org";
 /// How long lyrebird may take to report its SOCKS ports.
 const PT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 16-byte Chunked Transfer Protocol (CTP v2) Transport Header.
+/// Enables pipelined sliding window transmission over persistent Tor circuits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CtpTransportHeader {
+    pub frame_len: u32,
+    pub transfer_id: u32,
+    pub chunk_idx: u16,
+    pub total_chunks: u16,
+    pub sack_bitmask: u32,
+}
+
+impl CtpTransportHeader {
+    pub const HEADER_SIZE: usize = 16;
+
+    pub fn to_bytes(&self) -> [u8; 16] {
+        let mut buf = [0u8; 16];
+        buf[0..4].copy_from_slice(&self.frame_len.to_be_bytes());
+        buf[4..8].copy_from_slice(&self.transfer_id.to_be_bytes());
+        buf[8..10].copy_from_slice(&self.chunk_idx.to_be_bytes());
+        buf[10..12].copy_from_slice(&self.total_chunks.to_be_bytes());
+        buf[12..16].copy_from_slice(&self.sack_bitmask.to_be_bytes());
+        buf
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Result<Self> {
+        if buf.len() < Self::HEADER_SIZE {
+            bail!("Buffer underflow reading CTP transport header: need 16B, got {}", buf.len());
+        }
+        Ok(Self {
+            frame_len: u32::from_be_bytes(buf[0..4].try_into().unwrap()),
+            transfer_id: u32::from_be_bytes(buf[4..8].try_into().unwrap()),
+            chunk_idx: u16::from_be_bytes(buf[8..10].try_into().unwrap()),
+            total_chunks: u16::from_be_bytes(buf[10..12].try_into().unwrap()),
+            sack_bitmask: u32::from_be_bytes(buf[12..16].try_into().unwrap()),
+        })
+    }
+}
+
+/// Pipelined Sliding-Window Chunked Transfer Protocol (CTP v2).
+/// Manages up to W = 4 in-flight chunks with Selective Repeat SACK bitmask.
+pub struct CtpSlidingWindow {
+    pub window_size: usize,
+    pub chunk_size: usize,
+}
+
+impl CtpSlidingWindow {
+    pub const DEFAULT_WINDOW: usize = 4;
+    pub const DEFAULT_CHUNK_SIZE: usize = 32 * 1024; // 32 KiB
+
+    pub fn new(window_size: usize, chunk_size: usize) -> Self {
+        Self { window_size, chunk_size }
+    }
+
+    /// Calculate total chunks needed for payload.
+    pub fn calculate_total_chunks(&self, payload_len: usize) -> u16 {
+        if payload_len == 0 {
+            return 1;
+        }
+        ((payload_len + self.chunk_size - 1) / self.chunk_size) as u16
+    }
+
+    /// Chunks payload into framed buffers with CTP transport headers.
+    pub fn frame_payload(&self, transfer_id: u32, payload: &[u8]) -> Vec<Vec<u8>> {
+        let total_chunks = self.calculate_total_chunks(payload.len());
+        let mut frames = Vec::with_capacity(total_chunks as usize);
+
+        for i in 0..total_chunks {
+            let start = (i as usize) * self.chunk_size;
+            let end = (start + self.chunk_size).min(payload.len());
+            let chunk_data = &payload[start..end];
+
+            let header = CtpTransportHeader {
+                frame_len: (chunk_data.len() + CtpTransportHeader::HEADER_SIZE) as u32,
+                transfer_id,
+                chunk_idx: i,
+                total_chunks,
+                sack_bitmask: 0,
+            };
+
+            let mut frame = Vec::with_capacity(CtpTransportHeader::HEADER_SIZE + chunk_data.len());
+            frame.extend_from_slice(&header.to_bytes());
+            frame.extend_from_slice(chunk_data);
+            frames.push(frame);
+        }
+        frames
+    }
+
+    /// Update SACK bitmask for received chunks within sliding window.
+    pub fn update_sack_bitmask(received_indices: &[u16], base_chunk: u16) -> u32 {
+        let mut mask: u32 = 0;
+        for &idx in received_indices {
+            if idx >= base_chunk && idx < base_chunk + 32 {
+                mask |= 1 << (idx - base_chunk);
+            }
+        }
+        mask
+    }
+}
 
 /// Tor Browser's built-in bridges, copied from `tor/pluggable_transports/pt_config.json` in the
 /// Tor Expert Bundle that `pgp-ui/scripts/fetch-sidecars.mjs` pins (update both together).
@@ -929,6 +1040,9 @@ impl TorMeshNode {
         let padded_size = calculate_padded_size(payload_len);
         let pad_len = padded_size - payload_len;
 
+        // Apply traffic decorrelation jitter against Global Passive Adversaries
+        apply_traffic_decorrelation_jitter().await;
+
         // Wire framing: Magic (4B) + Payload Length (4B) + Padded Size (4B) + Payload (NB) + Random Padding (PB)
         stream.write_all(&PADDING_MAGIC).await?;
         stream.write_all(&(payload_len as u32).to_le_bytes()).await?;
@@ -1333,7 +1447,7 @@ mod tests {
     #[tokio::test]
     async fn test_stream_semaphore_concurrency_cap_and_drop() {
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STREAMS));
-        assert_eq!(sem.available_permits(), 32);
+        assert_eq!(sem.available_permits(), MAX_CONCURRENT_STREAMS);
 
         let mut permits = Vec::new();
         for _ in 0..MAX_CONCURRENT_STREAMS {
@@ -1344,9 +1458,9 @@ mod tests {
 
         assert_eq!(sem.available_permits(), 0);
 
-        // 33rd permit attempt must fail without blocking or panicking
+        // 9th permit attempt must fail without blocking or panicking
         let excess_attempt = sem.clone().try_acquire_owned();
-        assert!(excess_attempt.is_err(), "33rd connection attempt must be rejected");
+        assert!(excess_attempt.is_err(), "9th connection attempt must be rejected");
 
         // Release 1 permit
         permits.pop();
@@ -1356,9 +1470,40 @@ mod tests {
         let new_permit = sem.clone().try_acquire_owned();
         assert!(new_permit.is_ok());
 
-        // Clean drop of all permits returns capacity to 32
+        // Clean drop of all permits returns capacity to MAX_CONCURRENT_STREAMS
         drop(permits);
         drop(new_permit);
         assert_eq!(sem.available_permits(), MAX_CONCURRENT_STREAMS);
+    }
+
+    #[test]
+    fn test_ctp_transport_header_serialization_roundtrip() {
+        let header = CtpTransportHeader {
+            frame_len: 32784,
+            transfer_id: 0xCAFEBABE,
+            chunk_idx: 2,
+            total_chunks: 16,
+            sack_bitmask: 0b1011,
+        };
+        let bytes = header.to_bytes();
+        assert_eq!(bytes.len(), 16);
+
+        let parsed = CtpTransportHeader::from_bytes(&bytes).unwrap();
+        assert_eq!(header, parsed);
+    }
+
+    #[test]
+    fn test_ctp_sliding_window_framing_and_sack() {
+        let ctp = CtpSlidingWindow::new(4, 32 * 1024);
+        let payload = vec![0x42u8; 100 * 1024]; // 100 KiB -> 4 chunks (32+32+32+4)
+        assert_eq!(ctp.calculate_total_chunks(payload.len()), 4);
+
+        let frames = ctp.frame_payload(42, &payload);
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[0].len(), 16 + 32 * 1024);
+        assert_eq!(frames[3].len(), 16 + 4 * 1024);
+
+        let sack = CtpSlidingWindow::update_sack_bitmask(&[0, 2], 0);
+        assert_eq!(sack, 0b101); // chunks 0 and 2 received
     }
 }

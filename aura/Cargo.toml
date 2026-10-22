@@ -24,6 +24,9 @@ tor-hsservice = "0.47.0"
 tor-netdir = { version = "0.47.0", features = ["experimental-api"] }
 tor-rtcompat = "0.47.0"
 zeroize = { version = "1.9.0", features = ["derive"] }
+sha2 = "0.10"
+hkdf = "0.12"
+rand_chacha = "0.3"
 
 # Sequoia needs exactly one crypto backend. Windows CNG only builds on Windows,
 # so other platforms use OpenSSL (also production-ready and constant-time).

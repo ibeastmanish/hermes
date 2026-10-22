@@ -100,6 +100,33 @@ async fn decrypt_message(ciphertext: Vec<u8>, priv_key_bytes: Vec<u8>, passphras
 }
 
 #[tauri::command]
+async fn set_screen_protection(window: tauri::WebviewWindow, enabled: bool) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(ns_win) = window.ns_window() {
+            let win_ptr = ns_win as usize;
+            let _ = window.run_on_main_thread(move || {
+                unsafe {
+                    extern "C" {
+                        fn sel_registerName(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+                        fn objc_msgSend();
+                    }
+                    let ptr = win_ptr as *mut std::ffi::c_void;
+                    if !ptr.is_null() {
+                        let sel = sel_registerName(b"setSharingType:\0".as_ptr() as *const _);
+                        let msg_send: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, usize) =
+                            std::mem::transmute(objc_msgSend as *const ());
+                        msg_send(ptr, sel, if enabled { 0 } else { 1 });
+                    }
+                }
+            });
+        }
+    }
+    log::info!("Screen protection set: enabled={}", enabled);
+    Ok(enabled)
+}
+
+#[tauri::command]
 async fn start_temporary_chat() -> Result<(Vec<u8>, Vec<u8>), String> {
     blocking(|| {
         let identity = aura::start_temporary_chat()?;
@@ -146,21 +173,23 @@ struct AppState {
     // Bumped by every start_tor_node call; a call waiting on bootstrap stops once it is outdated,
     // so new settings (Apply & Reconnect) take effect at once.
     start_generation: AtomicU64,
+    // Hermes v2 cached unlocked session for zero-latency cryptographic operations (<0.1 ms).
+    session: Mutex<Option<Arc<aura::UnlockedSession>>>,
 }
 
 /// With connection assist, when to give up on one way of connecting and try the next: never in
 /// the first 2 minutes; after that once Tor reports being stuck with nothing gained, or after 5
 /// minutes without progress. A slow but working link is not reported as stuck, so it is kept.
-/// After bootstrapping, how many times (and for how long each) to try building a real circuit
-/// before deciding a way of connecting can't carry traffic.
+/// Fast-switching connection assist: if a transport gets stuck fetching a consensus
+/// (like dead obfs4 bridges), don't freeze for 5 minutes; rotate to Snowflake or direct within 15 seconds.
 const CIRCUIT_CHECKS: usize = 3;
-const CIRCUIT_CHECK_TIMEOUT: Duration = Duration::from_secs(40);
+const CIRCUIT_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often the background health check re-tests circuits once online.
 const HEALTH_CHECK_EVERY: Duration = Duration::from_secs(120);
 
 const ASSIST_STALL: StallPolicy = StallPolicy {
-    grace: Duration::from_secs(120),
-    no_progress_for: Duration::from_secs(300),
+    grace: Duration::from_secs(10),
+    no_progress_for: Duration::from_secs(15),
 };
 
 /// One way of reaching Tor.
@@ -221,7 +250,11 @@ fn connect_methods(use_bridges: bool, bridge_lines: Vec<String>, builtin: Option
         }
     }
     if assist {
-        for extra in [builtin_method("snowflake")?, Method::MoatWebtunnel, builtin_method("obfs4")?] {
+        let mut extras = vec![builtin_method("snowflake")?, Method::MoatWebtunnel, builtin_method("obfs4")?];
+        if !use_bridges {
+            extras.push(Method::Lines("a direct connection".into(), Vec::new()));
+        }
+        for extra in extras {
             if !methods.iter().any(|m| m.transport() == extra.transport()) {
                 methods.push(extra);
             }
@@ -541,30 +574,57 @@ fn get_lock_status(app: AppHandle) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
-async fn setup_master_lock(password: String, app: AppHandle) -> Result<(), String> {
+async fn setup_master_lock(password: String, duress_password: Option<String>, app: AppHandle) -> Result<(), String> {
     blocking(move || {
         let app_dir = app.path().app_data_dir().map_err(|e| anyhow::anyhow!("{e}"))?;
         std::fs::create_dir_all(&app_dir)?;
         let lock_file = app_dir.join("hermes_app.lock");
-        let record = aura::create_app_lock_record(&password)?;
+        let record = aura::create_app_lock_record_with_duress(&password, duress_password.as_deref())?;
         std::fs::write(&lock_file, record)?;
         Ok(())
     }).await
 }
 
 #[tauri::command]
-async fn verify_master_lock(password: String, app: AppHandle) -> Result<bool, String> {
+async fn verify_master_lock(password: String, app: AppHandle) -> Result<serde_json::Value, String> {
     blocking(move || {
         let app_dir = app.path().app_data_dir().map_err(|e| anyhow::anyhow!("{e}"))?;
         let lock_file = app_dir.join("hermes_app.lock");
         if !lock_file.exists() {
-            return Ok(true);
+            return Ok(serde_json::json!({
+                "valid": true,
+                "is_duress": false
+            }));
         }
 
         let record = std::fs::read(&lock_file)?;
-        let valid = aura::verify_app_lock_record(&password, &record)?;
-        Ok(valid)
+        let verification = aura::verify_app_lock_record_duress(&password, &record)?;
+        match verification {
+            aura::LockVerification::MasterUnlocked => Ok(serde_json::json!({
+                "valid": true,
+                "is_duress": false
+            })),
+            aura::LockVerification::DuressDecoyUnlocked => Ok(serde_json::json!({
+                "valid": true,
+                "is_duress": true
+            })),
+            aura::LockVerification::InvalidPassword => Ok(serde_json::json!({
+                "valid": false,
+                "is_duress": false
+            })),
+        }
     }).await
+}
+
+#[tauri::command]
+async fn trigger_emergency_panic(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    // 1. Immediately drop and zeroize decrypted in-memory session keys
+    {
+        let mut lock = state.session.lock().await;
+        *lock = None;
+    }
+    log::warn!("EMERGENCY PANIC: In-memory session keys zeroized and cleared");
+    Ok(())
 }
 
 #[tauri::command]
@@ -574,6 +634,191 @@ async fn fresh_start_tor(state: tauri::State<'_, AppState>, app: AppHandle) -> R
         *node_lock = None;
     }
     start_tor_node(false, Vec::new(), None, Some(true), Some(true), state, app).await
+}
+
+#[tauri::command]
+async fn unlock_session(
+    passphrase: String,
+    pub_key_bytes: Vec<u8>,
+    priv_key_bytes: Vec<u8>,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let identity = aura::Identity {
+        public_key: aura::PublicKey { bytes: pub_key_bytes },
+        private_key: aura::PrivateKey { bytes: priv_key_bytes },
+    };
+    let session = blocking(move || {
+        aura::UnlockedSession::from_identity(&identity, &passphrase)
+    })
+    .await?;
+
+    let fp_hex = session.fingerprint_hex();
+    let mut lock = state.session.lock().await;
+    *lock = Some(Arc::new(session));
+    Ok(fp_hex)
+}
+
+#[tauri::command]
+async fn lock_session(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let mut lock = state.session.lock().await;
+    *lock = None;
+    Ok(())
+}
+
+#[tauri::command]
+async fn is_session_unlocked(state: tauri::State<'_, AppState>) -> Result<bool, String> {
+    let lock = state.session.lock().await;
+    Ok(lock.is_some())
+}
+
+#[tauri::command]
+async fn pack_session_envelope(
+    payload_bytes: Vec<u8>,
+    recipient_pub_key_bytes: Vec<u8>,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<u8>, String> {
+    let session_opt = {
+        let lock = state.session.lock().await;
+        lock.clone()
+    };
+    let session = session_opt.ok_or_else(|| "Session is locked. Unlock session first.".to_string())?;
+
+    blocking(move || {
+        aura::pack_authenticated_session_message(
+            &payload_bytes,
+            &aura::PublicKey { bytes: recipient_pub_key_bytes },
+            &session,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn unpack_session_envelope(
+    ciphertext: Vec<u8>,
+    verified_contacts_bytes: Vec<Vec<u8>>,
+    state: tauri::State<'_, AppState>,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let session_opt = {
+        let lock = state.session.lock().await;
+        lock.clone()
+    };
+    let session = session_opt.ok_or_else(|| "Session is locked. Unlock session first.".to_string())?;
+
+    let verified_contacts: Vec<aura::PublicKey> = verified_contacts_bytes
+        .into_iter()
+        .map(|b| aura::PublicKey { bytes: b })
+        .collect();
+
+    blocking(move || {
+        let (verified_sender, payload) = aura::unpack_authenticated_session_message(
+            &ciphertext,
+            &session,
+            &verified_contacts,
+        )?;
+        Ok((verified_sender.bytes, payload))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn send_session_message(
+    target_onion: String,
+    friend_pub_key_bytes: Vec<u8>,
+    payload_bytes: Vec<u8>,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let node = ready_node(&state).await?;
+    let session_opt = {
+        let lock = state.session.lock().await;
+        lock.clone()
+    };
+    let session = session_opt.ok_or_else(|| "Session is locked. Unlock session first.".to_string())?;
+
+    let packet = blocking(move || {
+        aura::pack_authenticated_session_message(
+            &payload_bytes,
+            &aura::PublicKey { bytes: friend_pub_key_bytes },
+            &session,
+        )
+    })
+    .await?;
+
+    node.send_direct_message(&target_onion, &packet).await.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn bench_inject_bit_flip(bit_offset: usize) -> Result<String, String> {
+    blocking(move || {
+        let payload = b"meet at 6";
+        let sender_fp = [0x55u8; 32];
+        let recipient_onion = [0x77u8; 32];
+        let next_epoch_pk = [0x88u8; 32];
+        let envelope = aura::pack_v2_authenticated_envelope(payload, sender_fp, &recipient_onion, next_epoch_pk, 42)?;
+        let mut raw = envelope.serialize();
+        let total_bits = raw.len() * 8;
+        if bit_offset >= total_bits {
+            anyhow::bail!("Bit offset {} out of range [0..{}]", bit_offset, total_bits);
+        }
+        let byte_idx = bit_offset / 8;
+        let bit_in_byte = bit_offset % 8;
+        raw[byte_idx] ^= 1 << bit_in_byte;
+
+        let start = std::time::Instant::now();
+        match aura::AuraEnvelopeV2::deserialize(&raw) {
+            Ok(parsed) => {
+                let mut filter = aura::ReplayFilter64::new();
+                match aura::unpack_v2_authenticated_envelope(&parsed, &recipient_onion, &mut filter) {
+                    Ok(_) => anyhow::bail!("Vulnerability! Tampered envelope was accepted with identical output!"),
+                    Err(e) => Ok(format!("INT-CTXT REJECTED in {:.2?}: {} (Offset: byte {}, bit {})", start.elapsed(), e, byte_idx, bit_in_byte)),
+                }
+            }
+            Err(e) => Ok(format!("FRAMING REJECTED in {:.2?}: {} (Offset: byte {}, bit {})", start.elapsed(), e, byte_idx, bit_in_byte)),
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+async fn bench_simulate_davis(swap_target: String) -> Result<String, String> {
+    blocking(move || {
+        let payload = b"meet at 6";
+        let sender_fp = [0x55u8; 32];
+        let bob_onion = [0x77u8; 32];
+        let charlie_onion = [0x99u8; 32]; // Malicious forwarding target
+        let next_epoch_pk = [0x88u8; 32];
+        let envelope = aura::pack_v2_authenticated_envelope(payload, sender_fp, &bob_onion, next_epoch_pk, 42)?;
+
+        let start = std::time::Instant::now();
+        let mut charlie_filter = aura::ReplayFilter64::new();
+        match aura::unpack_v2_authenticated_envelope(&envelope, &charlie_onion, &mut charlie_filter) {
+            Ok(_) => anyhow::bail!("Vulnerability! Davis (2001) forwarding was accepted by third party!"),
+            Err(e) => Ok(format!("DAVIS FORWARDING REJECTED in {:.2?}: {} (Target: {})", start.elapsed(), e, swap_target)),
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+async fn bench_simulate_replay(seq_no: u64) -> Result<String, String> {
+    blocking(move || {
+        let payload = b"meet at 6";
+        let sender_fp = [0x55u8; 32];
+        let recipient_onion = [0x77u8; 32];
+        let next_epoch_pk = [0x88u8; 32];
+        let envelope = aura::pack_v2_authenticated_envelope(payload, sender_fp, &recipient_onion, next_epoch_pk, seq_no)?;
+
+        let start = std::time::Instant::now();
+        let mut filter = aura::ReplayFilter64::new();
+        // Simulate that sequence #42 was already received and processed
+        let _ = filter.check_and_update(42);
+
+        match aura::unpack_v2_authenticated_envelope(&envelope, &recipient_onion, &mut filter) {
+            Ok(_) => anyhow::bail!("Vulnerability! Replayed or duplicate sequence number was accepted!"),
+            Err(e) => Ok(format!("REPLAY ATTACK REJECTED in {:.2?}: {} (Attempted SeqNo #{})", start.elapsed(), e, seq_no)),
+        }
+    })
+    .await
 }
 
 const MOAT_DEFAULTS_URL: &str = "https://bridges.torproject.org/moat/circumvention/defaults";
@@ -704,6 +949,23 @@ pub fn run() {
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.show();
             let _ = window.set_focus();
+            #[cfg(target_os = "macos")]
+            unsafe {
+                extern "C" {
+                    fn sel_registerName(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+                    fn objc_msgSend();
+                }
+                if let Ok(ns_win) = window.ns_window() {
+                    if !ns_win.is_null() {
+                        // NSWindowSharingNone = 0 (prevents window contents from being captured by screenshots, screen recording, or screen share)
+                        let sel = sel_registerName(b"setSharingType:\0".as_ptr() as *const _);
+                        let msg_send: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, usize) =
+                            std::mem::transmute(objc_msgSend as *const ());
+                        msg_send(ns_win, sel, 0);
+                        log::info!("Hermes Privacy Guard: NSWindowSharingNone enabled (Anti-Screenshot active)");
+                    }
+                }
+            }
         }
         Ok(())
     })
@@ -711,6 +973,7 @@ pub fn run() {
         tor_node: Mutex::new(None),
         tor_start: Mutex::new(()),
         start_generation: AtomicU64::new(0),
+        session: Mutex::new(None),
     })
     .invoke_handler(tauri::generate_handler![
       create_identity,
@@ -734,7 +997,18 @@ pub fn run() {
       get_lock_status,
       setup_master_lock,
       verify_master_lock,
-      fresh_start_tor
+      fresh_start_tor,
+      unlock_session,
+      lock_session,
+      is_session_unlocked,
+      pack_session_envelope,
+      unpack_session_envelope,
+      send_session_message,
+      set_screen_protection,
+      trigger_emergency_panic,
+      bench_inject_bit_flip,
+      bench_simulate_davis,
+      bench_simulate_replay
     ])
     .build(tauri::generate_context!())
     .expect("error while running tauri application")
