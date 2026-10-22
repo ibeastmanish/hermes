@@ -57,6 +57,7 @@ pgp-software/
 
 # Standalone maintenance scripts
 *.py
+scratch_pdf/
 
 # Local encrypted identity vaults & private keys
 *.kdbx
