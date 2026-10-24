@@ -523,7 +523,7 @@ fn toggle_headless(app_handle: AppHandle, hide: bool) -> Result<(), String> {
 
 #[tauri::command]
 fn format_hermes_id(onion: String, pub_key_hex: String) -> Result<String, String> {
-    aura::hermes_id::format_hermes_id(&onion, &pub_key_hex).map_err(|e| e.to_string())
+    aura::hermes_id::format_hermes_id_from_hex(&onion, &pub_key_hex).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

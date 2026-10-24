@@ -106,12 +106,12 @@ graph TD
 ## ⚡ P2: Standout Differentiators & Advanced Tor Hardening (Sprint 3)
 
 ### P2.1 Canonical 97-Byte Hermes ID & Legacy Purge
-- [ ] **Purge Legacy v1 Baggage:**
-  - Remove legacy v1 variable-length packing (embedding raw multi-hundred-byte PGP public keys).
-  - Standardize the single canonical Hermes ID prefix: `hermes:<base32_blocks>-<crc32_hex>`.
-  - Maintain bare `.onion` address fallback for direct CLI/developer testing.
-- [ ] **Tauri & UI Integration:**
-  - Update `format_hermes_id` in `pgp-ui/src-tauri/src/lib.rs` and `SecureChat.jsx` to emit the canonical 97-byte ID (Onion Ed25519 PubKey + Client-Auth PubKey + Bundle Commitment).
+- [x] **Purge Legacy v1 Baggage:**
+  - Removed legacy v1 variable-length packing (embedding raw multi-hundred-byte PGP public keys).
+  - Standardized the single canonical Hermes ID prefix: `hermes:<base32_blocks>-<crc32_hex>`.
+  - Maintained bare `.onion` address fallback for direct CLI/developer testing.
+- [x] **Tauri & UI Integration:**
+  - Updated `format_hermes_id` in `pgp-ui/src-tauri/src/lib.rs` and `aura/src/hermes_id.rs` (`format_hermes_id_from_hex`) to emit the canonical 97-byte ID (Onion Ed25519 PubKey + Client-Auth PubKey + Bundle Commitment).
   - Pasting a Hermes ID automatically sets up the peer's onion address, client authorization key, and displays the 6-digit verification code (`XXX-XXX`).
 
 ### P2.2 Tor v3 Client Authorization (`restricted_discovery`)
