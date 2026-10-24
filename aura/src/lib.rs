@@ -8,6 +8,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 pub mod mesh_engine;
 pub mod geoip;
 pub mod hermes_id;
+pub mod session;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicKey {
@@ -1429,3 +1430,4 @@ mod tests {
         assert!(err.contains("Sender unknown or signature verification failed"));
     }
 }
+
