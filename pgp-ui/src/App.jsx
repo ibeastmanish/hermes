@@ -8,6 +8,7 @@ import Settings from './components/Settings';
 import TextCryptography from './components/TextCryptography';
 import NodeStatusDrawer from './components/NodeStatusDrawer';
 import AppLockModal from './components/AppLockModal';
+import WelcomeIntro from './components/WelcomeIntro';
 import { applyTheme, loadTheme } from './themes';
 import { PREF_KEYS, readPref, torStartOptions } from './prefs';
 import { toHex, fromHex } from './hex';
@@ -75,6 +76,11 @@ function App() {
   const [isEphemeral, setIsEphemeral] = useState(false);
   const [isAppLocked, setIsAppLocked] = useState(false);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+  const [showIntro, setShowIntro] = useState(() => {
+    const always = readPref(PREF_KEYS.alwaysShowIntro, 'true') === 'true';
+    if (always) return true;
+    return !sessionStorage.getItem('hermes_intro_seen');
+  });
 
   // System Audit Logs State
   const [logs, setLogs] = useState([
@@ -370,7 +376,14 @@ function App() {
     <div className="container">
       {/* Sidebar Navigation */}
       <div className="sidebar">
-        <div style={{display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.5rem'}}>
+        <div
+          style={{display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.5rem', cursor: 'pointer', transition: 'transform 0.15s ease'}}
+          onClick={() => setShowIntro(true)}
+          title="Click to replay Welcome to Hermes intro"
+          role="button"
+          tabIndex={0}
+          onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setShowIntro(true); } }}
+        >
           <Shield size={32} color="var(--accent)" />
           <h1 className="logo-text" style={{fontSize: '2rem', margin: 0}}>Hermes</h1>
         </div>
@@ -680,7 +693,15 @@ function App() {
           </div>
 
           <div style={{ display: activeTab === 'settings' ? 'block' : 'none' }}>
-            <Settings keepAlive={keepAlive} setKeepAlive={setKeepAlive} theme={theme} setTheme={setTheme} onReconnectTor={reconnectTor} torPhase={torPhase} />
+            <Settings
+              keepAlive={keepAlive}
+              setKeepAlive={setKeepAlive}
+              theme={theme}
+              setTheme={setTheme}
+              onReconnectTor={reconnectTor}
+              torPhase={torPhase}
+              onReplayIntro={() => setShowIntro(true)}
+            />
           </div>
         </div>
 
@@ -698,6 +719,17 @@ function App() {
         onUnlock={() => setIsAppLocked(false)}
         showNotification={showNotification}
       />
+
+      {showIntro && (
+        <WelcomeIntro
+          torOnline={torOnline}
+          tor={tor}
+          onFinish={() => {
+            setShowIntro(false);
+            try { sessionStorage.setItem('hermes_intro_seen', 'true'); } catch {}
+          }}
+        />
+      )}
 
       {notification && (
         <div className={`notification ${notification.type} show-notification`}>

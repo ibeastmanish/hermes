@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Settings as SettingsIcon, Cpu, Key, Server, Palette, Check, Globe, RefreshCw } from 'lucide-react';
+import { Settings as SettingsIcon, Cpu, Key, Server, Palette, Check, Globe, RefreshCw, Play, Sparkles } from 'lucide-react';
 import { THEMES } from '../themes';
 import { PREF_KEYS, readPref, writePref, builtinBridgeType } from '../prefs';
 
@@ -8,7 +8,7 @@ const boxStyle = { background: 'var(--inset)', padding: '1.25rem', borderRadius:
 const fieldStyle = { background: 'var(--surface-2)', border: '1px solid var(--panel-border)', color: 'var(--text-primary)', padding: '10px', borderRadius: '6px' };
 const toggleStyle = { accentColor: 'var(--accent)', width: '18px', height: '18px' };
 
-export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onReconnectTor, torPhase }) {
+export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onReconnectTor, torPhase, onReplayIntro }) {
   const [algo, setAlgo] = useState(() => readPref(PREF_KEYS.algo, 'ecc'));
   const [useBridges, setUseBridges] = useState(() => readPref(PREF_KEYS.useBridges, 'false') === 'true');
   const [bridgeType, setBridgeType] = useState(builtinBridgeType);
@@ -18,6 +18,7 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
   const [requestStatus, setRequestStatus] = useState('');
   const [connectionAssist, setConnectionAssist] = useState(() => readPref(PREF_KEYS.connectionAssist, 'true') !== 'false');
   const [screenProtection, setScreenProtection] = useState(() => readPref(PREF_KEYS.screenProtection, 'true') !== 'false');
+  const [alwaysShowIntro, setAlwaysShowIntro] = useState(() => readPref(PREF_KEYS.alwaysShowIntro, 'true') === 'true');
   const [dirty, setDirty] = useState(false);
   // Any connection setting change can be applied without restarting.
   const changed = (setter) => (value) => { setter(value); setDirty(true); };
@@ -45,7 +46,8 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
     writePref(PREF_KEYS.bridgeString, bridgeString);
     writePref(PREF_KEYS.requestedBridges, requestedBridges);
     writePref(PREF_KEYS.connectionAssist, connectionAssist);
-  }, [algo, useBridges, bridgeType, bridgeSource, bridgeString, requestedBridges, connectionAssist]);
+    writePref(PREF_KEYS.alwaysShowIntro, alwaysShowIntro);
+  }, [algo, useBridges, bridgeType, bridgeSource, bridgeString, requestedBridges, connectionAssist, alwaysShowIntro]);
 
   const handleRequestBridges = async () => {
     setRequestStatus('Contacting the Tor bridge service through a disguised connection (up to a minute)...');
@@ -114,6 +116,56 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
           <span style={{ display: 'block', fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '0.6rem' }}>
             Every look Hermes has shipped so far. Your choice is saved on this device.
           </span>
+        </div>
+
+        {/* Cinematic Welcome Intro */}
+        <div style={{ marginBottom: '2rem' }}>
+          <h3 style={{ fontSize: '1.1rem', marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
+            <Sparkles size={16} color="var(--accent)"/> Cinematic Welcome Intro
+          </h3>
+          <div style={{ ...boxStyle, display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+            <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '1rem' }}>
+              <div>
+                <strong style={{ display: 'block', marginBottom: '0.25rem' }}>Show Intro Animation on Launch</strong>
+                <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                  Plays the cryptographic cipher scramble and Hermes emblem reveal when the application starts. Can be skipped anytime with a click or Esc key.
+                </span>
+              </div>
+              <label style={{ display: 'flex', alignItems: 'center', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={alwaysShowIntro}
+                  onChange={e => {
+                    setAlwaysShowIntro(e.target.checked);
+                    writePref(PREF_KEYS.alwaysShowIntro, e.target.checked);
+                  }}
+                  style={toggleStyle}
+                />
+              </label>
+            </div>
+
+            <div style={{ borderTop: '1px solid var(--panel-border)', paddingTop: '0.9rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                Want to preview or demonstrate the intro to judges?
+              </span>
+              <button
+                type="button"
+                onClick={() => onReplayIntro && onReplayIntro()}
+                style={{
+                  padding: '6px 14px',
+                  fontSize: '0.82rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '0.45rem',
+                  background: 'var(--accent-wash)',
+                  color: 'var(--accent-ink)',
+                  border: '1px solid var(--accent-line)'
+                }}
+              >
+                <Play size={13} fill="currentColor" /> Replay Intro Animation
+              </button>
+            </div>
+          </div>
         </div>
 
         {/* Security / Memory Settings */}

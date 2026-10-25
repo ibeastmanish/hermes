@@ -11,6 +11,7 @@ export const PREF_KEYS = {
   // 'true' | 'false': if a way of connecting can't reach Tor, try the next. A new key, so the
   connectionAssist: 'hermes_connection_assist',
   screenProtection: 'hermes_screen_protection', // 'true' | 'false' (anti-screenshot blackout)
+  alwaysShowIntro: 'hermes_always_show_intro',   // 'true' | 'false' (cinematic welcome animation)
 };
 
 export const BUILTIN_BRIDGE_TYPES = ['obfs4', 'snowflake'];
