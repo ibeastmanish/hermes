@@ -13,7 +13,7 @@
 graph TD
     P0["P0: Critical Codebase Gaps & Hardening (Sprint 1 - Completed)<br/>• Sender Authentication (Sign-Then-Encrypt with Replay Guard)<br/>• Stream DoS & Chunked Bounded Reads<br/>• Vault AAD & Calibrated Argon2id with .bak Legacy Migration<br/>• Honest Memory & Terminology Alignment"] 
     P0 --> P1["P1: Forward Secrecy & Hermes ID v2 (Sprint 2 - Completed)<br/>• Long-Lived Noise_XX Sessions via snow (Static Key Signed by PGP)<br/>• 97-Byte Hermes ID (Onion + ClientAuth + Commitment)<br/>• Long-Lived HNFR Framed Stream Protocol"]
-    P1 --> P2["P2: Standout Differentiators & Tor Hardening (Sprint 3 - Next)<br/>• Canonical 97B Hermes ID Default (Legacy Purge)<br/>• Tor v3 Client Authorization (restricted_discovery)<br/>• Ephemeral In-Memory Onion Keystores (Zero Disk Forensics)<br/>• Per-Contact Onion Services & IsolationToken<br/>• 514-Byte Tor Cell-Aligned HPAD Quantization<br/>• Murmur Cover Traffic Engine & Vault Offline Queue"]
+    P1 --> P2["P2: Standout Differentiators & Tor Hardening (Sprint 3 - Completed)<br/>• Canonical 97B Hermes ID Default (Legacy Purge)<br/>• Tor v3 Client Authorization (restricted_discovery)<br/>• Ephemeral In-Memory Onion Keystores (Zero Disk Forensics)<br/>• Per-Contact Onion Services & IsolationToken<br/>• 514-Byte Tor Cell-Aligned HPAD Quantization<br/>• Murmur Cover Traffic Engine & Vault Offline Queue"]
     P2 --> P3["P3: Advanced Tor Protocols, Credibility & Benchmarks (Sprint 4)<br/>• Vanguards-Lite (Prop 333 Guard Discovery Defense)<br/>• Proof-of-Work Intro Defense (Prop 327 / Equi-X)<br/>• THREAT_MODEL.md & Empirical aura/benches/<br/>• Windows Bootstrap Stall & Memory Profiling"]
 ```
 
@@ -21,8 +21,8 @@ graph TD
 | :--- | :--- | :--- | :--- |
 | **P0** | **Critical Security & DoS Gaps** | Plug sender spoofing, chunked bounded stream reads, calibrated Argon2id with AAD & `.bak`, honest terminology. | ✅ **Completed & Audited (107/107 Tests Passing)** |
 | **P1** | **Forward Secrecy & ID v2** | Long-lived Noise_XX sessions via `snow`, 97B compact IDs ($\le 200$ chars grouped), HNFR frame transport. | ✅ **Completed & Audited (37/37 Unit & Stream Tests Passing)** |
-| **P2** | **Unique Differentiators & Tor Hardening** | Canonical 97B Hermes ID (purge legacy), Tor Client Auth (`restricted_discovery`), ephemeral in-memory keys, per-contact onion isolation, 514B cell-aligned HPAD, Murmur cover engine, vault offline queue. | 🟡 **Ready to Execute (Sprint 3)** |
-| **P3** | **Advanced Tor Protocols & Credibility** | Vanguards-Lite (Prop 333), PoW DoS defenses (Prop 327 Equi-X), formal `THREAT_MODEL.md`, `aura/benches/`, Windows stall & memory investigations. | ⚪ Pending P2 |
+| **P2** | **Unique Differentiators & Tor Hardening** | Canonical 97B Hermes ID (purge legacy), Tor Client Auth (`restricted_discovery`), ephemeral in-memory keys, per-contact onion isolation, 514B cell-aligned HPAD, Murmur cover engine, vault offline queue. | ✅ **Completed & Audited (121/121 Tests Passing)** |
+| **P3** | **Advanced Tor Protocols & Credibility** | Vanguards-Lite (Prop 333), PoW DoS defenses (Prop 327 Equi-X), formal `THREAT_MODEL.md`, `aura/benches/`, Windows stall & memory investigations. | 🟡 **Ready to Execute (Sprint 4)** |
 
 ---
 
@@ -115,41 +115,41 @@ graph TD
   - Pasting a Hermes ID automatically sets up the peer's onion address, client authorization key, and displays the 6-digit verification code (`XXX-XXX`).
 
 ### P2.2 Tor v3 Client Authorization (`restricted_discovery`)
-- [ ] **Spike: Verify Arti `restricted_discovery` Support:**
+- [x] **Spike: Verify Arti `restricted_discovery` Support:**
   - Create test verification `aura/examples/client_auth_spike.rs` testing `tor-hsservice` APIs for client authorization (stabilized in Arti 1.7.0).
   - **Pass criteria:** Authorized client key decrypts descriptor and connects; unauthorized client cannot decrypt descriptor (service appears non-existent to strangers and HSDir relays).
   - **Fallback:** Application-layer Noise handshake key drops if Arti client authorization is toggled off.
 
 ### P2.3 Ephemeral In-Memory Onion Keystores (Zero Disk Forensics)
-- [ ] **Vault-Backed Onion Identity Storage:**
+- [x] **Vault-Backed Onion Identity Storage:**
   - Prevent plaintext onion service private keys from persisting in `arti/keystore` on the unencrypted filesystem.
   - Encrypt all long-term onion service keys inside the local Argon2id/XChaCha20-Poly1305 Vault (`AVLT` v2).
   - Inject keys into Arti's keystore in-memory only upon vault unlock (`ADD_ONION` semantics); zeroize and scrub from memory on vault lock or app shutdown.
 
 ### P2.4 Per-Contact Onion Services & Granular Circuit Isolation
-- [ ] **Granular Onion Service Generation:**
+- [x] **Granular Onion Service Generation:**
   - Generate a distinct onion service per contact to eliminate cross-contact correlation (Bob and Charlie see completely different onion addresses for Alice).
   - Instant contact revocation: deleting or blocking a contact immediately tears down that specific onion service without affecting other contacts.
-- [ ] **Strict Per-Contact Circuit Isolation:**
+- [x] **Strict Per-Contact Circuit Isolation:**
   - Assign a unique `arti_client::IsolationToken` to each contact.
   - Enforce `StreamPrefs::set_isolation(token)` on all outgoing streams so communication with Contact A never shares Tor guard, middle, or rendezvous circuits with Contact B.
 
 ### P2.5 514-Byte Tor Cell-Aligned `HPAD` Quantization
-- [ ] **Hardware-Level Packet Size Alignment:**
+- [x] **Hardware-Level Packet Size Alignment:**
   - Standard Tor wire cells are fixed at 514 bytes (14B link header + 500B payload, of which 498 bytes are data).
   - Calibrate `HPAD` bucket padding in `aura/src/mesh_engine.rs` to exact multiples of 498 bytes:
     $$\text{Bucket}(n) \in \{498\text{ B}, 996\text{ B}, 1992\text{ B}, 3984\text{ B}, \dots\}$$
   - Prevents partially filled cells on the Tor link and defeats external packet-count and cell-burst traffic analysis.
 
 ### P2.6 "Murmur" Cover Traffic Engine
-- [ ] **Continuous Traffic-Analysis Mitigation:**
+- [x] **Continuous Traffic-Analysis Mitigation:**
   - Implement periodic dummy frame transmission on active long-lived Noise sessions:
     - Interval: Randomized Poisson distribution (mean: 45s).
     - Payload: Genuine `HPAD` cell-aligned dummy frames (`FRAME_TYPE_COVER = 0x01`).
     - Receiver records jitter metrics and silently discards dummy payloads without disrupting conversation flow.
 
 ### P2.7 Vault-Backed Encrypted Outbound Offline Queue
-- [ ] **Encrypted Offline Storage:**
+- [x] **Encrypted Offline Storage:**
   - If a peer's onion service is unreachable, serialize outbound messages into `VaultQueueRecord` and persist **encrypted inside the local vault**, never in plaintext SQLite.
   - Background retry worker delivers queued messages when Tor network telemetry reports peer availability.
 

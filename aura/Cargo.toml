@@ -10,19 +10,23 @@ argon2 = "0.6.0"
 # pt-client: Tor bridges through pluggable transports (obfs4, Snowflake, webtunnel).
 # experimental-api: read the downloaded consensus (relay count shown in the UI).
 # static-sqlite: Arti's directory cache uses SQLite, which Windows does not ship.
-arti-client = { version = "0.47.0", features = ["onion-service-service", "onion-service-client", "pt-client", "experimental-api", "static-sqlite"] }
+arti-client = { version = "0.47.0", features = ["onion-service-service", "onion-service-client", "pt-client", "experimental-api", "static-sqlite", "keymgr"] }
 chacha20poly1305 = "0.11.0"
 futures = "0.3"
 hex = "0.4.3"
 rand = "0.8.5"
 safelog = "0.10"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0"
 sha3 = "0.10"
 snow = "0.9"
 tokio = { version = "1.53.2", features = ["full"] }
 tor-cell = "0.47.0"
 tor-config-path = "0.47.0"
-tor-hsservice = "0.47.0"
+tor-hsservice = { version = "0.47.0", features = ["restricted-discovery"] }
+tor-hscrypto = "0.47.0"
+tor-keymgr = "0.47.0"
+tor-llcrypto = "0.47.0"
 tor-netdir = { version = "0.47.0", features = ["experimental-api"] }
 tor-rtcompat = "0.47.0"
 zeroize = { version = "1.9.0", features = ["derive"] }

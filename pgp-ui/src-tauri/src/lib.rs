@@ -493,9 +493,83 @@ async fn connect_peer(target_onion: String, state: tauri::State<'_, AppState>) -
 }
 
 #[tauri::command]
+async fn connect_peer_isolated(
+    target_onion: String,
+    contact_id: Option<String>,
+    isolation_token: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let node = ready_node(&state).await?;
+    let key = contact_id.or(isolation_token).unwrap_or_else(|| target_onion.clone());
+    let token = node.get_or_create_isolation_token(&key);
+    node.connect_peer_isolated(&target_onion, &token)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
 async fn send_mesh_message(target_onion: String, payload: Vec<u8>, state: tauri::State<'_, AppState>) -> Result<(), String> {
     let node = ready_node(&state).await?;
     node.send_direct_message(&target_onion, &payload).await.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn send_mesh_message_isolated(
+    target_onion: String,
+    contact_id: Option<String>,
+    isolation_token: Option<String>,
+    payload: Vec<u8>,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let node = ready_node(&state).await?;
+    let key = contact_id.or(isolation_token).unwrap_or_else(|| target_onion.clone());
+    let token = node.get_or_create_isolation_token(&key);
+    node.send_direct_message_isolated(&target_onion, Some(&token), &payload)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn pack_authenticated_message(
+    payload: Vec<u8>,
+    recipient_pub_key_bytes: Vec<u8>,
+    sender_priv_key_bytes: Vec<u8>,
+    sender_passphrase: String,
+) -> Result<Vec<u8>, String> {
+    blocking(move || {
+        let recipient_pub = aura::PublicKey { bytes: recipient_pub_key_bytes };
+        let sender_priv = aura::PrivateKey { bytes: sender_priv_key_bytes };
+        aura::pack_authenticated_message(&payload, &recipient_pub, &sender_priv, &sender_passphrase)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn unpack_authenticated_message(
+    ciphertext: Vec<u8>,
+    recipient_pub_key_bytes: Vec<u8>,
+    recipient_priv_key_bytes: Vec<u8>,
+    recipient_passphrase: String,
+    verified_contact_pub_keys: Vec<Vec<u8>>,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    blocking(move || {
+        let recipient_identity = aura::Identity {
+            public_key: aura::PublicKey { bytes: recipient_pub_key_bytes },
+            private_key: aura::PrivateKey { bytes: recipient_priv_key_bytes },
+        };
+        let contacts: Vec<aura::PublicKey> = verified_contact_pub_keys
+            .into_iter()
+            .map(|bytes| aura::PublicKey { bytes })
+            .collect();
+        let (verified_sender, payload) = aura::unpack_authenticated_message(
+            &ciphertext,
+            &recipient_identity,
+            &recipient_passphrase,
+            &contacts,
+        )?;
+        Ok((verified_sender.bytes, payload))
+    })
+    .await
 }
 
 /// Live state of the Tor node, or null if it has not been started.
@@ -725,7 +799,11 @@ pub fn run() {
       load_vault,
       start_tor_node,
       connect_peer,
+      connect_peer_isolated,
       send_mesh_message,
+      send_mesh_message_isolated,
+      pack_authenticated_message,
+      unpack_authenticated_message,
       get_telemetry,
       toggle_headless,
       request_bridges,

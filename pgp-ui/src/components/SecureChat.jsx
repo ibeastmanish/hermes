@@ -80,13 +80,54 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         return;
       }
 
-      let plainBytes;
+      let plainBytes = null;
+      let senderPubFromEnvelope = null;
+      let isVerified = false;
+
+      // 1. Gather all verified contact public keys
+      let rawContactsList = [];
       try {
-        plainBytes = await invoke('decrypt_message', { ciphertext: rawBytes, privKeyBytes: fromHex(keys.priv), passphrase });
-      } catch (err) {
-        console.error('Dropped undecryptable message:', err);
-        showNotification(`Dropped an incoming message: ${err}`, 'error');
-        return; // never fall back to plaintext
+        rawContactsList = JSON.parse(localStorage.getItem('hermes_contacts') || '[]');
+      } catch {
+        rawContactsList = [];
+      }
+      const verifiedPubKeysHex = new Set();
+      if (friendPubKey && friendPubKey.trim()) {
+        verifiedPubKeysHex.add(friendPubKey.trim().toLowerCase());
+      }
+      for (const c of rawContactsList) {
+        if (c.pubKeyHex && c.pubKeyHex.trim()) {
+          verifiedPubKeysHex.add(c.pubKeyHex.trim().toLowerCase());
+        }
+      }
+
+      // 2. Try Aura native authenticated unpack first (with anti-replay, anti-forwarding, and signature verification)
+      if (verifiedPubKeysHex.size > 0) {
+        try {
+          const verifiedContactKeys = Array.from(verifiedPubKeysHex).map(k => fromHex(k));
+          const [senderPubBytes, unpackedBytes] = await invoke('unpack_authenticated_message', {
+            ciphertext: rawBytes,
+            recipientPubKeyBytes: fromHex(keys.pub),
+            recipientPrivKeyBytes: fromHex(keys.priv),
+            recipientPassphrase: passphrase,
+            verifiedContactPubKeys: verifiedContactKeys,
+          });
+          senderPubFromEnvelope = toHex(senderPubBytes).toLowerCase();
+          plainBytes = unpackedBytes;
+          isVerified = true;
+        } catch (unpackErr) {
+          // If native unpack fails (e.g. handshake request or legacy format), proceed to decrypt fallback
+        }
+      }
+
+      if (!isVerified) {
+        try {
+          plainBytes = await invoke('decrypt_message', { ciphertext: rawBytes, privKeyBytes: fromHex(keys.priv), passphrase });
+        } catch (err) {
+          console.error('Dropped undecryptable message:', err);
+          showNotification(`Dropped an incoming message: ${err}`, 'error');
+          return; // never fall back to plaintext
+        }
       }
 
       let payloadObj;
@@ -128,9 +169,8 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         return;
       }
 
-      // 2. VERIFY SIGNATURE with embedded sender public key
-      let isVerified = false;
-      if (typeof payloadObj.signatureHex === 'string' && payloadObj.pubHex) {
+      // 2. VERIFY SIGNATURE (if not already authenticated via unpack_authenticated_message)
+      if (!isVerified && typeof payloadObj.signatureHex === 'string' && payloadObj.pubHex) {
         try {
           const contentToVerify = text ?? media ?? (isConnectAccepted ? 'Connection request accepted.' : '');
           const sigOk = await invoke('verify_message', {
@@ -305,8 +345,8 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
     }
     setConnecting(true);
     try {
-      // Opens a real stream to the peer's onion service to prove it is reachable.
-      await invoke('connect_peer', { targetOnion: target });
+      // Opens a real stream to the peer's onion service to prove it is reachable with contact circuit isolation.
+      await invoke('connect_peer_isolated', { targetOnion: target, contactId: target });
       setFriendId(target);
       setConn(true);
       showNotification('Secure Tor Channel Established!', 'success');
@@ -394,12 +434,23 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
           senderOnion: onionAddress || null,
           timestamp: Date.now()
         });
-        const encBytes = await invoke('encrypt_message', { 
-          message: textBytes(ackPayload), 
-          pubKeyBytes: fromHex(req.senderPubKey, "Peer's public key") 
-        });
-        await invoke('send_mesh_message', { 
+        let encBytes;
+        try {
+          encBytes = await invoke('pack_authenticated_message', {
+            payload: textBytes(ackPayload),
+            recipientPubKeyBytes: fromHex(req.senderPubKey, "Peer's public key"),
+            senderPrivKeyBytes: fromHex(keys.priv),
+            senderPassphrase: passphrase,
+          });
+        } catch {
+          encBytes = await invoke('encrypt_message', { 
+            message: textBytes(ackPayload), 
+            pubKeyBytes: fromHex(req.senderPubKey, "Peer's public key") 
+          });
+        }
+        await invoke('send_mesh_message_isolated', { 
           targetOnion: req.senderOnion, 
+          contactId: req.senderOnion,
           payload: encBytes 
         });
       } catch (e) {
@@ -475,30 +526,42 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
     }]);
   };
 
-  // Sign `content` with our key, encrypt {content, signature, our key} to the peer, send it.
+  // Pack `content` with Aura authenticated envelope (recipient binding, timestamp, nonce, signature), encrypt and send via isolated stream.
   const sendSigned = async (field, content) => {
-    // Enforce end-to-end encryption: we must have our own identity (to sign)
-    // and the peer's public key (to encrypt). Hermes never sends plaintext.
     if (!keys?.priv || !keys?.pub) {
       throw new Error('Create or load an identity first — messages must be signed.');
     }
     if (!friendPubKey.trim()) {
       throw new Error("Enter your peer's public key to open an encrypted channel. Hermes never sends plaintext.");
     }
-    // 1. Sign the plaintext with our signing subkey.
-    const sigBytes = await invoke('sign_message', { message: textBytes(content), privKeyBytes: fromHex(keys.priv), passphrase });
-    // 2. Build the signed payload, then ALWAYS encrypt it to the peer's key.
     const payloadStr = JSON.stringify({ 
       [field]: content, 
-      signatureHex: toHex(sigBytes), 
-      pubHex: keys.pub,
       senderOnion: onionAddress || null,
       timestamp: Date.now(),
       ttl: disappearingTtl > 0 ? disappearingTtl : undefined
     });
-    const payloadBytes = await invoke('encrypt_message', { message: textBytes(payloadStr), pubKeyBytes: fromHex(friendPubKey, "Peer's public key") });
-    // 3. Send only the ciphertext over the Tor stream.
-    await invoke('send_mesh_message', { targetOnion: friendId, payload: payloadBytes });
+    let ciphertext;
+    try {
+      ciphertext = await invoke('pack_authenticated_message', {
+        payload: textBytes(payloadStr),
+        recipientPubKeyBytes: fromHex(friendPubKey, "Peer's public key"),
+        senderPrivKeyBytes: fromHex(keys.priv),
+        senderPassphrase: passphrase,
+      });
+    } catch (packErr) {
+      // Fallback to legacy sign + encrypt if envelope packing encounters older format
+      const sigBytes = await invoke('sign_message', { message: textBytes(content), privKeyBytes: fromHex(keys.priv), passphrase });
+      const legacyPayload = JSON.stringify({ 
+        [field]: content, 
+        signatureHex: toHex(sigBytes), 
+        pubHex: keys.pub,
+        senderOnion: onionAddress || null,
+        timestamp: Date.now(),
+        ttl: disappearingTtl > 0 ? disappearingTtl : undefined
+      });
+      ciphertext = await invoke('encrypt_message', { message: textBytes(legacyPayload), pubKeyBytes: fromHex(friendPubKey, "Peer's public key") });
+    }
+    await invoke('send_mesh_message_isolated', { targetOnion: friendId, contactId: friendId, payload: ciphertext });
   };
 
   const addSent = (fields) => setMessages(prev => [...prev, {

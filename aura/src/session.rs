@@ -389,10 +389,17 @@ impl EstablishedSession {
             bail!("Payload exceeds maximum message size");
         }
 
-        let mut enc_buf = vec![0u8; plaintext.len() + NOISE_TAG_LEN];
-        let enc_len = self.encrypt_message(plaintext, &mut enc_buf)?;
+        // Authenticate frame_type inside Noise AEAD payload to prevent silent drop tampering
+        let mut inner_plaintext = Vec::with_capacity(1 + plaintext.len());
+        inner_plaintext.push(frame_type);
+        inner_plaintext.extend_from_slice(plaintext);
 
-        let padded_size = calculate_padded_size(enc_len);
+        let mut enc_buf = vec![0u8; inner_plaintext.len() + NOISE_TAG_LEN];
+        let enc_len = self.encrypt_message(&inner_plaintext, &mut enc_buf)?;
+
+        // Calibrate total wire size (13B header + ciphertext + padding) to exact multiple of 498B (TOR_CELL_DATA_LEN)
+        let total_wire_size = calculate_padded_size(13 + enc_len);
+        let padded_size = total_wire_size - 13;
         let pad_len = padded_size.saturating_sub(enc_len);
 
         // Header: Magic(4B) + FrameType(1B) + EncLen(4B LE) + PaddedSize(4B LE) = 13 bytes
@@ -420,12 +427,21 @@ impl EstablishedSession {
         Ok(13 + padded_size)
     }
 
-    /// Reads and decrypts a padded frame from an async stream.
-    /// Returns Ok(None) if stream is closed cleanly at a frame boundary.
+    /// Reads and decrypts a padded frame from an async stream with standard chunk idle timeout.
     pub async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
         &mut self,
         reader: &mut R,
         chunk_idle_timeout: Duration,
+    ) -> Result<Option<TransportFrame>> {
+        self.read_frame_with_timeouts(reader, chunk_idle_timeout, None).await
+    }
+
+    /// Reads and decrypts a padded frame with dual-tier timeout (chunk idle + size-scaled overall deadline).
+    pub async fn read_frame_with_timeouts<R: tokio::io::AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        chunk_idle_timeout: Duration,
+        custom_overall_deadline: Option<Duration>,
     ) -> Result<Option<TransportFrame>> {
         use tokio::io::AsyncReadExt;
 
@@ -450,46 +466,66 @@ impl EstablishedSession {
         if header[0..4] != NOISE_FRAME_MAGIC {
             bail!("Invalid transport frame magic: expected HNFR, got {:?}", &header[0..4]);
         }
-        let frame_type = header[4];
+        let wire_frame_type = header[4];
         let enc_len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
         let padded_size = u32::from_le_bytes(header[9..13].try_into().unwrap()) as usize;
 
-        if enc_len < NOISE_TAG_LEN || enc_len > crate::mesh_engine::MAX_CHAT_MESSAGE_BYTES + NOISE_TAG_LEN {
+        // Ciphertext must contain at least 1B frame_type + 16B Poly1305 MAC tag
+        if enc_len < NOISE_TAG_LEN + 1 || enc_len > crate::mesh_engine::MAX_CHAT_MESSAGE_BYTES + NOISE_TAG_LEN + 1 {
             bail!("Invalid ciphertext length in frame: {enc_len}");
         }
-        if padded_size < enc_len || padded_size > (crate::mesh_engine::MAX_CHAT_MESSAGE_BYTES + NOISE_TAG_LEN) * 2 {
+        if padded_size < enc_len || padded_size > (crate::mesh_engine::MAX_CHAT_MESSAGE_BYTES + NOISE_TAG_LEN + 1) * 2 {
             bail!("Invalid padded size in frame: {padded_size}");
         }
 
-        let mut cipher_buf = vec![0u8; enc_len];
-        tokio::time::timeout(chunk_idle_timeout, reader.read_exact(&mut cipher_buf))
-            .await
-            .map_err(|_| anyhow!("Timeout reading ciphertext"))??;
+        // Dual-tier timeout: compute size-scaled overall deadline matching mesh_engine
+        let overall_deadline = custom_overall_deadline
+            .unwrap_or_else(|| crate::mesh_engine::calculate_overall_deadline(padded_size));
 
-        // Drain padding without heap allocation
-        let pad_len = padded_size - enc_len;
-        if pad_len > 0 {
-            let mut drain_buf = [0u8; 4096];
-            let mut remaining = pad_len;
-            while remaining > 0 {
-                let to_read = remaining.min(drain_buf.len());
-                let n = tokio::time::timeout(chunk_idle_timeout, reader.read(&mut drain_buf[..to_read]))
-                    .await
-                    .map_err(|_| anyhow!("Timeout draining padding"))??;
-                if n == 0 {
-                    bail!("Unexpected EOF while draining padding");
+        let read_body = async {
+            let mut cipher_buf = vec![0u8; enc_len];
+            tokio::time::timeout(chunk_idle_timeout, reader.read_exact(&mut cipher_buf))
+                .await
+                .map_err(|_| anyhow!("Timeout reading ciphertext"))??;
+
+            // Drain padding without heap allocation
+            let pad_len = padded_size - enc_len;
+            if pad_len > 0 {
+                let mut drain_buf = [0u8; 4096];
+                let mut remaining = pad_len;
+                while remaining > 0 {
+                    let to_read = remaining.min(drain_buf.len());
+                    let n = tokio::time::timeout(chunk_idle_timeout, reader.read(&mut drain_buf[..to_read]))
+                        .await
+                        .map_err(|_| anyhow!("Timeout draining padding"))??;
+                    if n == 0 {
+                        bail!("Unexpected EOF while draining padding");
+                    }
+                    remaining -= n;
                 }
-                remaining -= n;
             }
-        }
+
+            Ok(cipher_buf)
+        };
+
+        let cipher_buf = tokio::time::timeout(overall_deadline, read_body)
+            .await
+            .map_err(|_| anyhow!("Overall stream deadline exceeded"))??;
 
         let mut dec_buf = vec![0u8; enc_len];
         let dec_len = self.decrypt_message(&cipher_buf, &mut dec_buf)?;
-        dec_buf.truncate(dec_len);
+        if dec_len < 1 {
+            bail!("Decrypted frame is empty");
+        }
+        let auth_frame_type = dec_buf[0];
+        if auth_frame_type != wire_frame_type {
+            bail!("AEAD authentication failure: frame type mismatch (wire={:#04x}, authenticated={:#04x})", wire_frame_type, auth_frame_type);
+        }
+        let payload = dec_buf[1..dec_len].to_vec();
 
         Ok(Some(TransportFrame {
-            frame_type,
-            payload: dec_buf,
+            frame_type: auth_frame_type,
+            payload,
             wire_bytes: 13 + padded_size,
         }))
     }
@@ -599,6 +635,142 @@ pub async fn handshake_as_responder<S: tokio::io::AsyncRead + tokio::io::AsyncWr
     let (initiator_peer, session) = responder.read_message_3(&msg3, contacts, expected_fingerprint)?;
 
     Ok((initiator_peer, session))
+}
+
+
+/// Configuration for the "Murmur" Traffic-Analysis Mitigation Cover Engine.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MurmurConfig {
+    pub enabled: bool,
+    pub mean_interval_secs: f64,
+    pub min_interval_secs: f64,
+    pub max_interval_secs: f64,
+    pub min_payload_bytes: usize,
+    pub max_payload_bytes: usize,
+}
+
+impl Default for MurmurConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mean_interval_secs: 45.0,
+            min_interval_secs: 15.0,
+            max_interval_secs: 90.0,
+            min_payload_bytes: 32,
+            max_payload_bytes: 256,
+        }
+    }
+}
+
+/// Jitter and traffic metrics recorded by the Murmur cover engine.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct MurmurMetrics {
+    pub cover_frames_sent: u64,
+    pub cover_frames_received: u64,
+    pub cover_bytes_sent: u64,
+    pub cover_bytes_received: u64,
+    pub last_cover_sent_ts: Option<u64>,
+    pub last_cover_recv_ts: Option<u64>,
+    pub inter_arrival_jitter_ms: Vec<u64>,
+}
+
+impl MurmurMetrics {
+    pub fn record_sent(&mut self, wire_bytes: usize, now_millis: u64) {
+        self.cover_frames_sent += 1;
+        self.cover_bytes_sent += wire_bytes as u64;
+        self.last_cover_sent_ts = Some(now_millis);
+    }
+
+    pub fn record_received(&mut self, wire_bytes: usize, now_millis: u64) {
+        self.cover_frames_received += 1;
+        self.cover_bytes_received += wire_bytes as u64;
+        if let Some(last) = self.last_cover_recv_ts {
+            if now_millis >= last {
+                let jitter = now_millis - last;
+                if self.inter_arrival_jitter_ms.len() >= 100 {
+                    self.inter_arrival_jitter_ms.remove(0);
+                }
+                self.inter_arrival_jitter_ms.push(jitter);
+            }
+        }
+        self.last_cover_recv_ts = Some(now_millis);
+    }
+}
+
+/// The "Murmur" Cover Traffic Engine.
+/// Manages Poisson-distributed dummy frame generation and jitter recording.
+pub struct MurmurEngine {
+    pub config: MurmurConfig,
+    pub metrics: std::sync::Arc<std::sync::Mutex<MurmurMetrics>>,
+}
+
+impl MurmurEngine {
+    pub fn new(config: MurmurConfig) -> Self {
+        Self {
+            config,
+            metrics: std::sync::Arc::new(std::sync::Mutex::new(MurmurMetrics::default())),
+        }
+    }
+
+    /// Samples a randomized Poisson (exponential inter-arrival) interval in seconds:
+    /// T = -mean * ln(U), clamped to [min_interval, max_interval].
+    pub fn next_interval(&self) -> Duration {
+        use rand::Rng;
+        let mut rng = rand::thread_rng();
+        let u: f64 = rng.gen_range(0.0001..1.0);
+        let sample = -self.config.mean_interval_secs * u.ln();
+        let clamped = sample.clamp(self.config.min_interval_secs, self.config.max_interval_secs);
+        Duration::from_secs_f64(clamped)
+    }
+
+    /// Generates a randomized dummy payload with CSPRNG bytes.
+    pub fn generate_dummy_payload(&self) -> Vec<u8> {
+        use rand::RngCore;
+        let mut rng = rand::thread_rng();
+        let len = if self.config.max_payload_bytes > self.config.min_payload_bytes {
+            use rand::Rng;
+            rng.gen_range(self.config.min_payload_bytes..=self.config.max_payload_bytes)
+        } else {
+            self.config.min_payload_bytes
+        };
+        let mut buf = vec![0u8; len];
+        rng.fill_bytes(&mut buf);
+        buf
+    }
+
+    /// Sends a dummy cover frame over an established session if Murmur is enabled.
+    pub async fn send_cover_frame<W: tokio::io::AsyncWrite + Unpin>(
+        &self,
+        session: &mut EstablishedSession,
+        writer: &mut W,
+    ) -> Result<Option<usize>> {
+        if !self.config.enabled {
+            return Ok(None);
+        }
+        let dummy = self.generate_dummy_payload();
+        let wire_bytes = session.write_frame(writer, FRAME_TYPE_COVER, &dummy).await?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        self.metrics.lock().unwrap().record_sent(wire_bytes, now);
+        Ok(Some(wire_bytes))
+    }
+
+    /// Helper to determine if an incoming frame is a cover traffic frame.
+    /// If it is, records metrics and returns true so caller can silently discard it.
+    pub fn handle_incoming_frame(&self, frame: &TransportFrame) -> bool {
+        if frame.frame_type == FRAME_TYPE_COVER {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            self.metrics.lock().unwrap().record_received(frame.wire_bytes, now_ms);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -741,6 +913,107 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn test_murmur_poisson_interval_sampling_bounds() {
+        let config = MurmurConfig {
+            enabled: true,
+            mean_interval_secs: 45.0,
+            min_interval_secs: 15.0,
+            max_interval_secs: 90.0,
+            min_payload_bytes: 32,
+            max_payload_bytes: 256,
+        };
+        let engine = MurmurEngine::new(config);
+
+        let mut intervals = Vec::new();
+        for _ in 0..1000 {
+            let iv = engine.next_interval();
+            let secs = iv.as_secs_f64();
+            assert!(secs >= 15.0, "Interval must respect min bound: {secs}");
+            assert!(secs <= 90.0, "Interval must respect max bound: {secs}");
+            intervals.push(secs);
+        }
+
+        let mean: f64 = intervals.iter().sum::<f64>() / intervals.len() as f64;
+        assert!(mean >= 30.0 && mean <= 60.0, "Sample mean should center near 45s: {mean}");
+    }
+
+    #[tokio::test]
+    async fn test_murmur_engine_cover_traffic_transmission_and_silent_discard() {
+        let alice_pgp = create_identity("pass_a", "alice@aura.local", "ecc").unwrap();
+        let bob_pgp = create_identity("pass_b", "bob@aura.local", "ecc").unwrap();
+
+        let alice_fp = public_key_fingerprint(&alice_pgp.public_key).unwrap();
+        let bob_fp = public_key_fingerprint(&bob_pgp.public_key).unwrap();
+
+        let alice_noise = NoiseStaticKeypair::generate().unwrap();
+        let bob_noise = NoiseStaticKeypair::generate().unwrap();
+
+        let (mut alice_stream, mut bob_stream) = tokio::io::duplex(65536);
+
+        let murmur_alice = MurmurEngine::new(MurmurConfig::default());
+        let murmur_bob = MurmurEngine::new(MurmurConfig::default());
+
+        let alice_task = async {
+            let (_bob_peer, mut session) = handshake_as_initiator(
+                &mut alice_stream,
+                &alice_noise,
+                &alice_pgp.private_key,
+                "pass_a",
+                &alice_fp,
+                &[bob_pgp.public_key.clone()],
+                Some(&bob_fp),
+            )
+            .await
+            .unwrap();
+
+            // Alice sends a genuine cover frame via MurmurEngine
+            let wire = murmur_alice.send_cover_frame(&mut session, &mut alice_stream).await.unwrap().unwrap();
+            assert!(wire >= 498, "Cover frame must be at least 498-byte cell aligned");
+            assert_eq!(wire % crate::mesh_engine::TOR_CELL_DATA_LEN, 0, "Cover frame must be exact multiple of 498");
+
+            // Alice sends a regular chat frame
+            session.write_frame(&mut alice_stream, FRAME_TYPE_DATA, b"Real message").await.unwrap();
+
+            drop(alice_stream);
+        };
+
+        let bob_task = async {
+            let (_alice_peer, mut session) = handshake_as_responder(
+                &mut bob_stream,
+                &bob_noise,
+                &bob_pgp.private_key,
+                "pass_b",
+                &bob_fp,
+                &[alice_pgp.public_key.clone()],
+                Some(&alice_fp),
+            )
+            .await
+            .unwrap();
+
+            // Bob receives frame 1 (Cover frame)
+            let f1 = session.read_frame(&mut bob_stream, Duration::from_secs(5)).await.unwrap().unwrap();
+            let is_cover = murmur_bob.handle_incoming_frame(&f1);
+            assert!(is_cover, "f1 must be identified as Murmur cover frame");
+            assert_eq!(murmur_bob.metrics.lock().unwrap().cover_frames_received, 1);
+
+            // Bob receives frame 2 (Data frame)
+            let f2 = session.read_frame(&mut bob_stream, Duration::from_secs(5)).await.unwrap().unwrap();
+            let is_cover_2 = murmur_bob.handle_incoming_frame(&f2);
+            assert!(!is_cover_2, "f2 is real data, not cover");
+            assert_eq!(f2.frame_type, FRAME_TYPE_DATA);
+            assert_eq!(f2.payload, b"Real message");
+        };
+
+        tokio::join!(alice_task, bob_task);
+        assert_eq!(murmur_alice.metrics.lock().unwrap().cover_frames_sent, 1);
+        let sent_ts = murmur_alice.metrics.lock().unwrap().last_cover_sent_ts.unwrap();
+        let recv_ts = murmur_bob.metrics.lock().unwrap().last_cover_recv_ts.unwrap();
+        assert!(sent_ts > 1_700_000_000_000, "Sent timestamp must be in milliseconds: {sent_ts}");
+        assert!(recv_ts > 1_700_000_000_000, "Received timestamp must be in milliseconds: {recv_ts}");
+    }
+
     #[tokio::test]
     async fn test_async_stream_handshake_and_bidirectional_frames() {
         let alice_pgp = create_identity("pass_a", "alice@aura.local", "ecc").unwrap();
@@ -841,6 +1114,264 @@ mod tests {
                 .await
                 .unwrap();
             assert!(eof.is_none());
+        };
+
+        tokio::join!(alice_task, bob_task);
+    }
+
+    #[tokio::test]
+    async fn test_frame_wire_quantization_exact_tor_cells() {
+        use crate::mesh_engine::TOR_CELL_DATA_LEN;
+
+        let alice_pgp = create_identity("pass_a", "alice@aura.local", "ecc").unwrap();
+        let bob_pgp = create_identity("pass_b", "bob@aura.local", "ecc").unwrap();
+        let alice_fp = public_key_fingerprint(&alice_pgp.public_key).unwrap();
+        let bob_fp = public_key_fingerprint(&bob_pgp.public_key).unwrap();
+        let alice_noise = NoiseStaticKeypair::generate().unwrap();
+        let bob_noise = NoiseStaticKeypair::generate().unwrap();
+
+        let (mut alice_stream, mut bob_stream) = tokio::io::duplex(256 * 1024);
+
+        let alice_task = async {
+            let (_bob_peer, mut session) = handshake_as_initiator(
+                &mut alice_stream,
+                &alice_noise,
+                &alice_pgp.private_key,
+                "pass_a",
+                &alice_fp,
+                &[bob_pgp.public_key.clone()],
+                Some(&bob_fp),
+            )
+            .await
+            .unwrap();
+
+            let test_sizes = [0, 1, 10, 100, 400, 480, 500, 996, 1000, 5000];
+            for size in test_sizes {
+                let payload = vec![0x42u8; size];
+                let wire_bytes = session.write_frame(&mut alice_stream, FRAME_TYPE_DATA, &payload).await.unwrap();
+                assert_eq!(
+                    wire_bytes % TOR_CELL_DATA_LEN,
+                    0,
+                    "Payload size {size} wire bytes {wire_bytes} must be an exact multiple of 498"
+                );
+            }
+        };
+
+        let bob_task = async {
+            let (_alice_peer, mut session) = handshake_as_responder(
+                &mut bob_stream,
+                &bob_noise,
+                &bob_pgp.private_key,
+                "pass_b",
+                &bob_fp,
+                &[alice_pgp.public_key.clone()],
+                Some(&alice_fp),
+            )
+            .await
+            .unwrap();
+
+            let test_sizes = [0, 1, 10, 100, 400, 480, 500, 996, 1000, 5000];
+            for size in test_sizes {
+                let frame = session.read_frame(&mut bob_stream, Duration::from_secs(5)).await.unwrap().unwrap();
+                assert_eq!(frame.frame_type, FRAME_TYPE_DATA);
+                assert_eq!(frame.payload.len(), size);
+                assert_eq!(frame.wire_bytes % TOR_CELL_DATA_LEN, 0);
+            }
+        };
+
+        tokio::join!(alice_task, bob_task);
+    }
+
+    #[tokio::test]
+    async fn test_frame_type_mutation_fails_aead_verification() {
+        use tokio::io::AsyncWriteExt;
+
+        let alice_pgp = create_identity("pass_a", "alice@aura.local", "ecc").unwrap();
+        let bob_pgp = create_identity("pass_b", "bob@aura.local", "ecc").unwrap();
+        let alice_fp = public_key_fingerprint(&alice_pgp.public_key).unwrap();
+        let bob_fp = public_key_fingerprint(&bob_pgp.public_key).unwrap();
+        let alice_noise = NoiseStaticKeypair::generate().unwrap();
+        let bob_noise = NoiseStaticKeypair::generate().unwrap();
+
+        let (mut alice_stream, mut bob_stream) = tokio::io::duplex(65536);
+
+        let alice_task = async {
+            let (_bob_peer, mut session) = handshake_as_initiator(
+                &mut alice_stream,
+                &alice_noise,
+                &alice_pgp.private_key,
+                "pass_a",
+                &alice_fp,
+                &[bob_pgp.public_key.clone()],
+                Some(&bob_fp),
+            )
+            .await
+            .unwrap();
+
+            // Write a legitimate DATA frame into a buffer
+            let mut buf = Vec::new();
+            session.write_frame(&mut buf, FRAME_TYPE_DATA, b"Important chat message").await.unwrap();
+
+            // Adversary mutates byte 4 (unencrypted wire frame_type) to FRAME_TYPE_COVER (0x01)
+            assert_eq!(buf[4], FRAME_TYPE_DATA);
+            buf[4] = FRAME_TYPE_COVER;
+
+            // Transmit corrupted frame to Bob
+            alice_stream.write_all(&buf).await.unwrap();
+        };
+
+        let bob_task = async {
+            let (_alice_peer, mut session) = handshake_as_responder(
+                &mut bob_stream,
+                &bob_noise,
+                &bob_pgp.private_key,
+                "pass_b",
+                &bob_fp,
+                &[alice_pgp.public_key.clone()],
+                Some(&alice_fp),
+            )
+            .await
+            .unwrap();
+
+            // Bob attempts to read frame; must fail AEAD verification and NOT be silently dropped
+            let res = session.read_frame(&mut bob_stream, Duration::from_secs(5)).await;
+            assert!(res.is_err(), "Mutated wire frame type must be rejected with error");
+            let err = res.unwrap_err().to_string();
+            assert!(
+                err.contains("AEAD authentication failure") || err.contains("frame type mismatch"),
+                "Expected AEAD mismatch error, got: {err}"
+            );
+        };
+
+        tokio::join!(alice_task, bob_task);
+    }
+
+    #[tokio::test]
+    async fn test_ciphertext_frame_type_tamper_fails_mac() {
+        use tokio::io::AsyncWriteExt;
+
+        let alice_pgp = create_identity("pass_a", "alice@aura.local", "ecc").unwrap();
+        let bob_pgp = create_identity("pass_b", "bob@aura.local", "ecc").unwrap();
+        let alice_fp = public_key_fingerprint(&alice_pgp.public_key).unwrap();
+        let bob_fp = public_key_fingerprint(&bob_pgp.public_key).unwrap();
+        let alice_noise = NoiseStaticKeypair::generate().unwrap();
+        let bob_noise = NoiseStaticKeypair::generate().unwrap();
+
+        let (mut alice_stream, mut bob_stream) = tokio::io::duplex(65536);
+
+        let alice_task = async {
+            let (_bob_peer, mut session) = handshake_as_initiator(
+                &mut alice_stream,
+                &alice_noise,
+                &alice_pgp.private_key,
+                "pass_a",
+                &alice_fp,
+                &[bob_pgp.public_key.clone()],
+                Some(&bob_fp),
+            )
+            .await
+            .unwrap();
+
+            let mut buf = Vec::new();
+            session.write_frame(&mut buf, FRAME_TYPE_DATA, b"Important chat message").await.unwrap();
+
+            // Corrupt ciphertext byte 0 (offset 13 is start of ciphertext)
+            buf[13] ^= 0x01;
+
+            alice_stream.write_all(&buf).await.unwrap();
+        };
+
+        let bob_task = async {
+            let (_alice_peer, mut session) = handshake_as_responder(
+                &mut bob_stream,
+                &bob_noise,
+                &bob_pgp.private_key,
+                "pass_b",
+                &bob_fp,
+                &[alice_pgp.public_key.clone()],
+                Some(&alice_fp),
+            )
+            .await
+            .unwrap();
+
+            let res = session.read_frame(&mut bob_stream, Duration::from_secs(5)).await;
+            assert!(res.is_err(), "Tampered ciphertext must fail AEAD MAC verification");
+        };
+
+        tokio::join!(alice_task, bob_task);
+    }
+
+    #[tokio::test]
+    async fn test_session_read_frame_overall_deadline_slowloris() {
+        use tokio::io::AsyncWriteExt;
+
+        let alice_pgp = create_identity("pass_a", "alice@aura.local", "ecc").unwrap();
+        let bob_pgp = create_identity("pass_b", "bob@aura.local", "ecc").unwrap();
+        let alice_fp = public_key_fingerprint(&alice_pgp.public_key).unwrap();
+        let bob_fp = public_key_fingerprint(&bob_pgp.public_key).unwrap();
+        let alice_noise = NoiseStaticKeypair::generate().unwrap();
+        let bob_noise = NoiseStaticKeypair::generate().unwrap();
+
+        let (mut alice_stream, mut bob_stream) = tokio::io::duplex(65536);
+
+        let alice_task = async {
+            let (_bob_peer, _session) = handshake_as_initiator(
+                &mut alice_stream,
+                &alice_noise,
+                &alice_pgp.private_key,
+                "pass_a",
+                &alice_fp,
+                &[bob_pgp.public_key.clone()],
+                Some(&bob_fp),
+            )
+            .await
+            .unwrap();
+
+            // Craft raw frame: Header + Ciphertext + Padding
+            let enc_len: u32 = 17; // 1B type + 16B tag
+            let padded_size: u32 = 2000;
+            let mut header = [0u8; 13];
+            header[0..4].copy_from_slice(&NOISE_FRAME_MAGIC);
+            header[4] = FRAME_TYPE_DATA;
+            header[5..9].copy_from_slice(&enc_len.to_le_bytes());
+            header[9..13].copy_from_slice(&padded_size.to_le_bytes());
+
+            alice_stream.write_all(&header).await.unwrap();
+            alice_stream.write_all(&vec![0xAA; enc_len as usize]).await.unwrap();
+
+            // Trickle padding in 10-byte chunks every 20ms
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if alice_stream.write_all(&[0xBB; 10]).await.is_err() {
+                    break;
+                }
+            }
+        };
+
+        let bob_task = async {
+            let (_alice_peer, mut session) = handshake_as_responder(
+                &mut bob_stream,
+                &bob_noise,
+                &bob_pgp.private_key,
+                "pass_b",
+                &bob_fp,
+                &[alice_pgp.public_key.clone()],
+                Some(&alice_fp),
+            )
+            .await
+            .unwrap();
+
+            // Set chunk idle timeout to 5s, but overall deadline to 50ms
+            let res = session
+                .read_frame_with_timeouts(&mut bob_stream, Duration::from_secs(5), Some(Duration::from_millis(50)))
+                .await;
+
+            assert!(res.is_err(), "Slowloris trickle must exceed overall deadline");
+            let err = res.unwrap_err().to_string();
+            assert!(
+                err.contains("Overall stream deadline exceeded"),
+                "Expected deadline exceeded, got: {err}"
+            );
         };
 
         tokio::join!(alice_task, bob_task);

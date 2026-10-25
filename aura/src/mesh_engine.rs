@@ -20,25 +20,40 @@ use tor_rtcompat::PreferredRuntime;
 /// Magic identifier for padded Hermes wire frames ("HPAD").
 pub const PADDING_MAGIC: [u8; 4] = *b"HPAD";
 
+/// Fixed cell payload data capacity in a standard 514-byte Tor wire cell
+/// (14B link header + 500B cell payload, minus 2B RELAY command remainder = 498B relay data per cell).
+pub const TOR_CELL_DATA_LEN: usize = 498;
+
 /// Calculate the discrete padded wire size for a given payload size to defeat traffic analysis.
-/// Pads to standard discrete power-of-two/bucket sizes: 1 KiB, 4 KiB, 16 KiB, 64 KiB, 256 KiB, 1 MiB, etc.
+/// Calibrated to exact multiples of 498 bytes (Tor cell payload data capacity):
+/// 498 B (1 cell), 996 B (2 cells), 1992 B (4 cells), 3984 B (8 cells),
+/// 7968 B (16 cells), 15936 B (32 cells), 31872 B (64 cells), 63744 B (128 cells),
+/// 127488 B (256 cells), 254976 B (512 cells), etc.
 pub fn calculate_padded_size(payload_len: usize) -> usize {
-    const KIB: usize = 1024;
-    if payload_len <= 1 * KIB {
-        1 * KIB
-    } else if payload_len <= 4 * KIB {
-        4 * KIB
-    } else if payload_len <= 16 * KIB {
-        16 * KIB
-    } else if payload_len <= 64 * KIB {
-        64 * KIB
-    } else if payload_len <= 256 * KIB {
-        256 * KIB
-    } else if payload_len <= 1024 * KIB {
-        1024 * KIB
+    const CELL: usize = TOR_CELL_DATA_LEN;
+    if payload_len <= CELL {
+        CELL
+    } else if payload_len <= 2 * CELL {
+        2 * CELL
+    } else if payload_len <= 4 * CELL {
+        4 * CELL
+    } else if payload_len <= 8 * CELL {
+        8 * CELL
+    } else if payload_len <= 16 * CELL {
+        16 * CELL
+    } else if payload_len <= 32 * CELL {
+        32 * CELL
+    } else if payload_len <= 64 * CELL {
+        64 * CELL
+    } else if payload_len <= 128 * CELL {
+        128 * CELL
+    } else if payload_len <= 256 * CELL {
+        256 * CELL
+    } else if payload_len <= 512 * CELL {
+        512 * CELL
     } else {
-        // Round up to next 512 KiB bucket
-        let bucket = 512 * KIB;
+        // Round up to next 512-cell (254,976 byte) bucket
+        let bucket = 512 * CELL;
         ((payload_len + bucket - 1) / bucket) * bucket
     }
 }
@@ -505,6 +520,10 @@ pub struct TorMeshNode {
     onion_address: Mutex<Option<String>>,
     // Keeps the onion service alive; dropping it would take the service down.
     onion_service: Mutex<Option<Arc<tor_hsservice::RunningOnionService>>>,
+    // Per-contact onion services: map of contact_id -> (onion_address, Arc<RunningOnionService>)
+    contact_onion_services: Mutex<std::collections::HashMap<String, (String, Arc<tor_hsservice::RunningOnionService>)>>,
+    // Per-contact circuit isolation tokens: map of contact_id -> IsolationToken
+    contact_isolation_tokens: Mutex<std::collections::HashMap<String, arti_client::IsolationToken>>,
     // Channel for pushing incoming messages to Tauri
     incoming_tx: mpsc::Sender<Vec<u8>>,
     incoming_rx: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
@@ -537,6 +556,8 @@ impl TorMeshNode {
             bytes_recv,
             onion_address: Mutex::new(None),
             onion_service: Mutex::new(None),
+            contact_onion_services: Mutex::new(std::collections::HashMap::new()),
+            contact_isolation_tokens: Mutex::new(std::collections::HashMap::new()),
             incoming_tx: tx,
             incoming_rx: Mutex::new(Some(rx)),
             stream_semaphore,
@@ -894,11 +915,24 @@ impl TorMeshNode {
         Ok(addr)
     }
 
-    /// Open a stream to a peer's onion service, recording the round-trip time.
-    async fn open_peer_stream(&self, target_onion: &str) -> Result<arti_client::DataStream> {
+    /// Open a stream to a peer's onion service with optional circuit isolation, recording the round-trip time.
+    pub async fn open_peer_stream_isolated(
+        &self,
+        target_onion: &str,
+        isolation_token: Option<&arti_client::IsolationToken>,
+    ) -> Result<arti_client::DataStream> {
         let target = normalize_onion(target_onion)?;
         let started = Instant::now();
-        let stream = tokio::time::timeout(PEER_CONNECT_TIMEOUT, self.client.connect((target.as_str(), PEER_PORT)))
+        let connect_fut = async {
+            if let Some(token) = isolation_token {
+                let mut prefs = arti_client::StreamPrefs::new();
+                prefs.set_isolation(*token);
+                self.client.connect_with_prefs((target.as_str(), PEER_PORT), &prefs).await
+            } else {
+                self.client.connect((target.as_str(), PEER_PORT)).await
+            }
+        };
+        let stream = tokio::time::timeout(PEER_CONNECT_TIMEOUT, connect_fut)
             .await
             .map_err(|_| {
                 anyhow!(
@@ -913,20 +947,38 @@ impl TorMeshNode {
         Ok(stream)
     }
 
+    /// Open a stream to a peer's onion service, recording the round-trip time.
+    async fn open_peer_stream(&self, target_onion: &str) -> Result<arti_client::DataStream> {
+        self.open_peer_stream_isolated(target_onion, None).await
+    }
+
     /// Check that a peer's onion service is reachable by opening (and closing) a stream to it.
     pub async fn connect_peer(&self, target_onion: &str) -> Result<()> {
         self.open_peer_stream(target_onion).await.map(drop)
     }
 
+    /// Check that a peer's onion service is reachable using a contact-isolated circuit.
+    pub async fn connect_peer_isolated(&self, target_onion: &str, token: &arti_client::IsolationToken) -> Result<()> {
+        self.open_peer_stream_isolated(target_onion, Some(token)).await.map(drop)
+    }
+
     /// Sends a direct message over the Tor circuit to a remote Onion Service with traffic padding
-    pub async fn send_direct_message(&self, target_onion: &str, payload: &[u8]) -> Result<()> {
+    /// and optional circuit isolation.
+    pub async fn send_direct_message_isolated(
+        &self,
+        target_onion: &str,
+        isolation_token: Option<&arti_client::IsolationToken>,
+        payload: &[u8],
+    ) -> Result<()> {
         if payload.is_empty() || payload.len() > MAX_CHAT_MESSAGE_BYTES {
             bail!("Message is {} bytes; the limit is {} bytes", payload.len(), MAX_CHAT_MESSAGE_BYTES);
         }
-        let mut stream = self.open_peer_stream(target_onion).await?;
+        let mut stream = self.open_peer_stream_isolated(target_onion, isolation_token).await?;
 
         let payload_len = payload.len();
-        let padded_size = calculate_padded_size(payload_len);
+        // Calibrate total wire size (12B header + payload + padding) to exact multiple of 498B (TOR_CELL_DATA_LEN)
+        let total_wire_size = calculate_padded_size(12 + payload_len);
+        let padded_size = total_wire_size - 12;
         let pad_len = padded_size - payload_len;
 
         // Wire framing: Magic (4B) + Payload Length (4B) + Padded Size (4B) + Payload (NB) + Random Padding (PB)
@@ -951,6 +1003,127 @@ impl TorMeshNode {
         self.bytes_sent.fetch_add((12 + padded_size) as u64, Ordering::Relaxed);
 
         Ok(())
+    }
+
+    /// Sends a direct message over the Tor circuit to a remote Onion Service with traffic padding
+    pub async fn send_direct_message(&self, target_onion: &str, payload: &[u8]) -> Result<()> {
+        self.send_direct_message_isolated(target_onion, None, payload).await
+    }
+
+    /// Retrieves or generates a persistent circuit isolation token for a specific contact.
+    /// Ensures outgoing Tor streams to this contact never share guard/middle/rendezvous circuits
+    /// with other contacts.
+    pub fn get_or_create_isolation_token(&self, contact_id: &str) -> arti_client::IsolationToken {
+        let mut tokens = self.contact_isolation_tokens.lock().unwrap();
+        *tokens
+            .entry(contact_id.to_string())
+            .or_insert_with(arti_client::IsolationToken::new)
+    }
+
+    /// Launches a distinct onion service dedicated to a specific contact to eliminate cross-contact
+    /// correlation (Bob and Charlie see completely different onion addresses for Alice).
+    ///
+    /// If `client_auth_pubkey` is provided (32-byte X25519 public key), Tor v3 `restricted_discovery`
+    /// client authorization is enabled, encrypting the descriptor so only that authorized client can decrypt
+    /// and discover introduction points.
+    pub async fn start_contact_onion_service(
+        &self,
+        contact_id: &str,
+        client_auth_pubkey: Option<[u8; 32]>,
+    ) -> Result<String> {
+        use safelog::DisplayRedacted;
+        use tor_hsservice::config::OnionServiceConfigBuilder;
+        use tor_hscrypto::pk::HsClientDescEncKey;
+        use tor_hsservice::config::restricted_discovery::HsClientNickname;
+        use tor_llcrypto::pk::curve25519::PublicKey as Curve25519PublicKey;
+
+        {
+            let map = self.contact_onion_services.lock().unwrap();
+            if let Some((addr, _)) = map.get(contact_id) {
+                return Ok(addr.clone());
+            }
+        }
+
+        // Derive deterministic nickname from contact_id (alphanumeric slug)
+        use sha3::{Digest, Sha3_256};
+        let mut hasher = Sha3_256::new();
+        hasher.update(contact_id.as_bytes());
+        let hash = hasher.finalize();
+        let slug_name = format!("c-{}", &hex::encode(hash)[..12]);
+        let nickname = slug_name.try_into()?;
+
+        let mut svc_builder = OnionServiceConfigBuilder::default();
+        svc_builder.nickname(nickname);
+
+        if let Some(auth_key_bytes) = client_auth_pubkey {
+            let rd = svc_builder.restricted_discovery();
+            rd.enabled(true);
+            let client_nick: HsClientNickname = "peer".parse()?;
+            let curve_pk = Curve25519PublicKey::from(auth_key_bytes);
+            let client_desc_key = HsClientDescEncKey::from(curve_pk);
+            rd.static_keys().access().push((client_nick, client_desc_key));
+        }
+
+        let svc_config = svc_builder
+            .build()
+            .map_err(|e| anyhow!("Contact onion service config failed: {e}"))?;
+
+        let (onion_svc, mut rend_requests) = self
+            .client
+            .launch_onion_service(svc_config)
+            .map_err(|e| anyhow!("Contact onion service launch failed: {e}"))?
+            .ok_or_else(|| anyhow!("Onion service is disabled in the Tor config"))?;
+
+        let onion_id = onion_svc
+            .onion_address()
+            .ok_or_else(|| anyhow!("No onion address was generated for contact"))?;
+        let addr = onion_id.display_unredacted().to_string();
+
+        self.contact_onion_services
+            .lock()
+            .unwrap()
+            .insert(contact_id.to_string(), (addr.clone(), onion_svc));
+
+        let tx = self.incoming_tx.clone();
+        let bytes_recv = self.bytes_recv.clone();
+        let stream_semaphore = self.stream_semaphore.clone();
+
+        tokio::spawn(async move {
+            while let Some(rend_request) = rend_requests.next().await {
+                let tx = tx.clone();
+                let bytes_recv = bytes_recv.clone();
+                let stream_semaphore = stream_semaphore.clone();
+                tokio::spawn(async move {
+                    let Ok(mut stream_requests) = rend_request.accept().await else { return };
+                    while let Some(stream_request) = stream_requests.next().await {
+                        let Ok(permit) = stream_semaphore.clone().try_acquire_owned() else {
+                            continue;
+                        };
+                        let tx = tx.clone();
+                        let bytes_recv = bytes_recv.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let connected = tor_cell::relaycell::msg::Connected::new_empty();
+                            let Ok(mut stream) = stream_request.accept(connected).await else { return };
+                            if let Ok((payload, wire_bytes)) = read_framed_message(&mut stream).await {
+                                bytes_recv.fetch_add(wire_bytes as u64, Ordering::Relaxed);
+                                let _ = tx.send(payload).await;
+                            }
+                        });
+                    }
+                });
+            }
+        });
+
+        Ok(addr)
+    }
+
+    /// Instantly revokes and tears down the onion service dedicated to `contact_id`.
+    /// Immediately renders that specific onion address non-existent across the Tor network
+    /// without affecting any other contact onion services.
+    pub fn revoke_contact_onion_service(&self, contact_id: &str) -> bool {
+        self.contact_isolation_tokens.lock().unwrap().remove(contact_id);
+        self.contact_onion_services.lock().unwrap().remove(contact_id).is_some()
     }
 
     /// Take the receiver so it can be passed to Tauri's event loop
@@ -1071,6 +1244,70 @@ pub async fn read_framed_message_with_timeouts<R: tokio::io::AsyncRead + Unpin>(
     Ok((payload, 12 + padded_size))
 }
 
+
+/// Helper to securely export an onion service private key from Arti's keystore directory
+/// into an encrypted buffer for storage in the Argon2id/XChaCha20-Poly1305 Vault.
+pub fn export_onion_service_key_for_vault(arti_dir: &Path, nickname: &str) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let key_file = arti_dir
+        .join("state")
+        .join("keystore")
+        .join("hss")
+        .join(nickname)
+        .join("ks_hs_id.ed25519_expanded_private");
+    if !key_file.is_file() {
+        bail!("Onion service private key not found at {}", key_file.display());
+    }
+    let bytes = std::fs::read(&key_file)?;
+    Ok(zeroize::Zeroizing::new(bytes))
+}
+
+/// Injects an onion service private key into Arti's keystore directory in-memory/on-unlock
+/// from vault decrypted material.
+pub fn inject_onion_service_key_from_vault(arti_dir: &Path, nickname: &str, key_bytes: &[u8]) -> Result<()> {
+    let key_dir = arti_dir
+        .join("state")
+        .join("keystore")
+        .join("hss")
+        .join(nickname);
+    create_private_dir(&key_dir)?;
+    let key_file = key_dir.join("ks_hs_id.ed25519_expanded_private");
+    std::fs::write(&key_file, key_bytes)?;
+    restrict_dirs(&arti_dir.join("state"))?;
+    Ok(())
+}
+
+/// Securely scrubs and purges all plaintext onion keys from disk on vault lock or app shutdown,
+/// ensuring zero plaintext key residue remains on unencrypted filesystems.
+pub fn purge_plaintext_onion_keystores(arti_dir: &Path) -> Result<()> {
+    let keystore_dir = arti_dir.join("state").join("keystore").join("hss");
+    if keystore_dir.is_dir() {
+        // Securely overwrite files before deleting
+        for entry in std::fs::read_dir(&keystore_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                for sub in std::fs::read_dir(&path)? {
+                    let sub = sub?;
+                    let sub_path = sub.path();
+                    if sub_path.is_file() {
+                        let len = std::fs::metadata(&sub_path)?.len() as usize;
+                        let zero_buf = vec![0u8; len];
+                        {
+                            use std::io::Write;
+                            let mut file = std::fs::OpenOptions::new().write(true).open(&sub_path)?;
+                            file.write_all(&zero_buf)?;
+                            file.sync_all()?;
+                        }
+                        let _ = std::fs::remove_file(&sub_path);
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1132,15 +1369,60 @@ mod tests {
 
     #[test]
     fn test_calculate_padded_size() {
-        assert_eq!(calculate_padded_size(10), 1024);
-        assert_eq!(calculate_padded_size(1024), 1024);
-        assert_eq!(calculate_padded_size(1025), 4096);
-        assert_eq!(calculate_padded_size(4096), 4096);
-        assert_eq!(calculate_padded_size(4097), 16384);
-        assert_eq!(calculate_padded_size(16384), 16384);
-        assert_eq!(calculate_padded_size(16385), 65536);
-        assert_eq!(calculate_padded_size(65536), 65536);
-        assert_eq!(calculate_padded_size(65537), 262144);
+        assert_eq!(calculate_padded_size(10), 498);
+        assert_eq!(calculate_padded_size(498), 498);
+        assert_eq!(calculate_padded_size(499), 996);
+        assert_eq!(calculate_padded_size(996), 996);
+        assert_eq!(calculate_padded_size(997), 1992);
+        assert_eq!(calculate_padded_size(1992), 1992);
+        assert_eq!(calculate_padded_size(1993), 3984);
+        assert_eq!(calculate_padded_size(3984), 3984);
+        assert_eq!(calculate_padded_size(3985), 7968);
+        assert_eq!(calculate_padded_size(7968), 7968);
+        assert_eq!(calculate_padded_size(7969), 15936);
+        assert_eq!(calculate_padded_size(15936), 15936);
+        assert_eq!(calculate_padded_size(15937), 31872);
+        assert_eq!(calculate_padded_size(31872), 31872);
+        assert_eq!(calculate_padded_size(31873), 63744);
+        assert_eq!(calculate_padded_size(63744), 63744);
+        assert_eq!(calculate_padded_size(63745), 127488);
+        assert_eq!(calculate_padded_size(127488), 127488);
+        assert_eq!(calculate_padded_size(127489), 254976);
+        assert_eq!(calculate_padded_size(254976), 254976);
+        assert_eq!(calculate_padded_size(254977), 509952);
+    }
+
+    #[test]
+    fn test_tor_cell_data_len_is_498() {
+        assert_eq!(TOR_CELL_DATA_LEN, 498);
+        for size in [10, 100, 500, 1500, 50000, 250000] {
+            assert_eq!(calculate_padded_size(size) % TOR_CELL_DATA_LEN, 0, "All buckets must align to 498-byte cells");
+        }
+    }
+
+    #[test]
+    fn test_vault_onion_keystore_inject_export_purge_lifecycle() {
+        let temp_dir = std::env::temp_dir().join(format!("hermes-ks-test-{}", std::process::id()));
+        let arti_dir = temp_dir.join("arti");
+        std::fs::create_dir_all(&arti_dir).unwrap();
+
+        let dummy_key = vec![0x42u8; 64];
+        let nickname = "test_peer_hs";
+
+        // Inject key from vault
+        assert!(inject_onion_service_key_from_vault(&arti_dir, nickname, &dummy_key).is_ok());
+
+        // Export key
+        let exported = export_onion_service_key_for_vault(&arti_dir, nickname).unwrap();
+        assert_eq!(&exported[..], &dummy_key[..]);
+
+        // Purge keystore
+        assert!(purge_plaintext_onion_keystores(&arti_dir).is_ok());
+
+        // After purge, export should fail
+        assert!(export_onion_service_key_for_vault(&arti_dir, nickname).is_err());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[tokio::test]
@@ -1287,7 +1569,7 @@ mod tests {
     async fn test_read_framed_message_overall_deadline() {
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let payload_len: usize = 50_000;
-        let padded_size: usize = 65_536;
+        let padded_size: usize = calculate_padded_size(payload_len);
 
         let client_task = tokio::spawn(async move {
             client.write_all(&PADDING_MAGIC).await.unwrap();

@@ -2,13 +2,16 @@ use anyhow::Result;
 use sequoia_openpgp::cert::prelude::*;
 use sequoia_openpgp::crypto::Password;
 use sequoia_openpgp::serialize::SerializeInto;
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{LazyLock, RwLock};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub mod mesh_engine;
 pub mod geoip;
 pub mod hermes_id;
 pub mod session;
+pub mod offline_queue;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicKey {
@@ -487,10 +490,69 @@ pub fn pack_authenticated_message_inner(
     Ok(ciphertext)
 }
 
+/// Thread-safe in-memory sliding replay nonce cache for anti-replay defense.
+/// Tracks nonces observed within the +/- 300s freshness window.
+pub struct ReplayNonceCache {
+    seen: HashMap<[u8; 16], u64>,
+}
+
+impl Default for ReplayNonceCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReplayNonceCache {
+    pub fn new() -> Self {
+        Self {
+            seen: HashMap::new(),
+        }
+    }
+
+    /// Prunes expired nonces and checks whether the given nonce has already been seen.
+    /// If not seen, records it with the message's timestamp.
+    pub fn check_and_record(&mut self, nonce: [u8; 16], timestamp: u64, now: u64) -> Result<()> {
+        self.prune(now);
+        if self.seen.contains_key(&nonce) {
+            anyhow::bail!("Replayed message: nonce already seen within freshness window");
+        }
+        self.seen.insert(nonce, timestamp);
+        Ok(())
+    }
+
+    /// Fast lookup to check if a nonce is currently present in the cache without mutating.
+    pub fn contains(&self, nonce: &[u8; 16]) -> bool {
+        self.seen.contains_key(nonce)
+    }
+
+    /// Prunes entries with timestamps older than the freshness cutoff (now - 300s).
+    pub fn prune(&mut self, now: u64) {
+        let cutoff = now.saturating_sub(300);
+        self.seen.retain(|_, &mut ts| ts >= cutoff);
+    }
+
+    /// Clears all entries from the cache (primarily for test resets).
+    pub fn clear(&mut self) {
+        self.seen.clear();
+    }
+}
+
+pub static GLOBAL_REPLAY_CACHE: LazyLock<RwLock<ReplayNonceCache>> =
+    LazyLock::new(|| RwLock::new(ReplayNonceCache::new()));
+
+/// Resets the global in-memory replay cache.
+pub fn reset_replay_cache() {
+    let mut cache = match GLOBAL_REPLAY_CACHE.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    cache.clear();
+}
+
 /// Decrypts an authenticated message bundle, validates the envelope recipient fingerprint matches
-/// the recipient identity, validates freshness within a 300-second skew window, verifies the
-/// detached signature against known verified contacts, and returns the verified sender public key
-/// and payload.
+/// the recipient identity, validates freshness within a 300-second skew window, drops replayed
+/// envelope nonces, verifies the detached signature against known verified contacts, and returns
+/// the verified sender public key and payload.
 ///
 /// Drops the message immediately if sender is unknown or signature verification fails.
 pub fn unpack_authenticated_message(
@@ -526,7 +588,7 @@ pub fn unpack_authenticated_message(
     }
     let env_recipient_fp = &envelope[0..32];
     let timestamp = u64::from_be_bytes(envelope[32..40].try_into().unwrap());
-    let _nonce = &envelope[40..56];
+    let nonce: [u8; 16] = envelope[40..56].try_into().unwrap();
     let payload_len = u32::from_be_bytes(envelope[56..60].try_into().unwrap()) as usize;
 
     if envelope.len() != 60 + payload_len {
@@ -545,7 +607,7 @@ pub fn unpack_authenticated_message(
         anyhow::bail!("Recipient fingerprint mismatch: message not addressed to recipient");
     }
 
-    // 5. Check 2 (Anti-Replay): Verify timestamp is within 300s skew of current system time
+    // 5. Check 2 (Anti-Replay Skew): Verify timestamp is within 300s skew of current system time
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| anyhow::anyhow!("System time error: {e}"))?
@@ -561,7 +623,16 @@ pub fn unpack_authenticated_message(
         anyhow::bail!("Message timestamp outside acceptable 300s skew window");
     }
 
-    // 6. Check 3 (Sender Authentication): Verify signature against verified_contacts
+    // 6. Check 2.1 (Anti-Replay Fast Read): Drop early if nonce already observed
+    let already_seen = match GLOBAL_REPLAY_CACHE.read() {
+        Ok(guard) => guard.contains(&nonce),
+        Err(poisoned) => poisoned.into_inner().contains(&nonce),
+    };
+    if already_seen {
+        anyhow::bail!("Replayed message: nonce already seen within freshness window");
+    }
+
+    // 7. Check 3 (Sender Authentication): Verify signature against verified_contacts
     if verified_contacts.is_empty() {
         anyhow::bail!("Sender unknown or signature verification failed");
     }
@@ -574,10 +645,19 @@ pub fn unpack_authenticated_message(
         }
     }
 
-    match verified_sender {
-        Some(sender) => Ok((sender, payload.to_vec())),
+    let sender = match verified_sender {
+        Some(sender) => sender,
         None => anyhow::bail!("Sender unknown or signature verification failed"),
-    }
+    };
+
+    // 8. Check 4 (Anti-Replay Commit): Record nonce under write lock
+    let mut cache = match GLOBAL_REPLAY_CACHE.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    cache.check_and_record(nonce, timestamp, now)?;
+
+    Ok((sender, payload.to_vec()))
 }
 
 
@@ -616,6 +696,10 @@ pub const VAULT_HEADER_LEN: usize = 60;
 
 pub const VAULT_MIN_M_COST: u32 = 64 * 1024;     // 64 MiB = 65,536 KiB
 pub const VAULT_MAX_M_COST: u32 = 1024 * 1024;   // 1 GiB = 1,048,576 KiB
+pub const VAULT_MIN_T_COST: u32 = 1;
+pub const VAULT_MAX_T_COST: u32 = 10;
+pub const VAULT_MIN_P_COST: u32 = 1;
+pub const VAULT_MAX_P_COST: u32 = 4;
 pub const VAULT_DEFAULT_M_COST: u32 = 64 * 1024; // 64 MiB
 pub const VAULT_DEFAULT_T_COST: u32 = 3;
 pub const VAULT_DEFAULT_P_COST: u32 = 1;
@@ -767,6 +851,20 @@ pub fn load_identity_from_vault(passphrase: &str, path: &Path) -> Result<Identit
             anyhow::bail!(
                 "Vault m_cost {} KiB is outside allowable bounds [64 MiB, 1 GiB]",
                 m_cost
+            );
+        }
+
+        if !(VAULT_MIN_T_COST..=VAULT_MAX_T_COST).contains(&t_cost) {
+            anyhow::bail!(
+                "Vault t_cost {} is outside allowable bounds [1, 10]",
+                t_cost
+            );
+        }
+
+        if !(VAULT_MIN_P_COST..=VAULT_MAX_P_COST).contains(&p_cost) {
+            anyhow::bail!(
+                "Vault p_cost {} is outside allowable bounds [1, 4]",
+                p_cost
             );
         }
 
