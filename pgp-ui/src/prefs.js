@@ -9,8 +9,8 @@ export const PREF_KEYS = {
   bridgeString: 'hermes_bridge_string',// user-provided bridge lines
   requestedBridges: 'hermes_requested_bridges', // lines fetched via "Request a New Bridge"
   // 'true' | 'false': if a way of connecting can't reach Tor, try the next. A new key, so the
-  // older "switch to Snowflake" setting (which did less) doesn't carry over.
   connectionAssist: 'hermes_connection_assist',
+  screenProtection: 'hermes_screen_protection', // 'true' | 'false' (anti-screenshot blackout)
 };
 
 export const BUILTIN_BRIDGE_TYPES = ['obfs4', 'snowflake'];

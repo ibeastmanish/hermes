@@ -17,9 +17,25 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
   const [requestedBridges, setRequestedBridges] = useState(() => readPref(PREF_KEYS.requestedBridges, ''));
   const [requestStatus, setRequestStatus] = useState('');
   const [connectionAssist, setConnectionAssist] = useState(() => readPref(PREF_KEYS.connectionAssist, 'true') !== 'false');
+  const [screenProtection, setScreenProtection] = useState(() => readPref(PREF_KEYS.screenProtection, 'false') === 'true');
   const [dirty, setDirty] = useState(false);
   // Any connection setting change can be applied without restarting.
   const changed = (setter) => (value) => { setter(value); setDirty(true); };
+
+  useEffect(() => {
+    // Synchronize window sharing type on load
+    invoke('set_screen_protection', { enabled: screenProtection }).catch(() => {});
+  }, []);
+
+  const handleToggleScreenProtection = async (enabled) => {
+    setScreenProtection(enabled);
+    writePref(PREF_KEYS.screenProtection, enabled);
+    try {
+      await invoke('set_screen_protection', { enabled });
+    } catch (e) {
+      console.error('Failed to set screen protection:', e);
+    }
+  };
 
   useEffect(() => {
     writePref(PREF_KEYS.algo, algo);
@@ -133,6 +149,24 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
               </div>
               <label style={{ display: 'flex', alignItems: 'center', cursor: 'default' }}>
                 <input type="checkbox" checked readOnly style={toggleStyle} />
+              </label>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', borderTop: '1px solid var(--panel-border)', paddingTop: '1rem', marginTop: '1rem' }}>
+              <div>
+                <strong style={{ display: 'block', marginBottom: '0.25rem' }}>Anti-Screenshot Privacy Guard (Blackout on Capture)</strong>
+                <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                  When enabled, macOS blocks screen capture and recording of this window (rendering as black).
+                  Keep this unchecked to take screenshots or record demonstrations.
+                </span>
+              </div>
+              <label style={{ display: 'flex', alignItems: 'center', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={screenProtection}
+                  onChange={e => handleToggleScreenProtection(e.target.checked)}
+                  style={toggleStyle}
+                />
               </label>
             </div>
 
