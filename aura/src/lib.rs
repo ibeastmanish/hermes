@@ -8,6 +8,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 pub mod mesh_engine;
 pub mod geoip;
 pub mod hermes_id;
+pub mod session;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicKey {

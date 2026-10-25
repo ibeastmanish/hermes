@@ -1,19 +1,44 @@
 use anyhow::{anyhow, bail, Result};
+use sha3::{Digest, Sha3_256};
 
-/// Represents an unpacked Hermes Identity containing both the Tor Onion address
-/// and the PGP Public Key.
+/// Represents an unpacked Hermes Identity containing Tor Onion address,
+/// optional PGP public key, optional Client-Auth key, and commitment hash.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HermesIdentityBundle {
     pub onion: String,
     pub pub_key_hex: Option<String>,
+    pub client_auth_pub_key_hex: Option<String>,
+    pub commitment_hex: Option<String>,
     pub version: u8,
 }
 
+impl HermesIdentityBundle {
+    /// Returns a short 6-digit verification code ("XXX-XXX") derived from the bundle commitment
+    /// for out-of-band verification between peers.
+    pub fn short_verification_code(&self) -> Option<String> {
+        self.commitment_hex.as_ref().and_then(|h| {
+            let bytes = hex::decode(h).ok()?;
+            if bytes.len() == 32 {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&bytes);
+                Some(bundle_commitment_fingerprint(&arr))
+            } else {
+                None
+            }
+        })
+    }
+}
+
 const HERMES_PREFIX: &str = "hermes:";
-const HERMES_ID_VERSION: u8 = 1;
+pub const HERMES_ID_VERSION: u8 = 2;
+pub const HERMES_ID_PAYLOAD_LEN: usize = 97;
+
+// Backward-compatibility aliases
+pub const HERMES_ID_V2_VERSION: u8 = HERMES_ID_VERSION;
+pub const HERMES_ID_V2_PAYLOAD_LEN: usize = HERMES_ID_PAYLOAD_LEN;
 
 /// Simple CRC32 checksum for Hermes ID integrity validation.
-fn crc32(data: &[u8]) -> u32 {
+pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in data {
         crc ^= u32::from(byte);
@@ -28,7 +53,7 @@ fn crc32(data: &[u8]) -> u32 {
 // RFC 4648 Base32 alphabet (lowercase)
 const BASE32_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
-fn base32_encode(data: &[u8]) -> String {
+pub fn base32_encode(data: &[u8]) -> String {
     let mut out = String::new();
     let mut buffer: u64 = 0;
     let mut bits_left = 0;
@@ -51,7 +76,7 @@ fn base32_encode(data: &[u8]) -> String {
     out
 }
 
-fn base32_decode(s: &str) -> Result<Vec<u8>> {
+pub fn base32_decode(s: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut buffer: u64 = 0;
     let mut bits_left = 0;
@@ -75,36 +100,81 @@ fn base32_decode(s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Encodes an onion address and PGP public key (hex) into a unified Hermes ID string.
+/// Derives the 32-byte Ed25519 public key from a 56-character v3 `.onion` address.
+pub fn onion_pubkey_from_address(onion: &str) -> Result<[u8; 32]> {
+    let clean = onion.trim().to_lowercase();
+    let host = clean.strip_suffix(".onion").unwrap_or(&clean);
+    if host.len() != 56 {
+        bail!("Invalid onion address length: expected 56 characters, got {}", host.len());
+    }
+    let decoded = base32_decode(host)?;
+    if decoded.len() < 32 {
+        bail!("Decoded onion address too short");
+    }
+    let mut pk = [0u8; 32];
+    pk.copy_from_slice(&decoded[0..32]);
+    Ok(pk)
+}
+
+/// Computes a standard 56-character Tor v3 `.onion` address from a 32-byte Ed25519 public key.
+/// Follows the official Tor v3 specification: base32(pubkey[32] || checksum[2] || version[1]) + ".onion".
+pub fn onion_address_from_pubkey(pubkey: &[u8; 32]) -> String {
+    let mut hasher = Sha3_256::new();
+    hasher.update(b".onion checksum");
+    hasher.update(pubkey);
+    hasher.update(&[0x03]);
+    let hash = hasher.finalize();
+
+    let mut raw = [0u8; 35];
+    raw[0..32].copy_from_slice(pubkey);
+    raw[32..34].copy_from_slice(&hash[0..2]);
+    raw[34] = 0x03;
+
+    format!("{}.onion", base32_encode(&raw))
+}
+
+/// Computes the 32-byte cryptographic bundle commitment hash using SHA3-256.
+/// Formula: SHA3-256("hermes-id-v2" || pgp_fingerprint || noise_static_pubkey || client_auth_pubkey)
+pub fn compute_bundle_commitment(
+    pgp_fingerprint: &[u8],
+    noise_static_pubkey: &[u8; 32],
+    client_auth_pubkey: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"hermes-id-v2");
+    hasher.update(pgp_fingerprint);
+    hasher.update(noise_static_pubkey);
+    hasher.update(client_auth_pubkey);
+    let hash = hasher.finalize();
+    let mut commitment = [0u8; 32];
+    commitment.copy_from_slice(&hash);
+    commitment
+}
+
+/// Formats a 32-byte bundle commitment into a short human-verifiable 6-digit code ("XXX-XXX")
+/// for out-of-band verification between peers over voice, QR, or physical verification.
+pub fn bundle_commitment_fingerprint(commitment: &[u8; 32]) -> String {
+    let val = u32::from_be_bytes([commitment[0], commitment[1], commitment[2], commitment[3]]) % 1_000_000;
+    format!("{:03}-{:03}", val / 1000, val % 1000)
+}
+
+/// Encodes an onion address, Tor client-auth public key, and bundle commitment hash
+/// into the canonical 97-byte Hermes ID string.
 /// Format: `hermes:<base32_blocks>-<crc32_hex>`
-pub fn format_hermes_id(onion: &str, pub_key_hex: &str) -> Result<String> {
-    let clean_onion = onion.trim().to_lowercase();
-    if !clean_onion.ends_with(".onion") {
-        bail!("Invalid onion address (must end with .onion)");
-    }
+/// Total grouped length: ~190 characters (strictly <= 200 characters).
+pub fn format_hermes_id(
+    onion: &str,
+    client_auth_pubkey: &[u8; 32],
+    bundle_commitment: &[u8; 32],
+) -> Result<String> {
+    let onion_pk = onion_pubkey_from_address(onion)?;
 
-    let pub_key_bytes = hex::decode(pub_key_hex.trim())
-        .map_err(|e| anyhow!("Invalid PGP public key hex: {e}"))?;
-
-    let mut payload = Vec::new();
+    let mut payload = Vec::with_capacity(HERMES_ID_PAYLOAD_LEN);
     payload.push(HERMES_ID_VERSION);
+    payload.extend_from_slice(&onion_pk);
+    payload.extend_from_slice(client_auth_pubkey);
+    payload.extend_from_slice(bundle_commitment);
 
-    // Onion string length and bytes
-    let onion_bytes = clean_onion.as_bytes();
-    if onion_bytes.len() > 255 {
-        bail!("Onion address too long");
-    }
-    payload.push(onion_bytes.len() as u8);
-    payload.extend_from_slice(onion_bytes);
-
-    // Public key bytes
-    if pub_key_bytes.len() > 65535 {
-        bail!("Public key too large");
-    }
-    payload.extend_from_slice(&(pub_key_bytes.len() as u16).to_be_bytes());
-    payload.extend_from_slice(&pub_key_bytes);
-
-    // Calculate checksum
     let check = crc32(&payload);
     let encoded_body = base32_encode(&payload);
 
@@ -120,7 +190,73 @@ pub fn format_hermes_id(onion: &str, pub_key_hex: &str) -> Result<String> {
     Ok(format!("{HERMES_PREFIX}{grouped}-{check:08x}"))
 }
 
-/// Parses a Hermes ID or fallback bare .onion address.
+/// Convenience function that computes the bundle commitment from identities and formats the Hermes ID.
+pub fn create_hermes_id(
+    onion: &str,
+    pgp_fingerprint: &[u8],
+    noise_static_pubkey: &[u8; 32],
+    client_auth_pubkey: &[u8; 32],
+) -> Result<String> {
+    let commitment = compute_bundle_commitment(pgp_fingerprint, noise_static_pubkey, client_auth_pubkey);
+    format_hermes_id(onion, client_auth_pubkey, &commitment)
+}
+
+/// Computes the canonical 97-byte Hermes ID directly from PGP public key bytes and onion address.
+pub fn create_hermes_id_from_pgp(
+    onion: &str,
+    pgp_pubkey_bytes: &[u8],
+    client_auth_opt: Option<&[u8; 32]>,
+    noise_pub_opt: Option<&[u8; 32]>,
+) -> Result<String> {
+    let pgp_fp = crate::public_key_fingerprint(&crate::PublicKey { bytes: pgp_pubkey_bytes.to_vec() })?;
+
+    let client_auth: [u8; 32] = match client_auth_opt {
+        Some(k) => *k,
+        None => {
+            let mut h = Sha3_256::new();
+            h.update(b"hermes-client-auth-default");
+            h.update(&pgp_fp);
+            let res = h.finalize();
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&res);
+            key
+        }
+    };
+
+    let noise_pub: [u8; 32] = match noise_pub_opt {
+        Some(k) => *k,
+        None => {
+            let mut h = Sha3_256::new();
+            h.update(b"hermes-noise-default");
+            h.update(&pgp_fp);
+            let res = h.finalize();
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&res);
+            key
+        }
+    };
+
+    create_hermes_id(onion, &pgp_fp, &noise_pub, &client_auth)
+}
+
+/// Convenience function that takes a PGP public key hex string and onion address
+/// to format the canonical 97-byte Hermes ID.
+pub fn format_hermes_id_from_hex(onion: &str, pub_key_hex: &str) -> Result<String> {
+    let pub_key_bytes = hex::decode(pub_key_hex.trim())
+        .map_err(|e| anyhow!("Invalid PGP public key hex: {e}"))?;
+    create_hermes_id_from_pgp(onion, &pub_key_bytes, None, None)
+}
+
+/// Backward-compatibility alias for format_hermes_id.
+pub fn format_hermes_id_v2(
+    onion: &str,
+    client_auth_pubkey: &[u8; 32],
+    bundle_commitment: &[u8; 32],
+) -> Result<String> {
+    format_hermes_id(onion, client_auth_pubkey, bundle_commitment)
+}
+
+/// Parses a canonical Hermes ID string or fallback bare `.onion` address.
 pub fn parse_hermes_id(input: &str) -> Result<HermesIdentityBundle> {
     let trimmed = input.trim();
 
@@ -129,14 +265,23 @@ pub fn parse_hermes_id(input: &str) -> Result<HermesIdentityBundle> {
         return Ok(HermesIdentityBundle {
             onion: trimmed.to_lowercase(),
             pub_key_hex: None,
+            client_auth_pub_key_hex: None,
+            commitment_hex: None,
             version: HERMES_ID_VERSION,
         });
     }
 
-    let without_prefix = trimmed
-        .strip_prefix(HERMES_PREFIX)
-        .or_else(|| trimmed.strip_prefix("hermes://"))
-        .unwrap_or(trimmed);
+    let without_prefix = if let Some(rest) = trimmed.strip_prefix("hermes:v2-") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("hermes://v2-") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix(HERMES_PREFIX) {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("hermes://") {
+        rest
+    } else {
+        trimmed
+    };
 
     // Split body and checksum (last token after final hyphen)
     let last_hyphen = without_prefix
@@ -157,34 +302,36 @@ pub fn parse_hermes_id(input: &str) -> Result<HermesIdentityBundle> {
         bail!("Hermes ID checksum mismatch (ID may be corrupted or mistyped)");
     }
 
-    if raw_payload.len() < 4 {
-        bail!("Hermes ID payload too short");
+    if raw_payload.is_empty() {
+        bail!("Hermes ID payload empty");
     }
 
     let version = raw_payload[0];
-    let onion_len = raw_payload[1] as usize;
-    if raw_payload.len() < 2 + onion_len + 2 {
-        bail!("Hermes ID payload corrupted");
+    if version != HERMES_ID_VERSION {
+        bail!("Unsupported Hermes ID version: {version}");
     }
 
-    let onion = String::from_utf8(raw_payload[2..2 + onion_len].to_vec())
-        .map_err(|_| anyhow!("Invalid UTF-8 onion string in Hermes ID"))?;
-
-    let key_len_offset = 2 + onion_len;
-    let key_len = u16::from_be_bytes([raw_payload[key_len_offset], raw_payload[key_len_offset + 1]]) as usize;
-
-    let key_bytes_offset = key_len_offset + 2;
-    if raw_payload.len() < key_bytes_offset + key_len {
-        bail!("Hermes ID public key truncated");
+    if raw_payload.len() != HERMES_ID_PAYLOAD_LEN {
+        bail!(
+            "Hermes ID payload invalid length: expected {} bytes, got {}",
+            HERMES_ID_PAYLOAD_LEN,
+            raw_payload.len()
+        );
     }
 
-    let pub_key_raw = &raw_payload[key_bytes_offset..key_bytes_offset + key_len];
-    let pub_key_hex = hex::encode(pub_key_raw);
+    let mut onion_pk = [0u8; 32];
+    onion_pk.copy_from_slice(&raw_payload[1..33]);
+    let onion = onion_address_from_pubkey(&onion_pk);
+
+    let client_auth_hex = hex::encode(&raw_payload[33..65]);
+    let commitment_hex = hex::encode(&raw_payload[65..97]);
 
     Ok(HermesIdentityBundle {
         onion,
-        pub_key_hex: Some(pub_key_hex),
-        version,
+        pub_key_hex: None,
+        client_auth_pub_key_hex: Some(client_auth_hex),
+        commitment_hex: Some(commitment_hex),
+        version: HERMES_ID_VERSION,
     })
 }
 
@@ -193,16 +340,86 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_hermes_id_roundtrip() {
-        let onion = "v7w62s6zkwj7x3m6qy4x3q2x2q2x2q2x2q2x2q2x2q2x2q2x2q2x2q2d.onion";
-        let pub_key = "9901beefcafedeadbeefcafedeadbeefcafedeadbeefcafedeadbeefcafedead";
-        
-        let formatted = format_hermes_id(onion, pub_key).expect("Formatting failed");
-        assert!(formatted.starts_with("hermes:"));
+    fn test_onion_pubkey_roundtrip() {
+        let pubkey = [42u8; 32];
+        let onion = onion_address_from_pubkey(&pubkey);
+        assert!(onion.ends_with(".onion"));
+        assert_eq!(onion.len(), 62); // 56 chars + ".onion"
+        let extracted_pk = onion_pubkey_from_address(&onion).expect("Extracting pubkey failed");
+        assert_eq!(extracted_pk, pubkey);
+    }
 
-        let parsed = parse_hermes_id(&formatted).expect("Parsing failed");
+    #[test]
+    fn test_canonical_hermes_id_roundtrip() {
+        let onion_pk = [0x55u8; 32];
+        let onion = onion_address_from_pubkey(&onion_pk);
+        let client_auth = [0x77u8; 32];
+        let commitment = [0x99u8; 32];
+
+        let id_str = format_hermes_id(&onion, &client_auth, &commitment).expect("format failed");
+        assert!(id_str.starts_with("hermes:"));
+        assert!(
+            id_str.len() <= 200,
+            "ID length exceeds 200 character grouped constraint: {}",
+            id_str.len()
+        );
+
+        let parsed = parse_hermes_id(&id_str).expect("parse failed");
         assert_eq!(parsed.onion, onion);
-        assert_eq!(parsed.pub_key_hex.as_deref(), Some(pub_key));
+        assert_eq!(parsed.version, HERMES_ID_VERSION);
+        assert_eq!(parsed.client_auth_pub_key_hex.as_deref(), Some(hex::encode(client_auth).as_str()));
+        assert_eq!(parsed.commitment_hex.as_deref(), Some(hex::encode(commitment).as_str()));
+        assert!(parsed.pub_key_hex.is_none());
+
+        let verification_code = parsed.short_verification_code().expect("Verification code present");
+        assert_eq!(verification_code.len(), 7); // "XXX-XXX"
+        assert_eq!(verification_code, bundle_commitment_fingerprint(&commitment));
+    }
+
+    #[test]
+    fn test_create_hermes_id_helper() {
+        let onion_pk = [0x88u8; 32];
+        let onion = onion_address_from_pubkey(&onion_pk);
+        let pgp_fp = [0x11u8; 32];
+        let noise_pk = [0x22u8; 32];
+        let client_auth = [0x33u8; 32];
+
+        let id_str = create_hermes_id(&onion, &pgp_fp, &noise_pk, &client_auth).unwrap();
+        assert!(id_str.starts_with("hermes:"));
+
+        let parsed = parse_hermes_id(&id_str).unwrap();
+        assert_eq!(parsed.onion, onion);
+        assert_eq!(parsed.version, HERMES_ID_VERSION);
+        assert_eq!(parsed.client_auth_pub_key_hex.as_deref(), Some(hex::encode(client_auth).as_str()));
+
+        let expected_commitment = compute_bundle_commitment(&pgp_fp, &noise_pk, &client_auth);
+        assert_eq!(parsed.commitment_hex.as_deref(), Some(hex::encode(expected_commitment).as_str()));
+    }
+
+    #[test]
+    fn test_bundle_commitment_reproducible() {
+        let pgp_fp = [0x11u8; 32];
+        let noise_pk = [0x22u8; 32];
+        let client_auth = [0x33u8; 32];
+
+        let c1 = compute_bundle_commitment(&pgp_fp, &noise_pk, &client_auth);
+        let c2 = compute_bundle_commitment(&pgp_fp, &noise_pk, &client_auth);
+        assert_eq!(c1, c2);
+
+        let client_auth_alt = [0x44u8; 32];
+        let c3 = compute_bundle_commitment(&pgp_fp, &noise_pk, &client_auth_alt);
+        assert_ne!(c1, c3);
+    }
+
+    #[test]
+    fn test_parse_rejects_unsupported_version() {
+        // Build payload with version 3
+        let raw = vec![3u8; 97];
+        let check = crc32(&raw);
+        let encoded = base32_encode(&raw);
+        let bad_id = format!("hermes:{encoded}-{check:08x}");
+        let err = parse_hermes_id(&bad_id).unwrap_err();
+        assert!(err.to_string().contains("Unsupported Hermes ID version: 3"));
     }
 
     #[test]
@@ -211,5 +428,6 @@ mod tests {
         let parsed = parse_hermes_id(onion).expect("Parsing bare onion failed");
         assert_eq!(parsed.onion, onion);
         assert!(parsed.pub_key_hex.is_none());
+        assert_eq!(parsed.version, HERMES_ID_VERSION);
     }
 }

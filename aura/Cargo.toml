@@ -17,6 +17,8 @@ hex = "0.4.3"
 rand = "0.8.5"
 safelog = "0.10"
 serde = { version = "1.0.229", features = ["derive"] }
+sha3 = "0.10"
+snow = "0.9"
 tokio = { version = "1.53.2", features = ["full"] }
 tor-cell = "0.47.0"
 tor-config-path = "0.47.0"
@@ -52,3 +54,4 @@ opt-level = 2
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde_json = "1"
+
