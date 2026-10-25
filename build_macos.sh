@@ -19,7 +19,8 @@ if [[ "$OSTYPE" == "darwin"* ]]; then
         if [ -n "$OPENSSL_DIR" ] && [ -d "$OPENSSL_DIR" ]; then
             export OPENSSL_ROOT_DIR="$OPENSSL_DIR"
             export PKG_CONFIG_PATH="$OPENSSL_DIR/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-            echo "[+] Configured OpenSSL: $OPENSSL_ROOT_DIR"
+            export OPENSSL_STATIC=1
+            echo "[+] Configured Static OpenSSL: $OPENSSL_ROOT_DIR"
         fi
     fi
 fi
