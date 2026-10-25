@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, anyhow, bail};
 use arti_client::config::pt::TransportConfigBuilder;
 use arti_client::config::{BridgeConfigBuilder, CfgPath, PtTransportName, Reconfigure};
-use arti_client::{TorClient, TorClientConfig};
+use arti_client::{IsolationToken, StreamPrefs, TorClient, TorClientConfig};
 use futures::StreamExt;
 use rand::RngCore;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -20,27 +21,50 @@ use tor_rtcompat::PreferredRuntime;
 /// Magic identifier for padded Hermes wire frames ("HPAD").
 pub const PADDING_MAGIC: [u8; 4] = *b"HPAD";
 
-/// Calculate the discrete padded wire size for a given payload size to defeat traffic analysis.
-/// Pads to standard discrete power-of-two/bucket sizes: 1 KiB, 4 KiB, 16 KiB, 64 KiB, 256 KiB, 1 MiB, etc.
-pub fn calculate_padded_size(payload_len: usize) -> usize {
-    const KIB: usize = 1024;
-    if payload_len <= 1 * KIB {
-        1 * KIB
-    } else if payload_len <= 4 * KIB {
-        4 * KIB
-    } else if payload_len <= 16 * KIB {
-        16 * KIB
-    } else if payload_len <= 64 * KIB {
-        64 * KIB
-    } else if payload_len <= 256 * KIB {
-        256 * KIB
-    } else if payload_len <= 1024 * KIB {
-        1024 * KIB
+/// Physical data capacity in a single 514-byte Tor relay cell:
+/// 514B link cell - 5B link header - 11B relay header = exactly 498 bytes of usable data.
+pub const TOR_CELL_DATA_CAPACITY: usize = 498;
+
+/// Computes discrete Tor relay cell-aligned quantized size.
+/// Quantizes to exact multiples of the Tor physical relay cell capacity (498 bytes):
+/// 1 cell (498 B), 2 cells (996 B), 4 cells (1,992 B), 8 cells (3,984 B),
+/// 16 cells (7,968 B), 32 cells (15,936 B), 64 cells (31,872 B),
+/// 128 cells (63,744 B), 256 cells (127,488 B), 512 cells (254,976 B).
+/// Eliminates half-filled partial cells and blinds Deep Packet Inspection (DPI) burst analysis.
+pub fn calculate_tor_cell_aligned_size(payload_len: usize) -> usize {
+    const C: usize = TOR_CELL_DATA_CAPACITY;
+    if payload_len <= 1 * C {
+        1 * C
+    } else if payload_len <= 2 * C {
+        2 * C
+    } else if payload_len <= 4 * C {
+        4 * C
+    } else if payload_len <= 8 * C {
+        8 * C
+    } else if payload_len <= 16 * C {
+        16 * C
+    } else if payload_len <= 32 * C {
+        32 * C
+    } else if payload_len <= 64 * C {
+        64 * C
+    } else if payload_len <= 128 * C {
+        128 * C
+    } else if payload_len <= 256 * C {
+        256 * C
+    } else if payload_len <= 512 * C {
+        512 * C
     } else {
-        // Round up to next 512 KiB bucket
-        let bucket = 512 * KIB;
+        // Round up to next 512-cell (254,976 B) bucket
+        let bucket = 512 * C;
         ((payload_len + bucket - 1) / bucket) * bucket
     }
+}
+
+/// Calculate the discrete padded wire size for a given payload size to defeat traffic analysis.
+/// Quantizes to exact physical Tor relay cell capacity boundaries (multiples of 498 bytes)
+/// guaranteeing zero fractional Tor wire cells.
+pub fn calculate_padded_size(payload_len: usize) -> usize {
+    calculate_tor_cell_aligned_size(payload_len)
 }
 
 /// Introduces micro-jitter delay (30ms - 120ms) to decorrelate packet dispatch timing from human typing.
@@ -603,8 +627,51 @@ pub struct TorStatus {
     pub bytes_recv: u64,
 }
 
+/// Cryptographic per-contact circuit isolation manager for Arti.
+/// Maps each contact's onion address to a unique `IsolationToken` and provides `StreamPrefs`
+/// preventing cross-contact circuit correlation or Sybil collusion attacks across the Tor mesh.
+pub struct ContactIsolationManager {
+    tokens: Mutex<HashMap<String, IsolationToken>>,
+}
+
+impl ContactIsolationManager {
+    pub fn new() -> Self {
+        Self {
+            tokens: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Retrieves or generates a unique `IsolationToken` for the specified contact onion address.
+    pub fn token_for_contact(&self, onion_address: &str) -> IsolationToken {
+        let normalized = onion_address.trim().to_lowercase();
+        let mut map = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        *map.entry(normalized).or_insert_with(IsolationToken::new)
+    }
+
+    /// Constructs isolated `StreamPrefs` bound to the contact's isolation token.
+    pub fn stream_prefs_for_contact(&self, onion_address: &str) -> StreamPrefs {
+        let token = self.token_for_contact(onion_address);
+        let mut prefs = StreamPrefs::default();
+        prefs.set_isolation(token);
+        prefs
+    }
+
+    /// Number of isolated contact circuits actively tracked.
+    pub fn active_contact_count(&self) -> usize {
+        let map = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        map.len()
+    }
+}
+
+impl Default for ContactIsolationManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct TorMeshNode {
     pub client: Arc<TorClient<PreferredRuntime>>,
+    pub isolation_mgr: Arc<ContactIsolationManager>,
     dirs: NodeDirs,
     route: Mutex<Route>,
     bootstrapped: AtomicBool,
@@ -636,9 +703,11 @@ impl TorMeshNode {
         let bytes_sent = Arc::new(AtomicU64::new(0));
         let bytes_recv = Arc::new(AtomicU64::new(0));
         let stream_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STREAMS));
+        let isolation_mgr = Arc::new(ContactIsolationManager::new());
 
         Ok(Self {
             client,
+            isolation_mgr,
             dirs,
             route: Mutex::new(route),
             bootstrapped: AtomicBool::new(false),
@@ -1006,19 +1075,24 @@ impl TorMeshNode {
     }
 
     /// Open a stream to a peer's onion service, recording the round-trip time.
+    /// Enforces per-contact circuit isolation via `IsolationToken` and `StreamPrefs`.
     async fn open_peer_stream(&self, target_onion: &str) -> Result<arti_client::DataStream> {
         let target = normalize_onion(target_onion)?;
+        let stream_prefs = self.isolation_mgr.stream_prefs_for_contact(&target);
         let started = Instant::now();
-        let stream = tokio::time::timeout(PEER_CONNECT_TIMEOUT, self.client.connect((target.as_str(), PEER_PORT)))
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "Timed out after {}s reaching {target}. The peer may be offline, or its onion \
-                     service may still be publishing (this takes a minute or two after it starts).",
-                    PEER_CONNECT_TIMEOUT.as_secs()
-                )
-            })?
-            .with_context(|| format!("Could not reach {target} over Tor"))?;
+        let stream = tokio::time::timeout(
+            PEER_CONNECT_TIMEOUT,
+            self.client.connect_with_prefs((target.as_str(), PEER_PORT), &stream_prefs),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "Timed out after {}s reaching {target}. The peer may be offline, or its onion \
+                 service may still be publishing (this takes a minute or two after it starts).",
+                PEER_CONNECT_TIMEOUT.as_secs()
+            )
+        })?
+        .with_context(|| format!("Could not reach {target} over Tor"))?;
         let rtt = started.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
         self.last_rtt_ms.store(rtt, Ordering::Relaxed);
         Ok(stream)
@@ -1246,15 +1320,56 @@ mod tests {
 
     #[test]
     fn test_calculate_padded_size() {
-        assert_eq!(calculate_padded_size(10), 1024);
-        assert_eq!(calculate_padded_size(1024), 1024);
-        assert_eq!(calculate_padded_size(1025), 4096);
-        assert_eq!(calculate_padded_size(4096), 4096);
-        assert_eq!(calculate_padded_size(4097), 16384);
-        assert_eq!(calculate_padded_size(16384), 16384);
-        assert_eq!(calculate_padded_size(16385), 65536);
-        assert_eq!(calculate_padded_size(65536), 65536);
-        assert_eq!(calculate_padded_size(65537), 262144);
+        assert_eq!(calculate_padded_size(10), 498);
+        assert_eq!(calculate_padded_size(498), 498);
+        assert_eq!(calculate_padded_size(499), 996);
+        assert_eq!(calculate_padded_size(996), 996);
+        assert_eq!(calculate_padded_size(997), 1992);
+        assert_eq!(calculate_padded_size(1992), 1992);
+        assert_eq!(calculate_padded_size(1993), 3984);
+        assert_eq!(calculate_padded_size(3984), 3984);
+        assert_eq!(calculate_padded_size(3985), 7968);
+        assert_eq!(calculate_padded_size(63744), 63744);
+        assert_eq!(calculate_padded_size(63745), 127488);
+        assert_eq!(calculate_padded_size(127488), 127488);
+        assert_eq!(calculate_padded_size(127489), 254976);
+    }
+
+    #[test]
+    fn test_tor_cell_quantization_exact_multiples() {
+        // Test 512 discrete payload sizes from 1 byte to 256 KiB
+        for size in 1..=512 {
+            let payload_size = size * 500;
+            let padded = calculate_tor_cell_aligned_size(payload_size);
+            assert!(padded >= payload_size, "Padded size must accommodate payload");
+            assert_eq!(
+                padded % TOR_CELL_DATA_CAPACITY,
+                0,
+                "Padded size {padded} must be an exact multiple of 498 (0 partial Tor cells)"
+            );
+        }
+    }
+
+    #[test]
+    fn test_contact_stream_isolation() {
+        let mgr = ContactIsolationManager::new();
+        let contact_a = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdl026pfbbmvgn6vd3q5wdizyd.onion";
+        let contact_b = "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion";
+
+        let token_a1 = mgr.token_for_contact(contact_a);
+        let token_a2 = mgr.token_for_contact(contact_a);
+        let token_b = mgr.token_for_contact(contact_b);
+
+        // Same contact must reuse identical isolation token to preserve circuit cache
+        assert_eq!(token_a1, token_a2, "Identical contact must reuse the same IsolationToken");
+        // Different contacts must receive distinct isolation tokens
+        assert_ne!(token_a1, token_b, "Distinct contacts must have isolated circuits");
+        assert_eq!(mgr.active_contact_count(), 2);
+
+        let prefs_a = mgr.stream_prefs_for_contact(contact_a);
+        let prefs_b = mgr.stream_prefs_for_contact(contact_b);
+        drop(prefs_a);
+        drop(prefs_b);
     }
 
     #[tokio::test]

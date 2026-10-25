@@ -44,6 +44,91 @@ pub struct TransportFrame {
     pub wire_bytes: usize,
 }
 
+impl TransportFrame {
+    /// Returns true if this is a "Murmur" stochastic cover traffic frame (FRAME_TYPE_COVER = 0x01).
+    pub fn is_cover(&self) -> bool {
+        self.frame_type == FRAME_TYPE_COVER
+    }
+
+    /// Returns true if this is an authentic data message frame (FRAME_TYPE_DATA = 0x00).
+    pub fn is_data(&self) -> bool {
+        self.frame_type == FRAME_TYPE_DATA
+    }
+
+    /// Returns true if this is a keepalive ping (FRAME_TYPE_PING = 0x02).
+    pub fn is_ping(&self) -> bool {
+        self.frame_type == FRAME_TYPE_PING
+    }
+
+    /// Returns true if this is a keepalive pong response (FRAME_TYPE_PONG = 0x03).
+    pub fn is_pong(&self) -> bool {
+        self.frame_type == FRAME_TYPE_PONG
+    }
+
+    /// Returns true if this is a graceful stream termination frame (FRAME_TYPE_CLOSE = 0x04).
+    pub fn is_close(&self) -> bool {
+        self.frame_type == FRAME_TYPE_CLOSE
+    }
+}
+
+/// Stochastic cover traffic engine implementing a memoryless Poisson process
+/// to defeat Global Passive Adversary (GPA) end-to-end timing correlation attacks.
+/// Uses exponential inverse transform sampling: Delta_t = -ln(U) / lambda.
+#[derive(Clone, Debug)]
+pub struct MurmurCoverEngine {
+    mean_interval: Duration,
+}
+
+impl MurmurCoverEngine {
+    /// Default mean inter-arrival time between dummy cover frames (30 seconds).
+    pub const DEFAULT_MEAN_INTERVAL_SECS: u64 = 30;
+
+    /// Minimum bound for inter-frame delay (100 ms) to avoid saturating circuits.
+    pub const MIN_INTERVAL_MS: u64 = 100;
+
+    /// Maximum bound for inter-frame delay (180,000 ms = 3 minutes).
+    pub const MAX_INTERVAL_MS: u64 = 180_000;
+
+    pub fn new(mean_interval: Duration) -> Self {
+        Self { mean_interval }
+    }
+
+    /// Samples the next inter-arrival delay using exponential inverse transform sampling:
+    /// Delta_t = -ln(U) * mean_interval, where U ~ Uniform(0.0001, 1.0].
+    pub fn next_interval(&self) -> Duration {
+        use rand::Rng;
+        let mut rng = rand::thread_rng();
+        let u: f64 = rng.gen_range(0.0001..=1.0);
+        let mean_ms = self.mean_interval.as_millis() as f64;
+        let delta_ms = -u.ln() * mean_ms;
+        let clamped_ms = delta_ms.clamp(Self::MIN_INTERVAL_MS as f64, Self::MAX_INTERVAL_MS as f64) as u64;
+        Duration::from_millis(clamped_ms)
+    }
+
+    /// Deterministic inter-arrival sampling from an explicit uniform float U in (0, 1].
+    /// Used for benchmark verification and statistical audits.
+    pub fn sample_interval_from_u(mean_ms: f64, u: f64) -> Duration {
+        let safe_u = u.clamp(0.0001, 1.0);
+        let delta_ms = -safe_u.ln() * mean_ms;
+        let clamped_ms = delta_ms.clamp(Self::MIN_INTERVAL_MS as f64, Self::MAX_INTERVAL_MS as f64) as u64;
+        Duration::from_millis(clamped_ms)
+    }
+
+    /// Generates a dummy cover traffic payload filled with cryptographically secure random bytes.
+    pub fn generate_cover_payload(size_bytes: usize) -> Vec<u8> {
+        use rand::RngCore;
+        let mut buf = vec![0u8; size_bytes];
+        rand::rngs::OsRng.fill_bytes(&mut buf);
+        buf
+    }
+}
+
+impl Default for MurmurCoverEngine {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(Self::DEFAULT_MEAN_INTERVAL_SECS))
+    }
+}
+
 /// A 32-byte static Noise keypair for Curve25519 with automatic zeroization of private key material.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct NoiseStaticKeypair {
@@ -418,6 +503,19 @@ impl EstablishedSession {
         writer.flush().await?;
 
         Ok(13 + padded_size)
+    }
+
+    /// Writes an encrypted "Murmur" cover frame (FRAME_TYPE_COVER = 0x01) with cryptographically
+    /// secure random payload, bucket-padded to physical Tor relay cell boundaries (multiples of 498 bytes).
+    /// Blinds Deep Packet Inspection and breaks end-to-end timing correlation by establishing continuous
+    /// stochastic background entropy across the Tor stream.
+    pub async fn write_cover_frame<W: tokio::io::AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        cover_len: usize,
+    ) -> Result<usize> {
+        let dummy_payload = MurmurCoverEngine::generate_cover_payload(cover_len);
+        self.write_frame(writer, FRAME_TYPE_COVER, &dummy_payload).await
     }
 
     /// Reads and decrypts a padded frame from an async stream.
@@ -841,6 +939,98 @@ mod tests {
                 .await
                 .unwrap();
             assert!(eof.is_none());
+        };
+
+        tokio::join!(alice_task, bob_task);
+    }
+
+    #[test]
+    fn test_murmur_poisson_distribution() {
+        let engine = MurmurCoverEngine::new(Duration::from_secs(30));
+        assert_eq!(MurmurCoverEngine::DEFAULT_MEAN_INTERVAL_SECS, 30);
+
+        // Test deterministic exponential inverse transform sampling
+        // Delta_t = -ln(U) * mean
+        // For U = 1.0 -> -ln(1.0) = 0 -> clamped to MIN_INTERVAL_MS (100ms)
+        let t_min = MurmurCoverEngine::sample_interval_from_u(30_000.0, 1.0);
+        assert_eq!(t_min.as_millis(), 100);
+
+        // For U = 1/e ~ 0.3678794 -> -ln(1/e) = 1.0 -> exactly 30,000ms
+        let t_mean = MurmurCoverEngine::sample_interval_from_u(30_000.0, 1.0 / std::f64::consts::E);
+        assert_eq!(t_mean.as_millis(), 30_000);
+
+        // For very small U -> clamped to MAX_INTERVAL_MS (180,000ms = 3min)
+        let t_max = MurmurCoverEngine::sample_interval_from_u(30_000.0, 0.00001);
+        assert_eq!(t_max.as_millis(), 180_000);
+
+        // Statistical sample check (n = 1,000 draws from next_interval)
+        let mut total_ms = 0u64;
+        let n = 1000;
+        for _ in 0..n {
+            let iv = engine.next_interval();
+            assert!(iv.as_millis() >= 100);
+            assert!(iv.as_millis() <= 180_000);
+            total_ms += iv.as_millis() as u64;
+        }
+        let sample_mean_sec = (total_ms as f64) / (n as f64) / 1000.0;
+        // Poisson mean with clamping should reasonably fall within [22.0s, 38.0s]
+        assert!(
+            sample_mean_sec >= 22.0 && sample_mean_sec <= 38.0,
+            "Sample mean {sample_mean_sec}s should be centered near 30.0s"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_murmur_cover_frame_helpers_and_write() {
+        let (mut alice_stream, mut bob_stream) = tokio::io::duplex(64 * 1024);
+
+        let alice_noise = NoiseStaticKeypair::generate().unwrap();
+        let bob_noise = NoiseStaticKeypair::generate().unwrap();
+        let alice_pgp = create_identity("pass_a", "Alice", "ecc").unwrap();
+        let bob_pgp = create_identity("pass_b", "Bob", "ecc").unwrap();
+        let alice_fp = public_key_fingerprint(&alice_pgp.public_key).unwrap();
+        let bob_fp = public_key_fingerprint(&bob_pgp.public_key).unwrap();
+
+        let alice_task = async {
+            let (_bob_peer, mut session) = handshake_as_initiator(
+                &mut alice_stream,
+                &alice_noise,
+                &alice_pgp.private_key,
+                "pass_a",
+                &alice_fp,
+                &[bob_pgp.public_key.clone()],
+                Some(&bob_fp),
+            )
+            .await
+            .unwrap();
+
+            // Alice sends a Murmur cover frame with 120-byte payload
+            let written = session.write_cover_frame(&mut alice_stream, 120).await.unwrap();
+            assert!(written >= 13 + 498, "Cover frame must be aligned to Tor cell capacity");
+        };
+
+        let bob_task = async {
+            let (_peer, mut session) = handshake_as_responder(
+                &mut bob_stream,
+                &bob_noise,
+                &bob_pgp.private_key,
+                "pass_b",
+                &bob_fp,
+                &[alice_pgp.public_key.clone()],
+                Some(&alice_fp),
+            )
+            .await
+            .unwrap();
+
+            let frame = session
+                .read_frame(&mut bob_stream, Duration::from_secs(5))
+                .await
+                .unwrap()
+                .expect("Received cover frame");
+
+            assert!(frame.is_cover(), "Frame must be identified as Murmur cover frame");
+            assert!(!frame.is_data());
+            assert_eq!(frame.payload.len(), 120);
         };
 
         tokio::join!(alice_task, bob_task);
