@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# Ensure working directory is always the script directory
+cd "$(dirname "$0")"
+
 # Colors for output
 GREEN='\033[0;32m'
 RED='\033[0;31m'
