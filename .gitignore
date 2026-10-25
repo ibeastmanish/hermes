@@ -20,6 +20,7 @@ Thumbs.db
 *.md
 !/README.md
 !/task.md
+!/THREAT_MODEL.md
 !wiki/*.md
 !wiki/**/*.md
 # Toolchain & local cargo config

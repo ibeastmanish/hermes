@@ -860,8 +860,11 @@ impl TorMeshNode {
         }
 
         let nickname = "hermes".to_string().try_into()?;
-        let svc_config = OnionServiceConfigBuilder::default()
-            .nickname(nickname)
+        let mut builder = OnionServiceConfigBuilder::default();
+        builder.nickname(nickname);
+        #[cfg(feature = "hs-pow-full")]
+        builder.enable_pow(true);
+        let svc_config = builder
             .build()
             .map_err(|e| anyhow!("Onion service config failed: {e}"))?;
 
@@ -1054,6 +1057,8 @@ impl TorMeshNode {
 
         let mut svc_builder = OnionServiceConfigBuilder::default();
         svc_builder.nickname(nickname);
+        #[cfg(feature = "hs-pow-full")]
+        svc_builder.enable_pow(true);
 
         if let Some(auth_key_bytes) = client_auth_pubkey {
             let rd = svc_builder.restricted_discovery();
