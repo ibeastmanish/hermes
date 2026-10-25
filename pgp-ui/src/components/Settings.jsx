@@ -17,14 +17,14 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
   const [requestedBridges, setRequestedBridges] = useState(() => readPref(PREF_KEYS.requestedBridges, ''));
   const [requestStatus, setRequestStatus] = useState('');
   const [connectionAssist, setConnectionAssist] = useState(() => readPref(PREF_KEYS.connectionAssist, 'true') !== 'false');
-  const [screenProtection, setScreenProtection] = useState(() => readPref(PREF_KEYS.screenProtection, 'false') === 'true');
+  const [screenProtection, setScreenProtection] = useState(() => readPref(PREF_KEYS.screenProtection, 'true') !== 'false');
   const [dirty, setDirty] = useState(false);
   // Any connection setting change can be applied without restarting.
   const changed = (setter) => (value) => { setter(value); setDirty(true); };
 
   useEffect(() => {
-    // Synchronize window sharing type on load
-    invoke('set_screen_protection', { enabled: screenProtection }).catch(() => {});
+    // Synchronize window sharing type on load (enforce anti-screenshot blackout)
+    invoke('set_screen_protection', { enabled: true }).catch(() => {});
   }, []);
 
   const handleToggleScreenProtection = async (enabled) => {

@@ -957,12 +957,12 @@ pub fn run() {
                 }
                 if let Ok(ns_win) = window.ns_window() {
                     if !ns_win.is_null() {
-                        // NSWindowSharingReadOnly = 1 (allows screenshots). NSWindowSharingNone = 0 (blocks screenshots).
+                        // NSWindowSharingNone = 0 (prevents window contents from being captured by screenshots, screen recording, or screen share)
                         let sel = sel_registerName(b"setSharingType:\0".as_ptr() as *const _);
                         let msg_send: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, usize) =
                             std::mem::transmute(objc_msgSend as *const ());
-                        msg_send(ns_win, sel, 1);
-                        log::info!("Hermes Privacy Guard: NSWindowSharingReadOnly enabled (Screenshots allowed)");
+                        msg_send(ns_win, sel, 0);
+                        log::info!("Hermes Privacy Guard: NSWindowSharingNone enabled (Anti-Screenshot active)");
                     }
                 }
             }
