@@ -12,6 +12,7 @@ pub mod geoip;
 pub mod hermes_id;
 pub mod session;
 pub mod offline_queue;
+pub mod transfer;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicKey {

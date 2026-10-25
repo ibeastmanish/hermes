@@ -47,6 +47,7 @@ graph TD
 | **[Wire Protocol & Traffic Padding](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Wire-Protocol-&-Traffic-Padding.md)** | Specification of the `HPAD` binary wire framing, discrete bucket size quantization (1 KiB to 1 MiB), and rendezvous circuit semantics. |
 | **[Cryptographic Vault & Memory Guard](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Cryptographic-Vault-&-Memory-Guard.md)** | Technical specification of the Argon2id + XChaCha20-Poly1305 authenticated vault, `MaskedMemory` in-memory XOR obfuscation, and anti-forensics. |
 | **[Hermes ID Specification](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Hermes-ID-Specification.md)** | Binary and string format definition for `hermes:<base32>-<crc32>` unified address handles. |
+| **[CTP & Fountain Transfer Architecture](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Phase-P4-CTP-Fountain-Architecture.md)** | Specification of the Chunked Transfer Protocol (CTP), 64 KiB cell alignment, signed manifests, and multi-circuit fountain architecture. |
 
 ---
 
