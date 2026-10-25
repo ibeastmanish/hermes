@@ -722,10 +722,9 @@ function App() {
 
       {showIntro && (
         <WelcomeIntro
-          torOnline={torOnline}
-          tor={tor}
           onFinish={() => {
             setShowIntro(false);
+            setIsAppLocked(true);
             try { sessionStorage.setItem('hermes_intro_seen', 'true'); } catch {}
           }}
         />

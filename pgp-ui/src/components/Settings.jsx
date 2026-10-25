@@ -118,17 +118,17 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
           </span>
         </div>
 
-        {/* Cinematic Welcome Intro */}
+        {/* Minimal Welcome Intro */}
         <div style={{ marginBottom: '2rem' }}>
           <h3 style={{ fontSize: '1.1rem', marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
-            <Sparkles size={16} color="var(--accent)"/> Cinematic Welcome Intro
+            <Sparkles size={16} color="var(--accent)"/> Startup Intro
           </h3>
           <div style={{ ...boxStyle, display: 'flex', flexDirection: 'column', gap: '1rem' }}>
             <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '1rem' }}>
               <div>
-                <strong style={{ display: 'block', marginBottom: '0.25rem' }}>Show Intro Animation on Launch</strong>
+                <strong style={{ display: 'block', marginBottom: '0.25rem' }}>Show Hermes Text Fade on Launch</strong>
                 <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-                  Plays the cryptographic cipher scramble and Hermes emblem reveal when the application starts. Can be skipped anytime with a click or Esc key.
+                  Plays the minimal Hermes text fade on startup before directing to the master lock passcode screen.
                 </span>
               </div>
               <label style={{ display: 'flex', alignItems: 'center', cursor: 'pointer' }}>
@@ -146,7 +146,7 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
 
             <div style={{ borderTop: '1px solid var(--panel-border)', paddingTop: '0.9rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-                Want to preview or demonstrate the intro to judges?
+                Test the startup intro and lock transition:
               </span>
               <button
                 type="button"
@@ -162,7 +162,7 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
                   border: '1px solid var(--accent-line)'
                 }}
               >
-                <Play size={13} fill="currentColor" /> Replay Intro Animation
+                <Play size={13} fill="currentColor" /> Replay Intro Fade
               </button>
             </div>
           </div>

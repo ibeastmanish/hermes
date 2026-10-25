@@ -1,6 +1,6 @@
 /* ============================================================================
-   Hermes — Welcome Intro Cinematic Splash
-   Obsidian surfaces, verdigris emerald glow, and cryptographic motion
+   Hermes — Minimalist Text Fade Intro
+   Only the "Hermes" text gently fades in and out, then transitions to lock
    ========================================================================== */
 
 .hermes-intro-overlay {
@@ -10,373 +10,46 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  background-color: rgba(6, 9, 8, 0.94);
-  backdrop-filter: blur(28px) saturate(180%);
-  -webkit-backdrop-filter: blur(28px) saturate(180%);
-  overflow: hidden;
+  background-color: var(--bg-color, #0a0d0c);
   user-select: none;
   cursor: pointer;
   opacity: 1;
-  transform: scale(1);
-  transition: opacity 0.5s cubic-bezier(0.16, 1, 0.3, 1), transform 0.5s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: opacity 0.5s ease;
 }
 
 .hermes-intro-overlay[data-closing] {
   opacity: 0;
-  transform: scale(1.035);
   pointer-events: none;
 }
 
-/* Ambient Radial Glow */
-.hermes-intro-glow {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background: 
-    radial-gradient(circle at 50% 45%, rgba(20, 184, 144, 0.16) 0%, rgba(11, 122, 97, 0.08) 32%, transparent 70%),
-    radial-gradient(circle at 80% 20%, rgba(199, 154, 91, 0.06) 0%, transparent 45%),
-    radial-gradient(circle at 20% 80%, rgba(20, 184, 144, 0.05) 0%, transparent 40%);
-}
-
-/* Subtle Animated Grid Lines */
-.hermes-intro-grid {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background-image: 
-    linear-gradient(rgba(37, 48, 41, 0.3) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(37, 48, 41, 0.3) 1px, transparent 1px);
-  background-size: 48px 48px;
-  background-position: center center;
-  mask-image: radial-gradient(circle at 50% 50%, black 30%, transparent 80%);
-  -webkit-mask-image: radial-gradient(circle at 50% 50%, black 30%, transparent 80%);
-  opacity: 0.5;
-}
-
-/* Subtle Scanline */
-.hermes-intro-scanline {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background: linear-gradient(
-    to bottom,
-    transparent 0%,
-    rgba(56, 214, 172, 0.03) 50%,
-    transparent 100%
-  );
-  background-size: 100% 8px;
-  animation: introScanline 8s linear infinite;
-  opacity: 0.6;
-}
-
-@keyframes introScanline {
-  0% { transform: translateY(-100%); }
-  100% { transform: translateY(100%); }
-}
-
-/* Container */
-.hermes-intro-container {
-  position: relative;
-  z-index: 2;
-  max-width: 680px;
-  width: 90%;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  padding: 2.5rem;
-}
-
-/* Emblem Icon & Circuit Ring */
-.hermes-intro-emblem-wrap {
-  position: relative;
-  width: 110px;
-  height: 110px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  margin-bottom: 1.75rem;
-}
-
-.hermes-intro-circuit-outer {
-  position: absolute;
-  inset: -14px;
-  border-radius: 50%;
-  border: 1px dashed rgba(56, 214, 172, 0.35);
-  animation: introRotateClockwise 26s linear infinite;
-}
-
-.hermes-intro-circuit-inner {
-  position: absolute;
-  inset: -4px;
-  border-radius: 50%;
-  border: 1px dotted rgba(199, 154, 91, 0.4);
-  animation: introRotateCounter 18s linear infinite;
-}
-
-.hermes-intro-shield-halo {
-  position: absolute;
-  inset: 8px;
-  border-radius: 50%;
-  background: radial-gradient(circle, rgba(20, 184, 144, 0.28) 0%, transparent 70%);
-  filter: blur(8px);
-  animation: introPulseHalo 3s ease-in-out infinite alternate;
-}
-
-.hermes-intro-shield-box {
-  position: relative;
-  width: 76px;
-  height: 76px;
-  border-radius: 20px;
-  background: linear-gradient(135deg, rgba(25, 32, 30, 0.9) 0%, rgba(17, 22, 21, 0.95) 100%);
-  border: 1px solid rgba(56, 214, 172, 0.4);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  box-shadow: 
-    0 8px 32px rgba(0, 0, 0, 0.6),
-    0 0 24px rgba(20, 184, 144, 0.25),
-    inset 0 1px 1px rgba(255, 255, 255, 0.15);
-  animation: introFloat 4s ease-in-out infinite alternate;
-}
-
-@keyframes introRotateClockwise {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-}
-
-@keyframes introRotateCounter {
-  from { transform: rotate(360deg); }
-  to { transform: rotate(0deg); }
-}
-
-@keyframes introPulseHalo {
-  from { opacity: 0.5; transform: scale(0.92); }
-  to { opacity: 1; transform: scale(1.12); }
-}
-
-@keyframes introFloat {
-  from { transform: translateY(0px); }
-  to { transform: translateY(-4px); }
-}
-
-/* Badges */
-.hermes-intro-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-  padding: 0.35rem 0.9rem;
-  background: rgba(20, 184, 144, 0.08);
-  border: 1px solid rgba(56, 214, 172, 0.28);
-  border-radius: 20px;
-  color: var(--accent-ink, #38d6ac);
-  font-family: var(--font-mono, monospace);
-  font-size: 0.76rem;
-  font-weight: 500;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  margin-bottom: 1.1rem;
-  box-shadow: 0 0 16px rgba(20, 184, 144, 0.12);
-  animation: introFadeDown 0.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-}
-
-.hermes-intro-badge-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--accent-ink, #38d6ac);
-  box-shadow: 0 0 8px var(--accent-ink, #38d6ac);
-  animation: introBlink 1.4s ease-in-out infinite;
-}
-
-@keyframes introBlink {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.35; }
-}
-
-@keyframes introFadeDown {
-  from { opacity: 0; transform: translateY(-10px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
-/* Sub-heading "WELCOME TO" */
-.hermes-intro-subtitle {
-  font-family: var(--font-mono, monospace);
-  font-size: 0.88rem;
-  font-weight: 500;
-  letter-spacing: 0.38em;
-  text-transform: uppercase;
-  color: var(--text-secondary, #8ea199);
-  margin-bottom: 0.5rem;
-  opacity: 0;
-  animation: introFadeIn 0.8s ease forwards 0.25s;
-}
-
-/* Main Hero "HERMES" */
 .hermes-intro-title {
   font-family: var(--font-serif, "Iowan Old Style", Palatino, serif);
-  font-size: 3.6rem;
-  font-weight: 700;
-  letter-spacing: 0.16em;
-  line-height: 1.1;
-  margin-bottom: 1.25rem;
-  text-shadow: 0 0 35px rgba(56, 214, 172, 0.35);
-  background: linear-gradient(135deg, #ffffff 0%, #d8ece5 35%, var(--accent-ink, #38d6ac) 75%, var(--bronze, #c79a5b) 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 4.2rem;
-}
-
-@keyframes introFadeIn {
-  from { opacity: 0; transform: translateY(8px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
-/* Feature Pillars */
-.hermes-intro-pillars {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: 0.6rem;
-  margin-bottom: 2rem;
-  opacity: 0;
-  animation: introFadeIn 0.8s ease forwards 0.6s;
-}
-
-.hermes-intro-pillar-chip {
-  padding: 0.3rem 0.75rem;
-  background: rgba(25, 32, 30, 0.65);
-  border: 1px solid rgba(37, 48, 41, 0.8);
-  border-radius: 6px;
-  font-family: var(--font-mono, monospace);
-  font-size: 0.72rem;
-  color: var(--text-secondary, #8ea199);
-  letter-spacing: 0.08em;
-  transition: all 0.2s ease;
-}
-
-.hermes-intro-pillar-chip:hover {
-  border-color: rgba(56, 214, 172, 0.5);
+  font-size: 3.2rem;
+  font-weight: 500;
+  letter-spacing: 0.12em;
   color: var(--text-primary, #e8ece9);
-  background: rgba(25, 32, 30, 0.95);
+  margin: 0;
+  animation: hermesTextFade 1.6s ease-in-out forwards;
 }
 
-/* Realtime Telemetry Terminal Preview */
-.hermes-intro-terminal {
-  width: 100%;
-  max-width: 520px;
-  background: rgba(14, 19, 17, 0.85);
-  border: 1px solid rgba(37, 48, 41, 0.9);
-  border-radius: 10px;
-  padding: 0.9rem 1.1rem;
-  text-align: left;
-  font-family: var(--font-mono, monospace);
-  font-size: 0.76rem;
-  color: var(--text-faint, #5c6b63);
-  margin-bottom: 2rem;
-  box-shadow: inset 0 2px 8px rgba(0, 0, 0, 0.5);
-  opacity: 0;
-  animation: introFadeIn 0.8s ease forwards 0.8s;
-  display: flex;
-  flex-direction: column;
-  gap: 0.35rem;
+@keyframes hermesTextFade {
+  0% {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  30%, 70% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
 }
 
-.hermes-intro-terminal-line {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  line-height: 1.4;
-}
-
-.hermes-intro-terminal-line.active {
-  color: var(--accent-ink, #38d6ac);
-}
-
-.hermes-intro-terminal-line.ready {
-  color: var(--text-secondary, #8ea199);
-}
-
-.hermes-intro-terminal-status {
-  font-weight: 600;
-  color: var(--success, #2fb27f);
-}
-
-/* Progress Footer & Dismiss Prompt */
-.hermes-intro-footer {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 0.75rem;
-  width: 100%;
-  max-width: 360px;
-  opacity: 0;
-  animation: introFadeIn 0.8s ease forwards 1s;
-}
-
-.hermes-intro-progressbar {
-  width: 100%;
-  height: 3px;
-  background: rgba(37, 48, 41, 0.6);
-  border-radius: 3px;
-  overflow: hidden;
-  position: relative;
-}
-
-.hermes-intro-progressfill {
-  height: 100%;
-  background: linear-gradient(90deg, var(--accent, #0b7a61), var(--accent-ink, #38d6ac));
-  border-radius: 3px;
-  transition: width 0.05s linear;
-}
-
-.hermes-intro-dismiss-btn {
-  background: transparent;
-  border: 1px solid rgba(56, 214, 172, 0.25);
-  border-radius: 20px;
-  padding: 0.45rem 1.1rem;
-  color: var(--text-secondary, #8ea199);
-  font-family: var(--font-mono, monospace);
-  font-size: 0.75rem;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  cursor: pointer;
-  transition: all 0.2s ease;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.hermes-intro-dismiss-btn:hover {
-  background: rgba(20, 184, 144, 0.12);
-  border-color: var(--accent-ink, #38d6ac);
-  color: var(--text-primary, #ffffff);
-  transform: translateY(-1px);
-}
-
-/* Reduced Motion Override */
 @media (prefers-reduced-motion: reduce) {
-  .hermes-intro-overlay {
-    transition: opacity 0.2s ease;
-  }
-  .hermes-intro-circuit-outer,
-  .hermes-intro-circuit-inner,
-  .hermes-intro-scanline,
-  .hermes-intro-shield-halo,
-  .hermes-intro-shield-box {
-    animation: none !important;
-  }
-  .hermes-intro-subtitle,
-  .hermes-intro-title,
-  .hermes-intro-pillars,
-  .hermes-intro-terminal,
-  .hermes-intro-footer {
-    animation: none !important;
-    opacity: 1 !important;
+  .hermes-intro-title {
+    animation: none;
+    opacity: 1;
   }
 }
