@@ -629,7 +629,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       const durationSec = (stats.elapsed_ms / 1000).toFixed(1);
       const speedKb = (stats.bytes_per_sec / 1024).toFixed(0);
       const sizeMb = (stats.total_bytes / (1024 * 1024)).toFixed(2);
-      const filename = transferPath.split(/[/\]/).pop();
+      const filename = transferPath.replace(/\\/g, '/').split('/').pop() || 'file';
 
       setMessages(prev => [...prev, {
         id: Date.now() + Math.random(),

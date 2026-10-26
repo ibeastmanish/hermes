@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
-use aura::transfer::{send_file_over_tor, TransferMode, TransferProgress, TransferStats};
+use aura::transfer::{send_file_over_tor, TransferMode, TransferProgress};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
