@@ -618,8 +618,9 @@ impl<R: Runtime> GuardMgr<R> {
                 if running.n_accepted == 0 && hermes_may_retry_all_guards(now) =>
             {
                 info!("Every guard is marked down; marking them all retriable");
+                let params = inner.params.clone();
                 inner.guards.active_guards_mut().mark_all_guards_retriable();
-                inner.guards.active_guards_mut().select_primary_guards(&inner.params);
+                inner.guards.active_guards_mut().select_primary_guards(&params);
                 inner.select_guard_with_expand(&usage, now, wallclock)?
             }
             Err(e) => return Err(e),
