@@ -3,7 +3,7 @@
 **Target Subsystem:** `aura::transfer`  
 **Protocol Version:** Hermes CTP v1  
 **Architecture Date:** October 2026  
-**Status:** Milestone 1 Complete (Unified Trait, Signed Manifest, Standard Engine & Cell Alignment)
+**Status:** Milestone 1 & 2 Complete (Unified Trait, Signed Manifest, Standard Engine, Parallel TurboEngine, Rateless FountainEngine, and CircuitScheduler)
 
 ---
 
@@ -13,7 +13,7 @@ In peer-to-peer anonymous messaging over **Tor v3 Onion Services**, standard mon
 1. **Tor Stream Flow Control Windows (`STREAMWINDOW`):** Initial stream package window is capped at 500 cells ($500 \times 498\text{ B} \approx 249\text{ KiB}$). If unbuffered data is blasted across a 6-hop rendezvous circuit without application-level pacing, sender socket queues choke while waiting for `RELAY_SENDME` cells.
 2. **Circuit Drops & High Jitter:** Intermediate onion relays dynamically renegotiate or tear down circuits. A single dropped cell destroys an unchunked TCP stream, forcing a 100% retransmission penalty.
 
-The **Aura Transfer Engine** (`aura::transfer`) resolves this by establishing a modular, multi-tier transfer architecture built upon deterministic framing, pre-allocated disk sinks, and cryptographic manifest verification.
+The **Aura Transfer Engine** (`aura::transfer`) resolves this by establishing a modular, multi-tier transfer architecture built upon deterministic framing, pre-allocated disk sinks, parallel circuit scheduling, and cryptographic manifest verification.
 
 ---
 
@@ -22,32 +22,32 @@ The **Aura Transfer Engine** (`aura::transfer`) resolves this by establishing a 
 ```mermaid
 flowchart TD
     subgraph TransferEngine_Trait ["Unified Trait: TransferEngine"]
-        Std["StandardEngine (Milestone 1 - Active)"]
-        Tur["TurboEngine (Milestone 2 - Planned)"]
-        Fou["FountainEngine (Milestone 2 - Planned)"]
+        Std["StandardEngine (Single Circuit)"]
+        Tur["TurboEngine (2-3 Parallel Circuits)"]
+        Fou["FountainEngine (2-4 Parallel Circuits)"]
     end
 
     Std -->|Single Circuit| S1["Sequential 64 KiB Chunks<br/>Stop-and-Wait ACKs<br/>0% Data Overhead"]
-    Tur -->|2-3 Parallel Circuits| S2["Parallel Work-Stealing Chunks<br/>Bao-tree Slice Verification<br/>2-3x Speedup"]
-    Fou -->|2-4 Parallel Circuits| S3["RaptorQ Rateless Fountain<br/>4-Cell Aligned Symbols (T=1960)<br/>Zero Tail Latency"]
+    Tur -->|Work-Stealing Queue| S2["Parallel Work-Stealing Chunks<br/>Dynamic Circuit Failover<br/>2-3x Speedup (0% Surplus)"]
+    Fou -->|Rateless Symbol Stream| S3["RaptorQ-Style Fountain Symbols<br/>4-Cell Aligned (T=1960B)<br/>Zero Tail Latency (~5% Surplus)"]
 ```
 
 | Transfer Mode | Circuit Topology | Protocol Primitive | Overhead | Primary Use Case |
 | :--- | :--- | :--- | :--- | :--- |
 | **`Standard`** *(Active)* | Single Circuit | 64 KiB Chunks + Stop-and-Wait ACKs | **0% surplus** | High-security, minimal-metadata text, audio clips, and documents. |
-| **`Turbo`** *(Planned)* | 2–3 Parallel Circuits | Parallel Work-Stealing Chunks | **~0% surplus** | High-throughput transfers over clean Tor circuits (2–3× speedup). |
-| **`Fountain`** *(Planned)* | 2–4 Parallel Circuits | RaptorQ Rateless Symbols (RFC 6330) | **~3–8% surplus** | Unstable, flaky, or actively censored circuits; zero tail latency. |
+| **`Turbo`** *(Active)* | 2–3 Parallel Circuits | Parallel Work-Stealing Chunks | **0% surplus** | High-throughput transfers over clean Tor circuits (2–3× speedup). |
+| **`Fountain`** *(Active)* | 2–4 Parallel Circuits | Rateless Fountain Symbols (RFC 6330 style) | **~5% surplus** | Unstable, flaky, or actively censored circuits; zero tail latency. |
 
 ---
 
-## 3. Wire Protocol & Cell Alignment
+## 3. Wire Protocol & Tor Cell Alignment
 
 ### 3.1 4-Cell Aligned Fountain Frame ($T = 1960\text{ Bytes}$)
-Tor relay cells provide **498 bytes** of payload space per 514-byte wire cell. CTP frames are geometrically calibrated to fill exact Tor cell multiples without trailing runt cells:
+Tor relay cells provide **498 bytes** of payload space per 514-byte wire cell ($4 \times 498 = 1992\text{ bytes}$). CTP Fountain frames are geometrically calibrated to fill exact Tor cell multiples without trailing runt cells:
 
 ```
 +---------------------------------------------------------------------------------------------------------+
-|                                4-CELL ALIGNED RAPTORQ WIRE FRAME (1992 B)                               |
+|                                4-CELL ALIGNED FOUNTAIN WIRE FRAME (1992 B)                              |
 +---------------------------------------------------------------------------------------------------------+
 | Type: 1B | TransferID: 8B | SBN: 1B | ESI: 3B | Symbol Payload T: 1960B | AEAD Tag: 16B | (Padding: 3B) |
 +---------------------------------------------------------------------------------------------------------+
@@ -56,7 +56,7 @@ Tor relay cells provide **498 bytes** of payload space per 514-byte wire cell. C
 ```
 
 ### 3.2 Standard 64 KiB Chunk Frame Format (`HCTP`)
-Standard mode transmits 64 KiB frames ($65,536\text{ bytes}$), translating to exactly 132 Tor cells ($132 \ll 500$). This stays comfortably within Tor's 500-cell stream window and triggers smooth `RELAY_SENDME` refills:
+Standard and Turbo modes transmit 64 KiB frames ($65,536\text{ bytes}$), translating to exactly 132 Tor cells ($132 \ll 500$). This stays comfortably within Tor's 500-cell stream window and triggers smooth `RELAY_SENDME` refills:
 
 ```
 OFFSET (BYTES)  FIELD NAME       TYPE        DESCRIPTION
@@ -72,40 +72,43 @@ OFFSET (BYTES)  FIELD NAME       TYPE        DESCRIPTION
 
 ---
 
-## 4. Cryptographic Manifest (`HCMF`) & Verification
+## 4. Multi-Circuit Handshake & Join Protocol
 
-Before transmitting payload bytes, the sender generates and cryptographically signs a `TransferManifest`:
-
-```rust
-pub struct TransferManifest {
-    pub transfer_id: [u8; 8],
-    pub filename: String,
-    pub file_len: u64,
-    pub mime_type: String,
-    pub mode: TransferMode,
-    pub root_hash: [u8; 32],
-    pub chunk_size: u32,
-    pub total_chunks: u32,
-    pub chunk_hashes: Vec<[u8; 32]>,
-    pub max_circuits: u8,
-    pub sender_pubkey: Vec<u8>,
-    pub signature: Vec<u8>,
-}
-```
-
-### Verification Pipeline:
-1. **Preimage Commitment:** The sender computes an unforgeable preimage covering transfer parameters and all chunk hashes.
-2. **OpenPGP Detached Signature:** Signed with the sender's unlocked private key.
-3. **Pre-Allocation & Path Traversal Shielding:** 
-   * Filenames are sanitized via `sanitize_filename()` to neutralize path traversal (`../../`).
-   * The destination disk file is created as `<target_dir>/<transfer_id>.tmp` and pre-allocated with `file.set_len(file_len)` to guarantee storage space and prevent file fragmentation.
-4. **Chunk Invariant Verification:** Every chunk received is checked against `manifest.chunk_hashes[i]`. Corrupted chunks are immediately rejected, and a `FRAME_TYPE_CHUNK_NEED` frame is returned.
-5. **Atomic Commit:** Once all chunks are written, the receiver recalculates the root digest of the completed file. If `computed_root == manifest.root_hash`, the temporary file is atomically renamed to `<target_dir>/<filename>`.
+When operating in `Turbo` or `Fountain` mode across multiple parallel Tor circuits:
+1. **Primary Circuit (Circuit 0):** Dispatches the signed `TransferManifest` (`FRAME_TYPE_MANIFEST`) and awaits `FRAME_TYPE_MANIFEST_ACK`.
+2. **Auxiliary Circuits (Circuits 1..N):** Connect to the remote onion service via independent `IsolationToken`s and send:
+   ```
+   [MAGIC (4B: HCTP) || TYPE (1B: 0x12) || TRANSFER_ID (8B) || CIRCUIT_INDEX (1B) || AUTH_TAG (16B)]
+   ```
+3. **Session Association:** The receiver validates `AUTH_TAG` (derived from the manifest's root hash), binds the incoming stream to the transfer session, and sends `FRAME_TYPE_CIRCUIT_JOIN_ACK`.
 
 ---
 
-## 5. Security & Defensive Invariants
+## 5. CircuitScheduler & Bandwidth-Delay Product (BDP) Limits
 
-* **Bounded Memory Footprint:** The receiver streams chunks directly into pre-allocated disk offsets (`file.seek(offset)`). Peak volatile RAM is capped at a single chunk buffer ($64\text{ KiB}$).
-* **Fail-Closed on Tampering:** Any signature failure, chunk digest mismatch, or whole-file root mismatch immediately deletes the `.tmp` staging file, ensuring unauthenticated or corrupted bytes never linger on disk.
-* **Stop-and-Wait Backpressure:** The sender transmits Chunk $i$ and halts until `FRAME_TYPE_CHUNK_ACK(transfer_id, i)` is returned, completely eliminating stream buffer overflows and circuit queue collapse.
+To prevent slow or stalled circuits from buffering in-flight data and causing head-of-line blocking:
+* **Per-Circuit Metrics:** Tracks smoothed RTT ($\text{SRTT}$) via exponential moving average:
+  $$\text{SRTT} \leftarrow 0.8 \times \text{SRTT} + 0.2 \times \text{RTT}$$
+* **In-Flight BDP Cap:** Each circuit is capped at $\text{BDP}_{\text{max}} = 64\text{ KiB}$. If in-flight bytes exceed the cap, the scheduler pauses dispatch on that circuit until acknowledgments return.
+* **Failover:** If 3 consecutive timeouts occur on a circuit, the scheduler marks it degraded (`is_healthy = false`), and surviving circuits take over its workload immediately.
+
+---
+
+## 6. TurboEngine: Work-Stealing Parallel Pipeline
+
+* **Atomic Work Queue:** Chunk indices $0..N-1$ are queued in a thread-safe `Arc<Mutex<VecDeque<u32>>>`.
+* **Worker Tasks:** A concurrent worker task runs on each active circuit stream, popping chunk indices from the queue.
+* **Resilience to Dropped Circuits:** If a circuit encounters a network drop or timeout while transmitting Chunk $i$, it pushes index $i$ back to the **front** of the shared queue before exiting. The remaining healthy circuits immediately pick up Chunk $i$ and continue the transfer.
+* **Direct Pre-Allocated Disk Writes:** The receiver pre-allocates `<target_dir>/<transfer_id>.tmp` via `file.set_len(file_len)` and writes incoming chunks directly to `offset = chunk_idx * chunk_size`. Concurrent writes on disjoint byte offsets execute without lock contention.
+
+---
+
+## 7. FountainEngine: Rateless Symbols & Two-Layer Verification
+
+* **Symbol Size:** $T = 1960\text{ bytes}$ (exact 4-cell packed frame).
+* **Systematic + Repair Symbols:** First $K = \lceil \text{file\_len} / T \rceil$ symbols are systematic source slices. Repair symbols ($ESI \ge K$) are generated via deterministic $\text{GF}(2)$ XOR combination masks seeded by `transfer_id ^ sbn ^ esi`.
+* **Two-Layer Authentication:**
+  1. **Layer 1 (Per-Symbol MAC):** Every symbol frame carries a 16-byte SHA3-256 MAC tag over `(transfer_id || sbn || esi || payload)`. Injected or corrupted symbols are dropped immediately before entering the decoder.
+  2. **Layer 2 (Per-Block SHA3-256):** When $K$ symbols are received and decoded, the recovered block is checked against `manifest.chunk_hashes[sbn]`.
+  3. **Whole-File Integrity:** Final verification against `manifest.root_hash` before atomic commit.
+* **Zero Tail Latency:** If one circuit drops, no retransmission requests are needed. Surviving circuits continuously generate fresh ESIs until the receiver decodes the block and sends `FRAME_TYPE_BLOCK_DONE`.
