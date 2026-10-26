@@ -860,7 +860,7 @@ impl StandardEngine {
                     bytes_transferred: bytes_received,
                     total_bytes: manifest.file_len,
                     current_chunk: chunk_idx + 1,
-                    total_chunks,
+                    total_chunks: manifest.total_chunks,
                     mode: manifest.mode,
                     circuit_count: 1,
                     is_complete: received_chunks.len() == manifest.total_chunks as usize,
