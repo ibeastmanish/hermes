@@ -663,6 +663,263 @@ impl StandardEngine {
         root_hash.copy_from_slice(&whole_hasher.finalize());
         Ok((file_len, chunk_hashes, root_hash))
     }
+
+    /// Associated function executing sequential send without borrowing an engine instance.
+    pub async fn execute_send<S, P>(
+        chunk_size: usize,
+        stream: &mut S,
+        file_path: &Path,
+        transfer_id: [u8; 8],
+        signing_privkey: &PrivateKey,
+        passphrase: &str,
+        progress_callback: Option<P>,
+    ) -> Result<TransferStats>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+        P: Fn(TransferProgress) + Send + Sync + 'static,
+    {
+        let start_time = Instant::now();
+        let raw_name = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("transfer.bin");
+        let filename = sanitize_filename(raw_name);
+
+        let (file_len, chunk_hashes, root_hash) = Self::analyze_file(file_path, chunk_size).await?;
+        let total_chunks = chunk_hashes.len() as u32;
+
+        // 1. Build and sign Manifest
+        let mut manifest = TransferManifest {
+            transfer_id,
+            filename: filename.clone(),
+            file_len,
+            mime_type: "application/octet-stream".to_string(),
+            mode: TransferMode::Standard,
+            root_hash,
+            chunk_size: chunk_size as u32,
+            total_chunks,
+            chunk_hashes: chunk_hashes.clone(),
+            max_circuits: 1,
+            sender_pubkey: Vec::new(),
+            signature: Vec::new(),
+        };
+        manifest.sign(signing_privkey, passphrase)?;
+
+        // 2. Dispatch Manifest and await ACK
+        write_manifest_frame(stream, &manifest).await?;
+        let (ack_type, _) = read_ack_frame(stream, &transfer_id, CHUNK_IDLE_TIMEOUT).await?;
+        if ack_type != FRAME_TYPE_MANIFEST_ACK {
+            bail!("Receiver rejected transfer manifest with frame type 0x{:02x}", ack_type);
+        }
+
+        // 3. Sequential Chunk Streaming with Stop-and-Wait ACKs
+        let mut file = File::open(file_path).await?;
+        let mut buffer = vec![0u8; chunk_size];
+        let mut bytes_sent = 0u64;
+        let mut retransmitted_count = 0u32;
+
+        for chunk_idx in 0..total_chunks {
+            let n = file.read(&mut buffer).await?;
+            let slice = &buffer[..n];
+            let expected_digest = chunk_hashes[chunk_idx as usize];
+
+            let mut retries = 0;
+            let mut acked = false;
+
+            while retries < MAX_CHUNK_RETRIES && !acked {
+                write_chunk_frame(stream, &transfer_id, chunk_idx, total_chunks, &expected_digest, slice).await?;
+
+                match read_ack_frame(stream, &transfer_id, CHUNK_IDLE_TIMEOUT).await {
+                    Ok((FRAME_TYPE_CHUNK_ACK, idx)) if idx == chunk_idx => {
+                        acked = true;
+                    }
+                    Ok((FRAME_TYPE_TRANSFER_ABORT, _)) => {
+                        bail!("Transfer aborted by receiver during chunk {chunk_idx}");
+                    }
+                    _ => {
+                        retries += 1;
+                        retransmitted_count += 1;
+                    }
+                }
+            }
+
+            if !acked {
+                bail!("Chunk {chunk_idx} failed after {MAX_CHUNK_RETRIES} attempts");
+            }
+
+            bytes_sent += n as u64;
+
+            if let Some(ref cb) = progress_callback {
+                cb(TransferProgress {
+                    transfer_id,
+                    bytes_transferred: bytes_sent,
+                    total_bytes: file_len,
+                    current_chunk: chunk_idx + 1,
+                    total_chunks,
+                    mode: TransferMode::Standard,
+                    circuit_count: 1,
+                    is_complete: chunk_idx + 1 == total_chunks,
+                });
+            }
+        }
+
+        // 4. Send Transfer Done
+        write_ack_frame(stream, FRAME_TYPE_TRANSFER_DONE, &transfer_id, total_chunks).await?;
+
+        let elapsed = start_time.elapsed();
+        let bytes_per_sec = if elapsed.as_secs_f64() > 0.0 {
+            file_len as f64 / elapsed.as_secs_f64()
+        } else {
+            file_len as f64
+        };
+
+        Ok(TransferStats {
+            transfer_id,
+            total_bytes: file_len,
+            total_chunks,
+            chunks_sent: total_chunks,
+            chunks_retransmitted: retransmitted_count,
+            elapsed,
+            bytes_per_sec,
+            mode: TransferMode::Standard,
+        })
+    }
+
+    /// Associated function executing sequential receive without borrowing an engine instance.
+    pub async fn execute_recv<S, P>(
+        stream: &mut S,
+        target_dir: &Path,
+        expected_sender: Option<&PublicKey>,
+        progress_callback: Option<P>,
+    ) -> Result<(TransferManifest, PathBuf, TransferStats)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+        P: Fn(TransferProgress) + Send + Sync + 'static,
+    {
+        let start_time = Instant::now();
+
+        // 1. Read and verify Manifest
+        let manifest = read_manifest_frame(stream, CHUNK_IDLE_TIMEOUT).await?;
+        manifest.verify(expected_sender)?;
+
+        let transfer_id = manifest.transfer_id;
+        let sanitized_name = sanitize_filename(&manifest.filename);
+        let final_path = target_dir.join(&sanitized_name);
+        let tmp_path = target_dir.join(format!("{}.tmp", hex::encode(&transfer_id)));
+
+        // 2. Pre-allocate disk file
+        tokio::fs::create_dir_all(target_dir).await?;
+        let mut file = File::create(&tmp_path).await
+            .with_context(|| format!("Failed creating temporary transfer sink: {}", tmp_path.display()))?;
+        file.set_len(manifest.file_len).await
+            .with_context(|| format!("Failed pre-allocating {} bytes on disk", manifest.file_len))?;
+
+        // 3. Acknowledge Manifest
+        write_ack_frame(stream, FRAME_TYPE_MANIFEST_ACK, &transfer_id, 0).await?;
+
+        // 4. Receive chunks with Stop-and-Wait ACKs
+        let mut received_chunks = HashSet::new();
+        let mut bytes_received = 0u64;
+
+        while received_chunks.len() < manifest.total_chunks as usize {
+            let (chunk_idx, _total, digest, payload) = read_chunk_frame(stream, &transfer_id, CHUNK_IDLE_TIMEOUT).await?;
+
+            if chunk_idx as usize >= manifest.chunk_hashes.len() {
+                let _ = write_ack_frame(stream, FRAME_TYPE_TRANSFER_ABORT, &transfer_id, chunk_idx).await;
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                bail!("Chunk index {chunk_idx} out of manifest range");
+            }
+
+            // Verify chunk digest against manifest commitment
+            let expected_digest = manifest.chunk_hashes[chunk_idx as usize];
+            let mut actual_digest = [0u8; 32];
+            actual_digest.copy_from_slice(&Sha3_256::digest(&payload));
+
+            if !constant_time_eq(&actual_digest, &expected_digest) || !constant_time_eq(&digest, &expected_digest) {
+                // Tampered or corrupted chunk: do not write, re-request
+                let _ = write_ack_frame(stream, FRAME_TYPE_CHUNK_NEED, &transfer_id, chunk_idx).await;
+                continue;
+            }
+
+            // Write verified chunk directly to pre-allocated disk offset
+            let offset = chunk_idx as u64 * manifest.chunk_size as u64;
+            file.seek(SeekFrom::Start(offset)).await?;
+            file.write_all(&payload).await?;
+            file.flush().await?;
+
+            if received_chunks.insert(chunk_idx) {
+                bytes_received += payload.len() as u64;
+            }
+
+            // Send ACK to sender
+            write_ack_frame(stream, FRAME_TYPE_CHUNK_ACK, &transfer_id, chunk_idx).await?;
+
+            if let Some(ref cb) = progress_callback {
+                cb(TransferProgress {
+                    transfer_id,
+                    bytes_transferred: bytes_received,
+                    total_bytes: manifest.file_len,
+                    current_chunk: chunk_idx + 1,
+                    total_chunks,
+                    mode: manifest.mode,
+                    circuit_count: 1,
+                    is_complete: received_chunks.len() == manifest.total_chunks as usize,
+                });
+            }
+        }
+
+        // 5. Await Final TRANSFER_DONE frame
+        let (done_type, _) = read_ack_frame(stream, &transfer_id, CHUNK_IDLE_TIMEOUT).await?;
+        if done_type != FRAME_TYPE_TRANSFER_DONE {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            bail!("Expected TRANSFER_DONE (0x30), received 0x{:02x}", done_type);
+        }
+
+        // 6. Final Whole-File Integrity Verification
+        drop(file);
+        let mut check_file = File::open(&tmp_path).await?;
+        let mut whole_hasher = Sha3_256::new();
+        let mut check_buf = vec![0u8; manifest.chunk_size as usize];
+
+        loop {
+            let n = check_file.read(&mut check_buf).await?;
+            if n == 0 {
+                break;
+            }
+            whole_hasher.update(&check_buf[..n]);
+        }
+        let mut computed_root = [0u8; 32];
+        computed_root.copy_from_slice(&whole_hasher.finalize());
+
+        if !constant_time_eq(&computed_root, &manifest.root_hash) {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            bail!("Whole-file integrity verification failed! Manifest root mismatch.");
+        }
+
+        // 7. Atomic Commit: Rename .tmp to final path
+        tokio::fs::rename(&tmp_path, &final_path).await
+            .with_context(|| format!("Failed committing {} to {}", tmp_path.display(), final_path.display()))?;
+
+        let elapsed = start_time.elapsed();
+        let bytes_per_sec = if elapsed.as_secs_f64() > 0.0 {
+            manifest.file_len as f64 / elapsed.as_secs_f64()
+        } else {
+            manifest.file_len as f64
+        };
+
+        let stats = TransferStats {
+            transfer_id,
+            total_bytes: manifest.file_len,
+            total_chunks: manifest.total_chunks,
+            chunks_sent: manifest.total_chunks,
+            chunks_retransmitted: 0,
+            elapsed,
+            bytes_per_sec,
+            mode: manifest.mode,
+        };
+
+        Ok((manifest, final_path, stats))
+    }
 }
 
 impl TransferEngine for StandardEngine {
@@ -683,112 +940,9 @@ impl TransferEngine for StandardEngine {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'a,
         P: Fn(TransferProgress) + Send + Sync + 'static,
     {
+        let chunk_size = self.chunk_size;
         Box::pin(async move {
-            let start_time = Instant::now();
-            let raw_name = file_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("transfer.bin");
-            let filename = sanitize_filename(raw_name);
-
-            let (file_len, chunk_hashes, root_hash) = Self::analyze_file(file_path, self.chunk_size).await?;
-            let total_chunks = chunk_hashes.len() as u32;
-
-            // 1. Build and sign Manifest
-            let mut manifest = TransferManifest {
-                transfer_id,
-                filename: filename.clone(),
-                file_len,
-                mime_type: "application/octet-stream".to_string(),
-                mode: TransferMode::Standard,
-                root_hash,
-                chunk_size: self.chunk_size as u32,
-                total_chunks,
-                chunk_hashes: chunk_hashes.clone(),
-                max_circuits: 1,
-                sender_pubkey: Vec::new(),
-                signature: Vec::new(),
-            };
-            manifest.sign(signing_privkey, passphrase)?;
-
-            // 2. Dispatch Manifest and await ACK
-            write_manifest_frame(stream, &manifest).await?;
-            let (ack_type, _) = read_ack_frame(stream, &transfer_id, CHUNK_IDLE_TIMEOUT).await?;
-            if ack_type != FRAME_TYPE_MANIFEST_ACK {
-                bail!("Receiver rejected transfer manifest with frame type 0x{:02x}", ack_type);
-            }
-
-            // 3. Sequential Chunk Streaming with Stop-and-Wait ACKs
-            let mut file = File::open(file_path).await?;
-            let mut buffer = vec![0u8; self.chunk_size];
-            let mut bytes_sent = 0u64;
-            let mut retransmitted_count = 0u32;
-
-            for chunk_idx in 0..total_chunks {
-                let n = file.read(&mut buffer).await?;
-                let slice = &buffer[..n];
-                let expected_digest = chunk_hashes[chunk_idx as usize];
-
-                let mut retries = 0;
-                let mut acked = false;
-
-                while retries < MAX_CHUNK_RETRIES && !acked {
-                    write_chunk_frame(stream, &transfer_id, chunk_idx, total_chunks, &expected_digest, slice).await?;
-
-                    match read_ack_frame(stream, &transfer_id, CHUNK_IDLE_TIMEOUT).await {
-                        Ok((FRAME_TYPE_CHUNK_ACK, idx)) if idx == chunk_idx => {
-                            acked = true;
-                        }
-                        Ok((FRAME_TYPE_TRANSFER_ABORT, _)) => {
-                            bail!("Transfer aborted by receiver during chunk {chunk_idx}");
-                        }
-                        _ => {
-                            retries += 1;
-                            retransmitted_count += 1;
-                        }
-                    }
-                }
-
-                if !acked {
-                    let _ = write_ack_frame(stream, FRAME_TYPE_TRANSFER_ABORT, &transfer_id, chunk_idx).await;
-                    bail!("Failed receiving ACK for chunk {chunk_idx} after {MAX_CHUNK_RETRIES} attempts");
-                }
-
-                bytes_sent += n as u64;
-                if let Some(ref cb) = progress_callback {
-                    cb(TransferProgress {
-                        transfer_id,
-                        bytes_transferred: bytes_sent,
-                        total_bytes: file_len,
-                        current_chunk: chunk_idx + 1,
-                        total_chunks,
-                        mode: TransferMode::Standard,
-                        circuit_count: 1,
-                        is_complete: chunk_idx + 1 == total_chunks,
-                    });
-                }
-            }
-
-            // 4. Send Transfer Done
-            write_ack_frame(stream, FRAME_TYPE_TRANSFER_DONE, &transfer_id, total_chunks).await?;
-
-            let elapsed = start_time.elapsed();
-            let bytes_per_sec = if elapsed.as_secs_f64() > 0.0 {
-                file_len as f64 / elapsed.as_secs_f64()
-            } else {
-                file_len as f64
-            };
-
-            Ok(TransferStats {
-                transfer_id,
-                total_bytes: file_len,
-                total_chunks,
-                chunks_sent: total_chunks,
-                chunks_retransmitted: retransmitted_count,
-                elapsed,
-                bytes_per_sec,
-                mode: TransferMode::Standard,
-            })
+            Self::execute_send(chunk_size, stream, file_path, transfer_id, signing_privkey, passphrase, progress_callback).await
         })
     }
 
@@ -804,129 +958,7 @@ impl TransferEngine for StandardEngine {
         P: Fn(TransferProgress) + Send + Sync + 'static,
     {
         Box::pin(async move {
-            let start_time = Instant::now();
-
-            // 1. Read and verify Manifest
-            let manifest = read_manifest_frame(stream, CHUNK_IDLE_TIMEOUT).await?;
-            manifest.verify(expected_sender)?;
-
-            let transfer_id = manifest.transfer_id;
-            let sanitized_name = sanitize_filename(&manifest.filename);
-            let final_path = target_dir.join(&sanitized_name);
-            let tmp_path = target_dir.join(format!("{}.tmp", hex::encode(&transfer_id)));
-
-            // 2. Pre-allocate disk file
-            tokio::fs::create_dir_all(target_dir).await?;
-            let mut file = File::create(&tmp_path).await
-                .with_context(|| format!("Failed creating temporary transfer sink: {}", tmp_path.display()))?;
-            file.set_len(manifest.file_len).await
-                .with_context(|| format!("Failed pre-allocating {} bytes on disk", manifest.file_len))?;
-
-            // 3. Acknowledge Manifest
-            write_ack_frame(stream, FRAME_TYPE_MANIFEST_ACK, &transfer_id, 0).await?;
-
-            // 4. Receive chunks with Stop-and-Wait ACKs
-            let mut received_chunks = HashSet::new();
-            let mut bytes_received = 0u64;
-
-            while received_chunks.len() < manifest.total_chunks as usize {
-                let (chunk_idx, _total, digest, payload) = read_chunk_frame(stream, &transfer_id, CHUNK_IDLE_TIMEOUT).await?;
-
-                if chunk_idx as usize >= manifest.chunk_hashes.len() {
-                    let _ = write_ack_frame(stream, FRAME_TYPE_TRANSFER_ABORT, &transfer_id, chunk_idx).await;
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                    bail!("Chunk index {chunk_idx} out of manifest range");
-                }
-
-                // Verify chunk digest against manifest commitment
-                let expected_digest = manifest.chunk_hashes[chunk_idx as usize];
-                let mut actual_digest = [0u8; 32];
-                actual_digest.copy_from_slice(&Sha3_256::digest(&payload));
-
-                if !constant_time_eq(&actual_digest, &expected_digest) || !constant_time_eq(&digest, &expected_digest) {
-                    // Tampered or corrupted chunk: do not write, re-request
-                    let _ = write_ack_frame(stream, FRAME_TYPE_CHUNK_NEED, &transfer_id, chunk_idx).await;
-                    continue;
-                }
-
-                // Write verified chunk directly to pre-allocated disk offset
-                let offset = chunk_idx as u64 * manifest.chunk_size as u64;
-                file.seek(SeekFrom::Start(offset)).await?;
-                file.write_all(&payload).await?;
-                file.flush().await?;
-
-                if received_chunks.insert(chunk_idx) {
-                    bytes_received += payload.len() as u64;
-                }
-
-                // Send ACK to sender
-                write_ack_frame(stream, FRAME_TYPE_CHUNK_ACK, &transfer_id, chunk_idx).await?;
-
-                if let Some(ref cb) = progress_callback {
-                    cb(TransferProgress {
-                        transfer_id,
-                        bytes_transferred: bytes_received,
-                        total_bytes: manifest.file_len,
-                        current_chunk: chunk_idx + 1,
-                        total_chunks: manifest.total_chunks,
-                        mode: manifest.mode,
-                        circuit_count: 1,
-                        is_complete: received_chunks.len() == manifest.total_chunks as usize,
-                    });
-                }
-            }
-
-            // 5. Await Final TRANSFER_DONE frame
-            let (done_type, _) = read_ack_frame(stream, &transfer_id, CHUNK_IDLE_TIMEOUT).await?;
-            if done_type != FRAME_TYPE_TRANSFER_DONE {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                bail!("Expected TRANSFER_DONE (0x30), received 0x{:02x}", done_type);
-            }
-
-            // 6. Final Whole-File Integrity Verification
-            drop(file);
-            let mut check_file = File::open(&tmp_path).await?;
-            let mut whole_hasher = Sha3_256::new();
-            let mut check_buf = vec![0u8; manifest.chunk_size as usize];
-
-            loop {
-                let n = check_file.read(&mut check_buf).await?;
-                if n == 0 {
-                    break;
-                }
-                whole_hasher.update(&check_buf[..n]);
-            }
-            let mut computed_root = [0u8; 32];
-            computed_root.copy_from_slice(&whole_hasher.finalize());
-
-            if !constant_time_eq(&computed_root, &manifest.root_hash) {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                bail!("Whole-file integrity verification failed! Manifest root mismatch.");
-            }
-
-            // 7. Atomic Commit: Rename .tmp to final path
-            tokio::fs::rename(&tmp_path, &final_path).await
-                .with_context(|| format!("Failed committing {} to {}", tmp_path.display(), final_path.display()))?;
-
-            let elapsed = start_time.elapsed();
-            let bytes_per_sec = if elapsed.as_secs_f64() > 0.0 {
-                manifest.file_len as f64 / elapsed.as_secs_f64()
-            } else {
-                manifest.file_len as f64
-            };
-
-            let stats = TransferStats {
-                transfer_id,
-                total_bytes: manifest.file_len,
-                total_chunks: manifest.total_chunks,
-                chunks_sent: manifest.total_chunks,
-                chunks_retransmitted: 0,
-                elapsed,
-                bytes_per_sec,
-                mode: manifest.mode,
-            };
-
-            Ok((manifest, final_path, stats))
+            Self::execute_recv(stream, target_dir, expected_sender, progress_callback).await
         })
     }
 }
@@ -977,9 +1009,10 @@ impl TransferEngine for TurboEngine {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'a,
         P: Fn(TransferProgress) + Send + Sync + 'static,
     {
-        // Single stream fallback uses standard sequential engine with Turbo mode tag
-        let standard = StandardEngine { chunk_size: self.chunk_size };
-        standard.send_file(stream, file_path, transfer_id, signing_privkey, passphrase, progress_callback)
+        let chunk_size = self.chunk_size;
+        Box::pin(async move {
+            StandardEngine::execute_send(chunk_size, stream, file_path, transfer_id, signing_privkey, passphrase, progress_callback).await
+        })
     }
 
     fn recv_file<'a, S, P>(
@@ -993,8 +1026,9 @@ impl TransferEngine for TurboEngine {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'a,
         P: Fn(TransferProgress) + Send + Sync + 'static,
     {
-        let standard = StandardEngine { chunk_size: self.chunk_size };
-        standard.recv_file(stream, target_dir, expected_sender, progress_callback)
+        Box::pin(async move {
+            StandardEngine::execute_recv(stream, target_dir, expected_sender, progress_callback).await
+        })
     }
 
     fn send_file_parallel<'a, S, P>(
@@ -1066,7 +1100,7 @@ impl TransferEngine for TurboEngine {
             let chunk_size = self.chunk_size;
 
             let mut worker_futs = Vec::new();
-            for (circuit_idx, stream) in streams.into_iter().enumerate() {
+            for (_circuit_idx, stream) in streams.into_iter().enumerate() {
                 let q = Arc::clone(&work_queue);
                 let hashes = Arc::clone(&chunk_hashes);
                 let p = Arc::clone(&progress_cb);
@@ -1230,9 +1264,9 @@ impl TransferEngine for FountainEngine {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'a,
         P: Fn(TransferProgress) + Send + Sync + 'static,
     {
-        // Single circuit executes standard stream with Fountain tag
-        let standard = StandardEngine { chunk_size: STANDARD_CHUNK_SIZE };
-        standard.send_file(stream, file_path, transfer_id, signing_privkey, passphrase, progress_callback)
+        Box::pin(async move {
+            StandardEngine::execute_send(STANDARD_CHUNK_SIZE, stream, file_path, transfer_id, signing_privkey, passphrase, progress_callback).await
+        })
     }
 
     fn recv_file<'a, S, P>(
@@ -1246,8 +1280,9 @@ impl TransferEngine for FountainEngine {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'a,
         P: Fn(TransferProgress) + Send + Sync + 'static,
     {
-        let standard = StandardEngine { chunk_size: STANDARD_CHUNK_SIZE };
-        standard.recv_file(stream, target_dir, expected_sender, progress_callback)
+        Box::pin(async move {
+            StandardEngine::execute_recv(stream, target_dir, expected_sender, progress_callback).await
+        })
     }
 
     fn send_file_parallel<'a, S, P>(
@@ -1396,12 +1431,29 @@ impl TransferEngine for FountainEngine {
     }
 }
 
+/// Unified enum wrapping any of the three transfer engines.
+pub enum AnyTransferEngine {
+    Standard(StandardEngine),
+    Turbo(TurboEngine),
+    Fountain(FountainEngine),
+}
+
+impl AnyTransferEngine {
+    pub fn mode(&self) -> TransferMode {
+        match self {
+            AnyTransferEngine::Standard(e) => e.mode(),
+            AnyTransferEngine::Turbo(e) => e.mode(),
+            AnyTransferEngine::Fountain(e) => e.mode(),
+        }
+    }
+}
+
 /// Factory function to retrieve the appropriate transfer engine.
-pub fn get_transfer_engine(mode: TransferMode) -> Box<dyn TransferEngine> {
+pub fn get_transfer_engine(mode: TransferMode) -> AnyTransferEngine {
     match mode {
-        TransferMode::Standard => Box::new(StandardEngine::new()),
-        TransferMode::Turbo => Box::new(TurboEngine::new(2)),
-        TransferMode::Fountain => Box::new(FountainEngine::new(3)),
+        TransferMode::Standard => AnyTransferEngine::Standard(StandardEngine::new()),
+        TransferMode::Turbo => AnyTransferEngine::Turbo(TurboEngine::new(2)),
+        TransferMode::Fountain => AnyTransferEngine::Fountain(FountainEngine::new(3)),
     }
 }
 /// High-level function to send a file to a peer over Tor using embedded Arti streams.
@@ -1445,7 +1497,7 @@ where
                 streams.push(s);
             }
             let engine = TurboEngine::new(num_circuits);
-            let mut stream_refs: Vec<&mut DataStream> = streams.iter_mut().collect();
+            let stream_refs: Vec<&mut DataStream> = streams.iter_mut().collect();
             engine
                 .send_file_parallel(
                     stream_refs,
@@ -1466,7 +1518,7 @@ where
                 streams.push(s);
             }
             let engine = FountainEngine::new(num_circuits);
-            let mut stream_refs: Vec<&mut DataStream> = streams.iter_mut().collect();
+            let stream_refs: Vec<&mut DataStream> = streams.iter_mut().collect();
             engine
                 .send_file_parallel(
                     stream_refs,

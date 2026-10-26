@@ -3,6 +3,10 @@ name = "aura"
 version = "0.1.2"
 edition = "2024"
 
+[features]
+default = ["hs-pow-full"]
+hs-pow-full = []
+
 [dependencies]
 anyhow = "1.0.103"
 argon2 = "0.6.0"
