@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Settings as SettingsIcon, Cpu, Key, Server, Palette, Check, Globe, RefreshCw } from 'lucide-react';
+import { Settings as SettingsIcon, Cpu, Key, Server, Palette, Check, Globe, RefreshCw, Zap, AlertTriangle } from 'lucide-react';
 import { THEMES } from '../themes';
 import { PREF_KEYS, readPref, writePref, builtinBridgeType } from '../prefs';
 
@@ -17,6 +17,9 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
   const [requestedBridges, setRequestedBridges] = useState(() => readPref(PREF_KEYS.requestedBridges, ''));
   const [requestStatus, setRequestStatus] = useState('');
   const [connectionAssist, setConnectionAssist] = useState(() => readPref(PREF_KEYS.connectionAssist, 'true') !== 'false');
+  const [transferMode, setTransferMode] = useState(() => readPref(PREF_KEYS.transferMode, 'standard'));
+  const [transferCircuits, setTransferCircuits] = useState(() => readPref(PREF_KEYS.transferCircuits, '2'));
+  const [downloadDir, setDownloadDir] = useState(() => readPref(PREF_KEYS.downloadDir, ''));
   const [dirty, setDirty] = useState(false);
   // Any connection setting change can be applied without restarting.
   const changed = (setter) => (value) => { setter(value); setDirty(true); };
@@ -29,7 +32,10 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
     writePref(PREF_KEYS.bridgeString, bridgeString);
     writePref(PREF_KEYS.requestedBridges, requestedBridges);
     writePref(PREF_KEYS.connectionAssist, connectionAssist);
-  }, [algo, useBridges, bridgeType, bridgeSource, bridgeString, requestedBridges, connectionAssist]);
+    writePref(PREF_KEYS.transferMode, transferMode);
+    writePref(PREF_KEYS.transferCircuits, transferCircuits);
+    writePref(PREF_KEYS.downloadDir, downloadDir);
+  }, [algo, useBridges, bridgeType, bridgeSource, bridgeString, requestedBridges, connectionAssist, transferMode, transferCircuits, downloadDir]);
 
   const handleRequestBridges = async () => {
     setRequestStatus('Contacting the Tor bridge service through a disguised connection (up to a minute)...');
@@ -165,6 +171,165 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
               <input type="text" value="AES-256 (OpenPGP, chosen by Sequoia)" disabled style={{ ...fieldStyle, opacity: 0.7 }} />
               <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
                 Messages and files use the OpenPGP standard, so the cipher is negotiated from the recipient's key.
+              </span>
+            </div>
+
+          </div>
+        </div>
+
+        {/* Peer-to-Peer File Transfer (CTP & Multi-Circuit Transfers) */}
+        <div style={{ marginBottom: '2rem' }}>
+          <h3 style={{ fontSize: '1.1rem', marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
+            <Zap size={16} color="var(--accent)"/> Peer-to-Peer File Transfer (CTP)
+          </h3>
+          <div style={{ ...boxStyle, display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+            
+            {/* Transfer Mode Selector */}
+            <div role="radiogroup" aria-label="Transfer Mode">
+              <label style={{ display: 'block', fontWeight: 600, marginBottom: '0.5rem', color: 'var(--text-primary)' }}>
+                Chunked Transfer Mode
+              </label>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.75rem' }}>
+                
+                {/* Standard */}
+                <div
+                  role="radio"
+                  aria-checked={transferMode === 'standard'}
+                  onClick={() => changed(setTransferMode)('standard')}
+                  style={{
+                    padding: '12px',
+                    borderRadius: '8px',
+                    cursor: 'pointer',
+                    background: transferMode === 'standard' ? 'var(--accent-wash)' : 'var(--surface-2)',
+                    border: `1px solid ${transferMode === 'standard' ? 'var(--accent)' : 'var(--panel-border)'}`,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                    <strong style={{ fontSize: '0.9rem' }}>Standard (1 Circuit)</strong>
+                    {transferMode === 'standard' && <Check size={14} color="var(--accent)" />}
+                  </div>
+                  <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', lineHeight: 1.4, display: 'block' }}>
+                    Sequential 64 KiB chunks with Stop-and-Wait ACKs. 0% data overhead; maximum stealth on a single Tor circuit.
+                  </span>
+                </div>
+
+                {/* Turbo */}
+                <div
+                  role="radio"
+                  aria-checked={transferMode === 'turbo'}
+                  onClick={() => changed(setTransferMode)('turbo')}
+                  style={{
+                    padding: '12px',
+                    borderRadius: '8px',
+                    cursor: 'pointer',
+                    background: transferMode === 'turbo' ? 'var(--accent-wash)' : 'var(--surface-2)',
+                    border: `1px solid ${transferMode === 'turbo' ? 'var(--accent)' : 'var(--panel-border)'}`,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                    <strong style={{ fontSize: '0.9rem' }}>Turbo (2–3 Circuits)</strong>
+                    {transferMode === 'turbo' && <Check size={14} color="var(--accent)" />}
+                  </div>
+                  <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', lineHeight: 1.4, display: 'block' }}>
+                    Work-stealing parallel chunks across isolated circuits. ~0% overhead; 2–3x throughput speedup.
+                  </span>
+                </div>
+
+                {/* Fountain */}
+                <div
+                  role="radio"
+                  aria-checked={transferMode === 'fountain'}
+                  onClick={() => changed(setTransferMode)('fountain')}
+                  style={{
+                    padding: '12px',
+                    borderRadius: '8px',
+                    cursor: 'pointer',
+                    background: transferMode === 'fountain' ? 'var(--accent-wash)' : 'var(--surface-2)',
+                    border: `1px solid ${transferMode === 'fountain' ? 'var(--accent)' : 'var(--panel-border)'}`,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                    <strong style={{ fontSize: '0.9rem' }}>Fountain (2–4 Circuits)</strong>
+                    {transferMode === 'fountain' && <Check size={14} color="var(--accent)" />}
+                  </div>
+                  <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', lineHeight: 1.4, display: 'block' }}>
+                    Rateless RaptorQ symbol stream with exact 4-cell Tor packing. Immune to tail-latency and stalled circuits.
+                  </span>
+                </div>
+
+              </div>
+            </div>
+
+            {/* Fountain Mode Overhead Warning Callout */}
+            {transferMode === 'fountain' && (
+              <div style={{ background: 'rgba(255, 170, 0, 0.08)', border: '1px solid rgba(255, 170, 0, 0.35)', borderRadius: '8px', padding: '12px 14px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#ffaa00', fontWeight: 600, fontSize: '0.85rem', marginBottom: '4px' }}>
+                  <AlertTriangle size={15} />
+                  <span>Fountain Mode Network Overhead Notice (~5% Surplus)</span>
+                </div>
+                <p style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', lineHeight: 1.45, margin: 0 }}>
+                  Fountain mode proactively transmits rateless repair symbols (~5% data surplus) to eliminate retransmission request round-trips over Tor. It requires slightly more total bandwidth, but guarantees that stalled or congested circuits never block overall transfer progress.
+                </p>
+              </div>
+            )}
+
+            {/* Parallel Circuits Selector */}
+            <div className="input-group">
+              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span>Parallel Circuit Allocation</span>
+                <span style={{ fontSize: '0.8rem', color: 'var(--accent)', fontWeight: 600 }}>
+                  {transferMode === 'standard' ? '1 Circuit (Fixed)' : `${transferCircuits} Circuits`}
+                </span>
+              </label>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+                {[1, 2, 3, 4].map(num => {
+                  const disabled = (transferMode === 'standard' && num !== 1) || (transferMode === 'turbo' && (num < 2 || num > 3));
+                  const selected = (transferMode === 'standard' ? 1 : parseInt(transferCircuits, 10)) === num;
+                  return (
+                    <button
+                      key={num}
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => changed(setTransferCircuits)(String(num))}
+                      style={{
+                        flex: 1,
+                        padding: '8px 12px',
+                        borderRadius: '6px',
+                        border: `1px solid ${selected ? 'var(--accent)' : 'var(--panel-border)'}`,
+                        background: selected ? 'var(--accent)' : 'var(--surface-2)',
+                        color: selected ? 'var(--on-accent)' : (disabled ? 'var(--text-disabled)' : 'var(--text-primary)'),
+                        cursor: disabled ? 'not-allowed' : 'pointer',
+                        fontSize: '0.85rem',
+                        fontWeight: 600,
+                        opacity: disabled ? 0.35 : 1,
+                      }}
+                    >
+                      {num} {num === 1 ? 'Circuit' : 'Circuits'}
+                    </button>
+                  );
+                })}
+              </div>
+              <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
+                {transferMode === 'standard'
+                  ? 'Standard mode operates strictly over 1 circuit for minimal circuit discovery footprint.'
+                  : transferMode === 'turbo'
+                    ? 'Turbo mode distributes chunks across 2 to 3 isolated Tor circuits via work-stealing queues.'
+                    : 'Fountain mode streams rateless RaptorQ symbols across 2 to 4 parallel circuits.'}
+              </span>
+            </div>
+
+            {/* Download Directory */}
+            <div className="input-group">
+              <label>Default Save Directory</label>
+              <input
+                type="text"
+                value={downloadDir}
+                onChange={e => changed(setDownloadDir)(e.target.value)}
+                placeholder="Downloads (default folder in user home directory)"
+                style={fieldStyle}
+              />
+              <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
+                Incoming files verified via SHA3-256 and signed manifests are saved directly to this path.
               </span>
             </div>
 

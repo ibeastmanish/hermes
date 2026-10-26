@@ -1,7 +1,8 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Globe, RefreshCw, Send, ShieldCheck, ShieldAlert, Check, Copy, Wifi, WifiOff, Link2, Key, Lock, BookUser, Share2, Ban, X, Flame, Timer } from 'lucide-react';
+import { Globe, RefreshCw, Send, ShieldCheck, ShieldAlert, Check, Copy, Wifi, WifiOff, Link2, Key, Lock, BookUser, Share2, Ban, X, Flame, Timer, Paperclip, Zap, UploadCloud, AlertTriangle, FileText } from 'lucide-react';
+import { getTransferMode, getTransferCircuits } from '../prefs';
 import './SecureChat.css';
 import { toHex, fromHex, textBytes } from '../hex';
 import PhoneBook from './PhoneBook';
@@ -44,6 +45,13 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
   const [disappearingTtl, setDisappearingTtl] = useState(0);
   const [showTtlMenu, setShowTtlMenu] = useState(false);
   const [vaporizingIds, setVaporizingIds] = useState(new Set());
+  const [showTransferModal, setShowTransferModal] = useState(false);
+  const [transferPath, setTransferPath] = useState('');
+  const [transferMode, setTransferMode] = useState(getTransferMode);
+  const [transferCircuits, setTransferCircuits] = useState(getTransferCircuits);
+  const [isTransferring, setIsTransferring] = useState(false);
+  const [activeTransfer, setActiveTransfer] = useState(null);
+  const [transferResult, setTransferResult] = useState(null);
 
   const torOnline = torPhase === 'online';
   const myId = onionAddress || (torPhase === 'error' ? 'Tor is not connected' : 'Connecting to Tor...');
@@ -69,6 +77,17 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
   useEffect(() => {
     let unlisten;
     let cancelled = false;
+    let unlistenProgress;
+    let unlistenComplete;
+    listen('transfer-progress', (event) => {
+      setActiveTransfer(event.payload);
+    }).then(fn => { unlistenProgress = fn; });
+
+    listen('transfer-complete', (event) => {
+      setActiveTransfer(null);
+      setTransferResult(event.payload);
+    }).then(fn => { unlistenComplete = fn; });
+
     listen('mesh-message-received', async (event) => {
       const { keys, passphrase, friendPubKey, friendId, showNotification, onionAddress } = latest.current;
       const rawBytes = event.payload; // encrypted bytes
@@ -276,6 +295,8 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
     return () => {
       cancelled = true;
       if (unlisten) unlisten();
+      if (unlistenProgress) unlistenProgress();
+      if (unlistenComplete) unlistenComplete();
     };
   }, []);
 
@@ -571,6 +592,60 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
     verified: true,
     ...fields,
   }]);
+
+  const handleSendFileTransfer = async (e) => {
+    if (e) e.preventDefault();
+    if (!transferPath.trim()) {
+      showNotification('Please enter a valid file path to send.', 'error');
+      return;
+    }
+    if (!friendId) {
+      showNotification('Please connect to or specify a peer onion address.', 'error');
+      return;
+    }
+    if (!keys?.priv) {
+      showNotification('No private key active to sign the transfer manifest.', 'error');
+      return;
+    }
+
+    setIsTransferring(true);
+    setTransferResult(null);
+    showNotification(`Initiating ${transferMode.toUpperCase()} transfer over ${transferCircuits} circuits...`, 'info');
+
+    try {
+      const stats = await invoke('send_file_transfer', {
+        filePath: transferPath.trim(),
+        targetOnion: friendId.trim(),
+        mode: transferMode,
+        circuits: parseInt(transferCircuits, 10),
+        passphrase,
+        privKeyBytes: fromHex(keys.priv),
+      });
+
+      setTransferResult(stats);
+      setIsTransferring(false);
+      setShowTransferModal(false);
+
+      const durationSec = (stats.elapsed_ms / 1000).toFixed(1);
+      const speedKb = (stats.bytes_per_sec / 1024).toFixed(0);
+      const sizeMb = (stats.total_bytes / (1024 * 1024)).toFixed(2);
+      const filename = transferPath.split(/[/\]/).pop();
+
+      setMessages(prev => [...prev, {
+        id: Date.now() + Math.random(),
+        text: `📁 File sent successfully: ${filename} (${sizeMb} MB via ${stats.mode} mode over ${stats.total_chunks} chunks in ${durationSec}s · ${speedKb} KB/s)`,
+        type: 'sent',
+        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        verified: true,
+      }]);
+
+      showNotification(`Transfer complete: ${filename} (${sizeMb} MB) in ${durationSec}s`, 'success');
+      setTransferPath('');
+    } catch (err) {
+      setIsTransferring(false);
+      showNotification(`File transfer failed: ${err}`, 'error');
+    }
+  };
 
   const handleSend = async (e) => {
     if (e) e.preventDefault();
@@ -871,6 +946,42 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
           </div>
         )}
 
+        {/* Active CTP Transfer Banner */}
+        {activeTransfer && !activeTransfer.is_complete && (
+          <div className="ctp-transfer-banner">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <Zap size={14} color="var(--accent)" className="zap-anim" />
+                <strong style={{ fontSize: '12px' }}>
+                  Transmitting via {activeTransfer.mode} Mode
+                </strong>
+                <span className="ctp-circuit-badge">
+                  ● {activeTransfer.circuit_count} {activeTransfer.circuit_count === 1 ? 'Circuit' : 'Circuits Active'}
+                </span>
+              </div>
+              <span style={{ fontSize: '12px', fontFamily: 'var(--font-mono)', fontWeight: 600, color: 'var(--accent)' }}>
+                {activeTransfer.percent.toFixed(1)}%
+              </span>
+            </div>
+
+            <div className="ctp-progress-track">
+              <div 
+                className="ctp-progress-bar-fill animated-stripes" 
+                style={{ width: `${Math.min(100, Math.max(0, activeTransfer.percent))}%` }} 
+              />
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: 'var(--text-secondary)', marginTop: '4px' }}>
+              <span>
+                {(activeTransfer.bytes_transferred / (1024 * 1024)).toFixed(2)} MB / {(activeTransfer.total_bytes / (1024 * 1024)).toFixed(2)} MB
+              </span>
+              <span>
+                Chunk {activeTransfer.current_chunk} of {activeTransfer.total_chunks}
+              </span>
+            </div>
+          </div>
+        )}
+
         <div className="message-area" style={{ flex: 1, overflowY: 'auto', padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '0.75rem', minHeight: '260px', maxHeight: '340px' }}>
           {messages.length === 0 ? (
             <div style={{ margin: 'auto', textAlign: 'center', color: 'var(--text-secondary)', fontSize: '13px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.5rem' }}>
@@ -930,10 +1041,30 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
           <div ref={messagesEndRef} />
         </div>
 
-        <form onSubmit={handleSend} style={{ display: 'flex', padding: '1rem', gap: '0.75rem', background: 'var(--inset-strong)', borderTop: '1px solid var(--panel-border)' }}>
+        <form onSubmit={handleSend} style={{ display: 'flex', padding: '1rem', gap: '0.75rem', background: 'var(--inset-strong)', borderTop: '1px solid var(--panel-border)', alignItems: 'center' }}>
+          <button
+            type="button"
+            onClick={() => setShowTransferModal(true)}
+            disabled={!conn || isTransferring}
+            title={conn ? "Send File via Chunked Transfer Protocol (CTP)" : "Connect to a peer to send files"}
+            style={{
+              background: 'transparent',
+              border: '1px solid var(--panel-border)',
+              borderRadius: '8px',
+              padding: '9px 12px',
+              color: conn ? 'var(--accent)' : 'var(--text-secondary)',
+              cursor: conn ? 'pointer' : 'not-allowed',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              transition: 'all 0.2s',
+            }}
+          >
+            <Paperclip size={18} />
+          </button>
           <input 
             type="text" 
-            placeholder={conn ? "Type message or paste image (Ctrl+V)..." : "Connect via Tor Onion Link to chat..."}
+            placeholder={conn ? "Type message, paste image (Ctrl+V), or attach file..." : "Connect via Tor Onion Link to chat..."}
             value={draft}
             onChange={e => setDraft(e.target.value)}
             onPaste={handlePaste}
@@ -960,6 +1091,176 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         }}
         showNotification={showNotification}
       />
+
+      {/* CTP File Transfer Modal */}
+      {showTransferModal && (
+        <div className="ctp-modal-overlay" onClick={() => !isTransferring && setShowTransferModal(false)}>
+          <div className="ctp-modal" onClick={e => e.stopPropagation()}>
+            <div className="ctp-modal-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600 }}>
+                <Zap size={16} color="var(--accent)" />
+                <span>Peer-to-Peer File Transfer (CTP)</span>
+              </div>
+              <button 
+                onClick={() => !isTransferring && setShowTransferModal(false)}
+                disabled={isTransferring}
+                style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: isTransferring ? 'not-allowed' : 'pointer', padding: '4px' }}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="ctp-modal-body">
+              {/* Destination */}
+              <div className="input-group">
+                <label style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)' }}>Target Peer (.onion)</label>
+                <input
+                  type="text"
+                  value={friendId}
+                  readOnly
+                  disabled
+                  style={{ background: 'var(--inset)', border: '1px solid var(--panel-border)', color: 'var(--text-primary)', padding: '8px 10px', borderRadius: '6px', fontSize: '12px', fontFamily: 'var(--font-mono)' }}
+                />
+              </div>
+
+              {/* File Path */}
+              <div className="input-group">
+                <label style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)' }}>File Path (Absolute or relative to Home)</label>
+                <input
+                  type="text"
+                  value={transferPath}
+                  onChange={e => setTransferPath(e.target.value)}
+                  placeholder="e.g. document.pdf or C:\Users\Secret\archive.tar.gz"
+                  disabled={isTransferring}
+                  style={{ background: 'var(--surface-2)', border: '1px solid var(--panel-border)', color: 'var(--text-primary)', padding: '9px 12px', borderRadius: '6px', fontSize: '13px' }}
+                />
+              </div>
+
+              {/* Transfer Mode Radio Selector */}
+              <div>
+                <label style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', display: 'block', marginBottom: '6px' }}>
+                  Transfer Protocol Mode
+                </label>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px' }}>
+                  {[
+                    { id: 'standard', name: 'Standard', desc: '1 Circuit · 0% Overhead' },
+                    { id: 'turbo', name: 'Turbo', desc: '2-3 Circuits · Parallel Chunks' },
+                    { id: 'fountain', name: 'Fountain', desc: '2-4 Circuits · Rateless Symbols' },
+                  ].map(m => {
+                    const sel = transferMode === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        disabled={isTransferring}
+                        onClick={() => {
+                          setTransferMode(m.id);
+                          if (m.id === 'standard') setTransferCircuits('1');
+                          else if (m.id === 'turbo' && (parseInt(transferCircuits, 10) < 2 || parseInt(transferCircuits, 10) > 3)) setTransferCircuits('2');
+                          else if (m.id === 'fountain' && parseInt(transferCircuits, 10) < 2) setTransferCircuits('3');
+                        }}
+                        style={{
+                          padding: '8px 10px',
+                          textAlign: 'left',
+                          background: sel ? 'var(--accent-wash)' : 'var(--inset)',
+                          border: `1px solid ${sel ? 'var(--accent)' : 'var(--panel-border)'}`,
+                          borderRadius: '6px',
+                          cursor: isTransferring ? 'not-allowed' : 'pointer',
+                        }}
+                      >
+                        <div style={{ fontWeight: 600, fontSize: '12px', color: 'var(--text-primary)' }}>{m.name}</div>
+                        <div style={{ fontSize: '10px', color: 'var(--text-secondary)' }}>{m.desc}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Fountain Mode Overhead Warning Callout */}
+              {transferMode === 'fountain' && (
+                <div style={{ background: 'rgba(255, 170, 0, 0.08)', border: '1px solid rgba(255, 170, 0, 0.35)', borderRadius: '6px', padding: '10px 12px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#ffaa00', fontWeight: 600, fontSize: '12px', marginBottom: '2px' }}>
+                    <AlertTriangle size={14} />
+                    <span>Fountain Mode Network Overhead (~5% Surplus)</span>
+                  </div>
+                  <p style={{ fontSize: '11px', color: 'var(--text-secondary)', lineHeight: 1.4, margin: 0 }}>
+                    Transmits proactive RaptorQ repair symbols. Consumes ~5% additional bandwidth, but provides instant recovery if any circuit drops and eliminates tail latency.
+                  </p>
+                </div>
+              )}
+
+              {/* Circuits Selector */}
+              <div>
+                <label style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', display: 'block', marginBottom: '6px' }}>
+                  Parallel Circuits: <strong style={{ color: 'var(--accent)' }}>{transferMode === 'standard' ? '1 (Fixed)' : `${transferCircuits} Circuits`}</strong>
+                </label>
+                <div style={{ display: 'flex', gap: '6px' }}>
+                  {[1, 2, 3, 4].map(num => {
+                    const disabled = isTransferring || (transferMode === 'standard' && num !== 1) || (transferMode === 'turbo' && (num < 2 || num > 3));
+                    const sel = (transferMode === 'standard' ? 1 : parseInt(transferCircuits, 10)) === num;
+                    return (
+                      <button
+                        key={num}
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => setTransferCircuits(String(num))}
+                        style={{
+                          flex: 1,
+                          padding: '6px',
+                          borderRadius: '4px',
+                          border: `1px solid ${sel ? 'var(--accent)' : 'var(--panel-border)'}`,
+                          background: sel ? 'var(--accent)' : 'var(--surface-2)',
+                          color: sel ? 'var(--on-accent)' : (disabled ? 'var(--text-disabled)' : 'var(--text-primary)'),
+                          cursor: disabled ? 'not-allowed' : 'pointer',
+                          fontSize: '11px',
+                          fontWeight: 600,
+                          opacity: disabled ? 0.3 : 1,
+                        }}
+                      >
+                        {num}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Live progress if transferring */}
+              {isTransferring && activeTransfer && (
+                <div style={{ background: 'var(--inset)', padding: '10px 12px', borderRadius: '6px', border: '1px solid var(--accent)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', marginBottom: '4px' }}>
+                    <span>Transferring...</span>
+                    <strong>{activeTransfer.percent.toFixed(1)}%</strong>
+                  </div>
+                  <div className="ctp-progress-track">
+                    <div className="ctp-progress-bar-fill animated-stripes" style={{ width: `${activeTransfer.percent}%` }} />
+                  </div>
+                </div>
+              )}
+
+              {/* Modal Actions */}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '8px' }}>
+                <button
+                  type="button"
+                  onClick={() => setShowTransferModal(false)}
+                  disabled={isTransferring}
+                  style={{ background: 'transparent', border: '1px solid var(--panel-border)', color: 'var(--text-secondary)', padding: '8px 14px', borderRadius: '6px', fontSize: '12px', cursor: isTransferring ? 'not-allowed' : 'pointer' }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSendFileTransfer}
+                  disabled={isTransferring || !transferPath.trim()}
+                  style={{ background: 'var(--accent)', color: 'var(--on-accent)', border: 'none', padding: '8px 18px', borderRadius: '6px', fontSize: '12px', fontWeight: 600, cursor: (isTransferring || !transferPath.trim()) ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}
+                >
+                  {isTransferring ? 'Transferring...' : <><UploadCloud size={15}/> Start Transfer</>}
+                </button>
+              </div>
+
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Blocked Peers Management Modal */}
       {showBlockedModal && (

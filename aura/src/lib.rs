@@ -14,6 +14,9 @@ pub mod session;
 pub mod offline_queue;
 pub mod transfer;
 
+pub use hex;
+pub use rand;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicKey {
     pub bytes: Vec<u8>,

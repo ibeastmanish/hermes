@@ -3,7 +3,7 @@
 **Target Subsystem:** `aura::transfer`  
 **Protocol Version:** Hermes CTP v1  
 **Architecture Date:** October 2026  
-**Status:** Milestone 1 & 2 Complete (Unified Trait, Signed Manifest, Standard Engine, Parallel TurboEngine, Rateless FountainEngine, and CircuitScheduler)
+**Status:** Milestones 1, 2 & 3 Complete (Unified Trait, Signed Manifest, Standard Engine, Parallel TurboEngine, Rateless FountainEngine, CircuitScheduler, Tauri IPC Layer, and Obsidian Horizon Frontend UI)
 
 ---
 
@@ -112,3 +112,37 @@ To prevent slow or stalled circuits from buffering in-flight data and causing he
   2. **Layer 2 (Per-Block SHA3-256):** When $K$ symbols are received and decoded, the recovered block is checked against `manifest.chunk_hashes[sbn]`.
   3. **Whole-File Integrity:** Final verification against `manifest.root_hash` before atomic commit.
 * **Zero Tail Latency:** If one circuit drops, no retransmission requests are needed. Surviving circuits continuously generate fresh ESIs until the receiver decodes the block and sends `FRAME_TYPE_BLOCK_DONE`.
+
+---
+
+## 8. Tauri IPC Command Layer (Milestone 3)
+
+The following Tauri IPC commands bridge the UI frontend to the `aura::transfer` subsystem:
+
+| Command | Signature | Description |
+| :--- | :--- | :--- |
+| `get_transfer_modes` | `() -> Vec<String>` | Returns available modes: `["STANDARD", "TURBO", "FOUNTAIN"]`. |
+| `get_transfer_progress` | `(transfer_id?: String) -> Vec<TransferProgressDto>` | Queries active transfer progress by ID or returns all in-flight transfers. |
+| `recv_file_transfer` | `(save_dir?: String) -> Result<String, String>` | Resolves, creates, and sets the sink directory for incoming peer files. |
+| `send_file_transfer` | `(filePath, targetOnion, mode, circuits, passphrase, privKeyBytes) -> Result<TransferStatsDto, String>` | Dispatches file transmission across 1 to 4 isolated Tor circuits. |
+
+---
+
+## 9. Frontend Integration & User Interface (Milestone 3)
+
+### 9.1 Preference Persistence (`prefs.js`)
+* `hermes_transfer_mode`: Default mode selection (`standard`, `turbo`, `fountain`).
+* `hermes_transfer_circuits`: Default circuit allocation (`1`, `2`, `3`, `4`).
+* `hermes_download_dir`: Custom download destination folder.
+
+### 9.2 Settings Panel (`Settings.jsx`)
+* **Dedicated CTP Section:** Radio cards for `Standard (1 Circuit)`, `Turbo (2–3 Circuits)`, and `Fountain (2–4 Circuits)`.
+* **Fountain Overhead Warning Callout:** Amber card detailing the ~5% data surplus for proactive rateless repair symbols and zero tail-latency guarantee.
+* **Parallel Circuit Selector:** Live buttons (1 to 4 circuits) adhering to mode constraints.
+* **Save Directory Configuration:** Input for default downloads folder.
+
+### 9.3 Chat Thread & Attachment Controls (`SecureChat.jsx`)
+* **Composer Paperclip Trigger:** Dedicated attachment button launching the glassmorphism CTP File Transfer Modal.
+* **Transfer Modal:** Allows selecting file path, dynamically choosing transfer mode, selecting circuit count, and reviewing live overhead details.
+* **Live Active Transfer Banner:** Emits real-time progress (`transfer-progress`), showing animated stripes, percentage, chunk index, transferred bytes, and active circuit count (`● 3 Circuits Active`).
+* **Chat Message Ingestion:** Completed transfers automatically generate an event pill and insert a confirmation message into the thread with duration, speed, and mode.

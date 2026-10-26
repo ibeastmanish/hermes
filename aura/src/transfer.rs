@@ -8,6 +8,7 @@ use sha3::{Digest, Sha3_256};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, SeekFrom};
 use tokio::sync::Mutex;
+use arti_client::DataStream;
 
 use crate::{constant_time_eq, sign_message, verify_message, PrivateKey, PublicKey};
 
@@ -1401,6 +1402,82 @@ pub fn get_transfer_engine(mode: TransferMode) -> Box<dyn TransferEngine> {
         TransferMode::Standard => Box::new(StandardEngine::new()),
         TransferMode::Turbo => Box::new(TurboEngine::new(2)),
         TransferMode::Fountain => Box::new(FountainEngine::new(3)),
+    }
+}
+/// High-level function to send a file to a peer over Tor using embedded Arti streams.
+/// Automatically handles stream allocation, circuit isolation tokens, and engine dispatch.
+pub async fn send_file_over_tor<P>(
+    node: &crate::mesh_engine::TorMeshNode,
+    target_onion: &str,
+    file_path: &Path,
+    mode: TransferMode,
+    circuits: usize,
+    signing_privkey: &PrivateKey,
+    passphrase: &str,
+    progress_callback: Option<P>,
+) -> Result<TransferStats>
+where
+    P: Fn(TransferProgress) + Send + Sync + 'static,
+{
+    let transfer_id: [u8; 8] = rand::random();
+    match mode {
+        TransferMode::Standard => {
+            let token = node.get_or_create_isolation_token(&format!("{target_onion}#std_0"));
+            let mut stream = node.open_peer_stream_isolated(target_onion, Some(&token)).await?;
+            let engine = StandardEngine::new();
+            engine
+                .send_file(
+                    &mut stream,
+                    file_path,
+                    transfer_id,
+                    signing_privkey,
+                    passphrase,
+                    progress_callback,
+                )
+                .await
+        }
+        TransferMode::Turbo => {
+            let num_circuits = circuits.clamp(2, 3);
+            let mut streams = Vec::with_capacity(num_circuits);
+            for i in 0..num_circuits {
+                let token = node.get_or_create_isolation_token(&format!("{target_onion}#turbo_{i}"));
+                let s = node.open_peer_stream_isolated(target_onion, Some(&token)).await?;
+                streams.push(s);
+            }
+            let engine = TurboEngine::new(num_circuits);
+            let mut stream_refs: Vec<&mut DataStream> = streams.iter_mut().collect();
+            engine
+                .send_file_parallel(
+                    stream_refs,
+                    file_path,
+                    transfer_id,
+                    signing_privkey,
+                    passphrase,
+                    progress_callback,
+                )
+                .await
+        }
+        TransferMode::Fountain => {
+            let num_circuits = circuits.clamp(2, 4);
+            let mut streams = Vec::with_capacity(num_circuits);
+            for i in 0..num_circuits {
+                let token = node.get_or_create_isolation_token(&format!("{target_onion}#fountain_{i}"));
+                let s = node.open_peer_stream_isolated(target_onion, Some(&token)).await?;
+                streams.push(s);
+            }
+            let engine = FountainEngine::new(num_circuits);
+            let mut stream_refs: Vec<&mut DataStream> = streams.iter_mut().collect();
+            engine
+                .send_file_parallel(
+                    stream_refs,
+                    file_path,
+                    transfer_id,
+                    signing_privkey,
+                    passphrase,
+                    progress_callback,
+                )
+                .await
+        }
     }
 }
 

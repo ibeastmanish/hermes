@@ -1,4 +1,6 @@
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use aura::transfer::{send_file_over_tor, TransferMode, TransferProgress, TransferStats};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -139,6 +141,31 @@ async fn load_vault(passphrase: String, path: String, app: AppHandle) -> Result<
     .await
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TransferProgressDto {
+    pub transfer_id: String,
+    pub bytes_transferred: u64,
+    pub total_bytes: u64,
+    pub current_chunk: u32,
+    pub total_chunks: u32,
+    pub mode: String,
+    pub circuit_count: usize,
+    pub is_complete: bool,
+    pub percent: f64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TransferStatsDto {
+    pub transfer_id: String,
+    pub total_bytes: u64,
+    pub total_chunks: u32,
+    pub chunks_sent: u32,
+    pub chunks_retransmitted: u32,
+    pub elapsed_ms: u64,
+    pub bytes_per_sec: f64,
+    pub mode: String,
+}
+
 struct AppState {
     tor_node: Mutex<Option<Arc<TorMeshNode>>>,
     // Serializes start_tor_node so a second call never starts a second node.
@@ -146,7 +173,10 @@ struct AppState {
     // Bumped by every start_tor_node call; a call waiting on bootstrap stops once it is outdated,
     // so new settings (Apply & Reconnect) take effect at once.
     start_generation: AtomicU64,
+    active_transfers: Mutex<HashMap<String, TransferProgressDto>>,
+    download_dir: Mutex<Option<PathBuf>>,
 }
+
 
 /// With connection assist, when to give up on one way of connecting and try the next: never in
 /// the first 2 minutes; after that once Tor reports being stuck with nothing gained, or after 5
@@ -650,6 +680,126 @@ async fn fresh_start_tor(state: tauri::State<'_, AppState>, app: AppHandle) -> R
     start_tor_node(false, Vec::new(), None, Some(true), Some(true), state, app).await
 }
 
+#[tauri::command]
+fn get_transfer_modes() -> Vec<String> {
+    vec!["STANDARD".into(), "TURBO".into(), "FOUNTAIN".into()]
+}
+
+#[tauri::command]
+async fn get_transfer_progress(
+    transfer_id: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<TransferProgressDto>, String> {
+    let transfers = state.active_transfers.lock().await;
+    if let Some(id) = transfer_id {
+        Ok(transfers.get(&id).cloned().into_iter().collect())
+    } else {
+        Ok(transfers.values().cloned().collect())
+    }
+}
+
+#[tauri::command]
+async fn recv_file_transfer(
+    save_dir: Option<String>,
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let target = if let Some(dir) = save_dir.filter(|s| !s.trim().is_empty()) {
+        user_path(&dir, &app)?
+    } else {
+        let home = app.path().home_dir().map_err(|e| e.to_string())?;
+        home.join("Downloads")
+    };
+    tokio::fs::create_dir_all(&target)
+        .await
+        .map_err(|e| format!("Failed creating download directory: {e}"))?;
+    let mut dir_lock = state.download_dir.lock().await;
+    *dir_lock = Some(target.clone());
+    Ok(target.display().to_string())
+}
+
+#[tauri::command]
+async fn send_file_transfer(
+    file_path: String,
+    target_onion: String,
+    mode: String,
+    circuits: Option<u8>,
+    passphrase: String,
+    priv_key_bytes: Vec<u8>,
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<TransferStatsDto, String> {
+    let node = ready_node(&state).await?;
+    let resolved_path = user_path(&file_path, &app)?;
+    if !resolved_path.is_file() {
+        return Err(format!("File does not exist: {}", resolved_path.display()));
+    }
+
+    let privkey = aura::PrivateKey { bytes: priv_key_bytes };
+    let parsed_mode = match mode.to_uppercase().as_str() {
+        "TURBO" => TransferMode::Turbo,
+        "FOUNTAIN" => TransferMode::Fountain,
+        _ => TransferMode::Standard,
+    };
+
+    let circuit_count = match parsed_mode {
+        TransferMode::Standard => 1,
+        TransferMode::Turbo => circuits.unwrap_or(2).clamp(2, 3) as usize,
+        TransferMode::Fountain => circuits.unwrap_or(3).clamp(2, 4) as usize,
+    };
+
+    let app_handle = app.clone();
+
+    let progress_cb = move |p: TransferProgress| {
+        let tid_hex = p.transfer_id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let percent = if p.total_bytes > 0 {
+            (p.bytes_transferred as f64 / p.total_bytes as f64) * 100.0
+        } else {
+            100.0
+        };
+        let dto = TransferProgressDto {
+            transfer_id: tid_hex,
+            bytes_transferred: p.bytes_transferred,
+            total_bytes: p.total_bytes,
+            current_chunk: p.current_chunk,
+            total_chunks: p.total_chunks,
+            mode: p.mode.to_string(),
+            circuit_count: p.circuit_count,
+            is_complete: p.is_complete,
+            percent,
+        };
+        let _ = app_handle.emit("transfer-progress", &dto);
+    };
+
+    let stats = send_file_over_tor(
+        &node,
+        &target_onion,
+        &resolved_path,
+        parsed_mode,
+        circuit_count,
+        &privkey,
+        &passphrase,
+        Some(progress_cb),
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))?;
+
+    let tid_hex = stats.transfer_id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let dto = TransferStatsDto {
+        transfer_id: tid_hex,
+        total_bytes: stats.total_bytes,
+        total_chunks: stats.total_chunks,
+        chunks_sent: stats.chunks_sent,
+        chunks_retransmitted: stats.chunks_retransmitted,
+        elapsed_ms: stats.elapsed.as_millis() as u64,
+        bytes_per_sec: stats.bytes_per_sec,
+        mode: stats.mode.to_string(),
+    };
+
+    let _ = app.emit("transfer-complete", &dto);
+    Ok(dto)
+}
+
 const MOAT_DEFAULTS_URL: &str = "https://bridges.torproject.org/moat/circumvention/defaults";
 
 /// POST to Moat, through `proxy` if given.
@@ -785,6 +935,8 @@ pub fn run() {
         tor_node: Mutex::new(None),
         tor_start: Mutex::new(()),
         start_generation: AtomicU64::new(0),
+        active_transfers: Mutex::new(HashMap::new()),
+        download_dir: Mutex::new(None),
     })
     .invoke_handler(tauri::generate_handler![
       create_identity,
@@ -812,7 +964,11 @@ pub fn run() {
       get_lock_status,
       setup_master_lock,
       verify_master_lock,
-      fresh_start_tor
+      fresh_start_tor,
+      get_transfer_modes,
+      get_transfer_progress,
+      send_file_transfer,
+      recv_file_transfer
     ])
     .build(tauri::generate_context!())
     .expect("error while running tauri application")

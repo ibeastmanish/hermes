@@ -11,9 +11,14 @@ export const PREF_KEYS = {
   // 'true' | 'false': if a way of connecting can't reach Tor, try the next. A new key, so the
   // older "switch to Snowflake" setting (which did less) doesn't carry over.
   connectionAssist: 'hermes_connection_assist',
+  // Chunked Transfer Protocol (CTP) & Multi-Circuit transfer preferences
+  transferMode: 'hermes_transfer_mode',         // 'standard' | 'turbo' | 'fountain'
+  transferCircuits: 'hermes_transfer_circuits', // '1' | '2' | '3' | '4'
+  downloadDir: 'hermes_download_dir',           // custom save directory
 };
 
 export const BUILTIN_BRIDGE_TYPES = ['obfs4', 'snowflake'];
+export const TRANSFER_MODES = ['standard', 'turbo', 'fountain'];
 
 export function readPref(key, fallback) {
   try {
@@ -26,6 +31,16 @@ export function readPref(key, fallback) {
 
 export function writePref(key, value) {
   try { localStorage.setItem(key, String(value)); } catch { /* not persisted */ }
+}
+
+export function getTransferMode() {
+  const mode = readPref(PREF_KEYS.transferMode, 'standard').toLowerCase();
+  return TRANSFER_MODES.includes(mode) ? mode : 'standard';
+}
+
+export function getTransferCircuits() {
+  const circuits = parseInt(readPref(PREF_KEYS.transferCircuits, '2'), 10);
+  return (circuits >= 1 && circuits <= 4) ? circuits : 2;
 }
 
 export const splitBridgeLines = (text) =>
