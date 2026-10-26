@@ -490,6 +490,19 @@ async fn create_node(lines: &[String], data_dir: &Path, app: &AppHandle) -> Resu
         Ok(false) => {}
         Err(e) => tor_log(app, "WARN", format!("Could not carry over the old onion key, so the address will change: {e:#}")),
     }
+    let hss_hermes = arti_dir.join("state").join("hss").join("hermes");
+    if hss_hermes.is_dir() {
+        for name in &["iptpub.json", "ipts.json"] {
+            let p = hss_hermes.join(name);
+            if p.is_file() {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if bytes.is_empty() || bytes.iter().all(|&b| b == 0) {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
     let dirs = NodeDirs { pt_state: data_dir.join("pt_state"), arti: Some(arti_dir) };
     let node = Arc::new(TorMeshNode::new(lines, dirs).await.map_err(|e| format!("{e:#}"))?);
     if let Some(mut rx) = node.take_receiver() {

@@ -880,11 +880,35 @@ impl TorMeshNode {
             .build()
             .map_err(|e| anyhow!("Onion service config failed: {e}"))?;
 
-        let (onion_svc, mut rend_requests) = self
-            .client
-            .launch_onion_service(svc_config)
-            .map_err(|e| anyhow!("Onion service launch failed: {e}"))?
-            .ok_or_else(|| anyhow!("Onion service is disabled in the Tor config"))?;
+        let launch_res = self.client.launch_onion_service(svc_config.clone());
+        let (onion_svc, mut rend_requests) = match launch_res {
+            Ok(Some(pair)) => pair,
+            Ok(None) => bail!("Onion service is disabled in the Tor config"),
+            Err(e) => {
+                let err_msg = format!("{e:#}");
+                if err_msg.contains("corrupted data in persistent state")
+                    || err_msg.contains("KeystoreCorrupted")
+                    || err_msg.contains("reading on-disk state")
+                {
+                    // Auto-repair: purge stale/corrupted intro-point state cache in hss/hermes
+                    // Note: Keystore (identity key) is preserved!
+                    if let Some(arti) = &self.dirs.arti {
+                        let hss_dir = arti.join("state").join("hss").join("hermes");
+                        if hss_dir.is_dir() {
+                            let _ = std::fs::remove_file(hss_dir.join("iptpub.json"));
+                            let _ = std::fs::remove_file(hss_dir.join("ipts.json"));
+                            let _ = std::fs::remove_dir_all(hss_dir.join("iptreplay"));
+                        }
+                    }
+                    self.client
+                        .launch_onion_service(svc_config)
+                        .map_err(|retry_err| anyhow!("Onion service launch failed after cache repair: {retry_err:#}"))?
+                        .ok_or_else(|| anyhow!("Onion service is disabled in the Tor config"))?
+                } else {
+                    bail!("Onion service launch failed: {e:#}");
+                }
+            }
+        };
 
         let onion_id = onion_svc
             .onion_address()
