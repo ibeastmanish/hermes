@@ -164,12 +164,20 @@ pub fn bridge_transport(line: &str) -> Option<&str> {
 }
 
 /// Drop blank lines and the torrc-style `Bridge ` prefix that bridges.torproject.org shows.
+/// Prioritizes IPv4 bridge endpoints over IPv6 endpoints so systems without
+/// global IPv6 routes or CGNAT don't get stuck on unreachable IPv6 dummy addresses.
 pub fn clean_bridge_lines(lines: &[String]) -> Vec<String> {
-    lines
+    let mut cleaned: Vec<String> = lines
         .iter()
         .map(|l| l.trim().trim_start_matches("Bridge ").trim().to_string())
         .filter(|l| !l.is_empty())
-        .collect()
+        .collect();
+
+    cleaned.sort_by_key(|l| {
+        let is_ipv6 = l.split_whitespace().any(|part| part.starts_with('['));
+        if is_ipv6 { 1 } else { 0 }
+    });
+    cleaned
 }
 
 /// Normalise a peer address to a bare v3 onion hostname, or explain why it isn't one.
@@ -655,11 +663,15 @@ impl TorMeshNode {
                         return Err(BootstrapError::Cancelled);
                     }
                     if let Some(policy) = stall {
+                        // If no link could be established to any guard/bridge (0%) after 18s and Arti reports blocked,
+                        // this bridge or transport is unreachable; failover promptly instead of hanging for minutes.
+                        let initial_connect_failed = best < 0.05 && started.elapsed() >= Duration::from_secs(18) && status.blocked.is_some();
+
                         // Connecting to a bridge or relay is worth up to 15%; only directory
                         // progress beyond that shows the consensus is actually arriving.
                         let improved = best > start_frac.max(0.15) + 0.005;
                         let stuck = started.elapsed() >= policy.grace && status.blocked.is_some() && !improved;
-                        if stuck || last_progress.elapsed() >= policy.no_progress_for {
+                        if initial_connect_failed || stuck || last_progress.elapsed() >= policy.no_progress_for {
                             return Err(BootstrapError::Stalled(status.blocked.unwrap_or(status.summary)));
                         }
                     }

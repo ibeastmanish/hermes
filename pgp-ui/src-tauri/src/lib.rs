@@ -189,8 +189,8 @@ const CIRCUIT_CHECK_TIMEOUT: Duration = Duration::from_secs(40);
 const HEALTH_CHECK_EVERY: Duration = Duration::from_secs(120);
 
 const ASSIST_STALL: StallPolicy = StallPolicy {
-    grace: Duration::from_secs(120),
-    no_progress_for: Duration::from_secs(300),
+    grace: Duration::from_secs(35),
+    no_progress_for: Duration::from_secs(45),
 };
 
 /// One way of reaching Tor.
@@ -358,6 +358,7 @@ async fn start_tor_node_inner(
         }
         // Still connecting on one of these methods (e.g. the window reloaded): carry on with it.
         (Some(_), Some(lines)) if position(lines).is_some() => position(lines).unwrap(),
+        _ if next_method && methods.len() > 1 => 1,
         _ => 0,
     };
 
@@ -876,7 +877,10 @@ fn moat_lines(json: &serde_json::Value, transport: Option<&str>, source: Option<
             lines.push(line.to_string());
         }
     }
-    lines.sort();
+    lines.sort_by_key(|l| {
+        let is_ipv6 = l.split_whitespace().any(|part| part.starts_with('['));
+        if is_ipv6 { 1 } else { 0 }
+    });
     lines.dedup();
     lines
 }

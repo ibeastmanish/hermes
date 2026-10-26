@@ -49,7 +49,7 @@ export const splitBridgeLines = (text) =>
 // The built-in bridge type to use. Older versions offered meek, which Arti cannot use;
 // Snowflake is its closest replacement (also hard for a firewall to block).
 export const builtinBridgeType = () => {
-  const type = readPref(PREF_KEYS.bridgeType, 'obfs4');
+  const type = readPref(PREF_KEYS.bridgeType, 'snowflake');
   return BUILTIN_BRIDGE_TYPES.includes(type) ? type : 'snowflake';
 };
 
@@ -63,10 +63,14 @@ export function torStartOptions() {
   const source = readPref(PREF_KEYS.bridgeSource, 'builtin');
   if (source === 'provide') {
     options.bridgeLines = splitBridgeLines(readPref(PREF_KEYS.bridgeString, ''));
-    if (!options.bridgeLines.length) throw new Error('Bridges are on but no bridge lines were provided in Settings.');
+    if (!options.bridgeLines.length) {
+      options.builtin = builtinBridgeType();
+    }
   } else if (source === 'request') {
     options.bridgeLines = splitBridgeLines(readPref(PREF_KEYS.requestedBridges, ''));
-    if (!options.bridgeLines.length) throw new Error("Bridges are on but none were requested yet. Use 'Request a New Bridge' in Settings.");
+    if (!options.bridgeLines.length) {
+      options.builtin = builtinBridgeType();
+    }
   } else {
     options.builtin = builtinBridgeType();
   }
