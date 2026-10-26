@@ -505,6 +505,8 @@ impl Guard {
             self.retry_at = None;
             self.retry_schedule = None;
         }
+        // Hermes patch: when retrying all guards, also clear stale unlisted marks.
+        self.mark_listed();
     }
 
     /// Return true if this guard obeys all of the given restrictions.
@@ -596,6 +598,9 @@ impl Guard {
             Uncertain => {
                 // We can't tell if this is listed without more directory information.
                 self.dir_info_missing = true;
+                // Hermes patch: If this guard was previously marked unlisted when another transport
+                // was configured, clear unlisted_since now that it matches a configured bridge line.
+                self.mark_listed();
                 return;
             }
         };

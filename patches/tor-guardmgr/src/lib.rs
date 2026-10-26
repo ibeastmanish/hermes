@@ -619,6 +619,7 @@ impl<R: Runtime> GuardMgr<R> {
             {
                 info!("Every guard is marked down; marking them all retriable");
                 inner.guards.active_guards_mut().mark_all_guards_retriable();
+                inner.guards.active_guards_mut().select_primary_guards(&inner.params);
                 inner.select_guard_with_expand(&usage, now, wallclock)?
             }
             Err(e) => return Err(e),

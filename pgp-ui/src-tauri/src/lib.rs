@@ -503,6 +503,40 @@ async fn create_node(lines: &[String], data_dir: &Path, app: &AppHandle) -> Resu
             }
         }
     }
+    let guards_file = arti_dir.join("state").join("state").join("guards.json");
+    if guards_file.is_file() {
+        if let Ok(content) = std::fs::read_to_string(&guards_file) {
+            if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&content) {
+                let mut modified = false;
+                if let Some(bridges) = json.get_mut("bridges") {
+                    if let Some(guards) = bridges.get_mut("guards").and_then(|g| g.as_array_mut()) {
+                        let all_unlisted = !guards.is_empty() && guards.iter().all(|g| {
+                            g.get("unlisted_since").map_or(false, |u| !u.is_null())
+                        });
+                        if all_unlisted {
+                            guards.clear();
+                            if let Some(sample) = bridges.get_mut("sample").and_then(|s| s.as_array_mut()) {
+                                sample.clear();
+                            }
+                            if let Some(confirmed) = bridges.get_mut("confirmed").and_then(|c| c.as_array_mut()) {
+                                confirmed.clear();
+                            }
+                            if let Some(primary) = bridges.get_mut("primary").and_then(|p| p.as_array_mut()) {
+                                primary.clear();
+                            }
+                            modified = true;
+                        }
+                    }
+                }
+                if modified {
+                    if let Ok(updated) = serde_json::to_string_pretty(&json) {
+                        let _ = std::fs::write(&guards_file, updated);
+                        tor_log(app, "INFO", "Pruned stale unlisted bridge guards from persistent state");
+                    }
+                }
+            }
+        }
+    }
     let dirs = NodeDirs { pt_state: data_dir.join("pt_state"), arti: Some(arti_dir) };
     let node = Arc::new(TorMeshNode::new(lines, dirs).await.map_err(|e| format!("{e:#}"))?);
     if let Some(mut rx) = node.take_receiver() {
@@ -690,6 +724,12 @@ async fn fresh_start_tor(state: tauri::State<'_, AppState>, app: AppHandle) -> R
     {
         let mut node_lock = state.tor_node.lock().await;
         *node_lock = None;
+    }
+    if let Ok(data_dir) = app.path().app_local_data_dir() {
+        let guards_file = data_dir.join("arti").join("state").join("state").join("guards.json");
+        if guards_file.is_file() {
+            let _ = std::fs::remove_file(&guards_file);
+        }
     }
     start_tor_node(false, Vec::new(), None, Some(true), Some(true), state, app).await
 }
