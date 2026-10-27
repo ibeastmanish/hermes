@@ -39,6 +39,9 @@ pub const STANDARD_CHUNK_SIZE: usize = 65536;
 /// Header (13B) + Tag (16B) + Payload (1960B) + Padding (3B) = 1992 bytes (exact 4 Tor cells of 498B).
 pub const FOUNTAIN_SYMBOL_SIZE: usize = 1960;
 
+/// Maximum allowable single file transfer length (10 GiB) to prevent disk exhaustion attacks.
+pub const MAX_TRANSFER_FILE_LEN: u64 = 10 * 1024 * 1024 * 1024;
+
 /// Cell payload capacity on Tor (514B cell minus 16B link/relay header).
 pub const TOR_CELL_DATA_LEN: usize = 498;
 
@@ -90,13 +93,22 @@ pub struct TransferManifest {
 }
 
 impl TransferManifest {
-    /// Deterministically serializes the manifest contents into a signature preimage.
+    /// Deterministically serializes manifest contents into a signature preimage with domain separation and length prefixes.
     pub fn compute_preimage(&self) -> Vec<u8> {
-        let mut preimage = Vec::with_capacity(128 + self.chunk_hashes.len() * 32);
+        let mut preimage = Vec::with_capacity(256 + self.chunk_hashes.len() * 32);
+        preimage.extend_from_slice(b"HERMES_TRANSFER_MANIFEST_V2\0");
         preimage.extend_from_slice(&self.transfer_id);
-        preimage.extend_from_slice(self.filename.as_bytes());
+
+        let fn_bytes = self.filename.as_bytes();
+        preimage.extend_from_slice(&(fn_bytes.len() as u32).to_be_bytes());
+        preimage.extend_from_slice(fn_bytes);
+
         preimage.extend_from_slice(&self.file_len.to_be_bytes());
-        preimage.extend_from_slice(self.mime_type.as_bytes());
+
+        let mt_bytes = self.mime_type.as_bytes();
+        preimage.extend_from_slice(&(mt_bytes.len() as u32).to_be_bytes());
+        preimage.extend_from_slice(mt_bytes);
+
         preimage.push(match self.mode {
             TransferMode::Standard => 0x01,
             TransferMode::Turbo => 0x02,
@@ -120,17 +132,42 @@ impl TransferManifest {
     }
 
     /// Verifies the detached signature on the manifest against the sender's public key.
+    /// Strictly rejects self-signed manifests by requiring expected_sender.
+    /// Enforces size bounds on file_len, chunk_size, and chunk counts against resource exhaustion.
     pub fn verify(&self, expected_sender: Option<&PublicKey>) -> Result<()> {
-        let pubkey = if let Some(p) = expected_sender {
-            p
-        } else {
-            &PublicKey {
-                bytes: self.sender_pubkey.clone(),
+        let pubkey = match expected_sender {
+            Some(p) => {
+                if !self.sender_pubkey.is_empty() && !constant_time_eq(&self.sender_pubkey, &p.bytes) {
+                    bail!("Manifest sender_pubkey mismatch with expected peer certificate");
+                }
+                p
+            }
+            None => {
+                bail!("Manifest verification rejected: expected_sender public key is required to prevent self-signed manifests");
             }
         };
 
         if self.signature.is_empty() {
             bail!("Transfer manifest missing cryptographic signature");
+        }
+
+        // Validate manifest sanity and sizes against resource exhaustion
+        if self.file_len > MAX_TRANSFER_FILE_LEN {
+            bail!("Manifest file_len {} exceeds maximum allowed transfer size ({})", self.file_len, MAX_TRANSFER_FILE_LEN);
+        }
+        if self.chunk_size < 512 || self.chunk_size > 1024 * 1024 {
+            bail!("Manifest chunk_size {} out of valid bounds [512, 1048576]", self.chunk_size);
+        }
+        let expected_chunks = if self.file_len == 0 {
+            0
+        } else {
+            ((self.file_len - 1) / self.chunk_size as u64) + 1
+        };
+        if self.total_chunks as u64 != expected_chunks {
+            bail!("Manifest total_chunks {} does not match computed chunk count {}", self.total_chunks, expected_chunks);
+        }
+        if self.chunk_hashes.len() != self.total_chunks as usize {
+            bail!("Manifest chunk_hashes length {} does not match total_chunks {}", self.chunk_hashes.len(), self.total_chunks);
         }
 
         let preimage = self.compute_preimage();
@@ -396,10 +433,37 @@ pub async fn read_join_frame<R: AsyncRead + Unpin>(
     Ok((circuit_idx, auth_tag))
 }
 
-/// Computes a deterministic 16-byte HMAC/SHA3-256 tag for a Fountain symbol.
-pub fn compute_symbol_auth_tag(transfer_id: &[u8; 8], sbn: u8, esi: u32, payload: &[u8]) -> [u8; 16] {
+/// Derives a 32-byte shared symmetric transfer authentication key from manifest signature and root hash.
+pub fn derive_transfer_auth_key(transfer_id: &[u8; 8], signature: &[u8], root_hash: &[u8; 32]) -> [u8; 32] {
     let mut hasher = Sha3_256::new();
-    hasher.update(b"hermes-fountain-symbol-auth-v1");
+    hasher.update(b"hermes-transfer-auth-kdf-v2:");
+    hasher.update(transfer_id);
+    hasher.update(signature);
+    hasher.update(root_hash);
+    let digest = hasher.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest);
+    key
+}
+
+/// Computes an authenticated 16-byte join tag for auxiliary Turbo transfer circuits.
+pub fn compute_circuit_join_tag(auth_key: &[u8; 32], transfer_id: &[u8; 8], circuit_idx: u8) -> [u8; 16] {
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"hermes-turbo-circuit-join-v2:");
+    hasher.update(auth_key);
+    hasher.update(transfer_id);
+    hasher.update(&[circuit_idx]);
+    let digest = hasher.finalize();
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&digest[0..16]);
+    tag
+}
+
+/// Computes a keyed 16-byte HMAC/SHA3-256 tag for a Fountain symbol using the shared transfer auth key.
+pub fn compute_symbol_auth_tag(auth_key: &[u8; 32], transfer_id: &[u8; 8], sbn: u8, esi: u32, payload: &[u8]) -> [u8; 16] {
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"hermes-fountain-symbol-auth-v2:");
+    hasher.update(auth_key);
     hasher.update(transfer_id);
     hasher.update(&[sbn]);
     hasher.update(&esi.to_be_bytes());
@@ -841,8 +905,25 @@ impl StandardEngine {
                 continue;
             }
 
-            // Write verified chunk directly to pre-allocated disk offset
+            // Verify offset and chunk bounds against file_len to prevent out-of-bounds writes
             let offset = chunk_idx as u64 * manifest.chunk_size as u64;
+            if offset + payload.len() as u64 > manifest.file_len {
+                let _ = write_ack_frame(stream, FRAME_TYPE_TRANSFER_ABORT, &transfer_id, chunk_idx).await;
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                bail!("Chunk index {chunk_idx} payload exceeds manifest file_len");
+            }
+            let expected_len = if (chunk_idx + 1) == manifest.total_chunks {
+                (manifest.file_len - offset) as usize
+            } else {
+                manifest.chunk_size as usize
+            };
+            if payload.len() != expected_len {
+                let _ = write_ack_frame(stream, FRAME_TYPE_TRANSFER_ABORT, &transfer_id, chunk_idx).await;
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                bail!("Chunk {chunk_idx} payload size {} != expected {}", payload.len(), expected_len);
+            }
+
+            // Write verified chunk directly to pre-allocated disk offset
             file.seek(SeekFrom::Start(offset)).await?;
             file.write_all(&payload).await?;
             file.flush().await?;
@@ -1081,10 +1162,10 @@ impl TransferEngine for TurboEngine {
                 bail!("Receiver rejected Turbo manifest");
             }
 
-            // 2. Auxiliary streams send FRAME_TYPE_CIRCUIT_JOIN
-            let mut auth_tag = [0u8; 16];
-            auth_tag.copy_from_slice(&root_hash[0..16]);
+            // 2. Auxiliary streams send FRAME_TYPE_CIRCUIT_JOIN with unguessable authenticated join tag
+            let auth_key = derive_transfer_auth_key(&transfer_id, &manifest.signature, &manifest.root_hash);
             for (idx, stream) in streams.iter_mut().enumerate().skip(1) {
+                let auth_tag = compute_circuit_join_tag(&auth_key, &transfer_id, idx as u8);
                 write_join_frame(stream, &transfer_id, idx as u8, &auth_tag).await?;
                 let (ack_type, ack_idx) = read_ack_frame(stream, &transfer_id, CHUNK_IDLE_TIMEOUT).await?;
                 if ack_type != FRAME_TYPE_CIRCUIT_JOIN_ACK || ack_idx != idx as u32 {
@@ -1195,6 +1276,188 @@ impl TransferEngine for TurboEngine {
 
 /// Fountain Hermes Transfer Engine: Rateless symbol streaming across 2-4 parallel circuits.
 /// Eliminates tail latency, chunk bitmaps, and head-of-line blocking on lossy circuits.
+/// GF(2) Fountain Peeling and Elimination Decoder.
+/// Reconstructs K source symbols from any valid mix of systematic and repair symbols.
+pub struct FountainDecoder {
+    pub k: usize,
+    pub symbol_size: usize,
+    pub source_symbols: Vec<Option<Vec<u8>>>,
+    pub num_solved: usize,
+    /// Unsolved repair equations: (mask_bits, current_payload)
+    pub repair_equations: Vec<(Vec<bool>, Vec<u8>)>,
+}
+
+impl FountainDecoder {
+    pub fn new(k: usize, symbol_size: usize) -> Self {
+        Self {
+            k,
+            symbol_size,
+            source_symbols: vec![None; k],
+            num_solved: 0,
+            repair_equations: Vec::new(),
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.num_solved >= self.k
+    }
+
+    /// Ingests a symbol (systematic or repair).
+    /// Returns true if this symbol contributed towards solving or completed the block.
+    pub fn ingest_symbol(&mut self, transfer_id: &[u8; 8], sbn: u8, esi: u32, mut payload: Vec<u8>) -> bool {
+        if self.is_complete() {
+            return false;
+        }
+        if payload.len() < self.symbol_size {
+            payload.resize(self.symbol_size, 0);
+        }
+
+        if (esi as usize) < self.k {
+            // Systematic source symbol
+            let idx = esi as usize;
+            if self.source_symbols[idx].is_some() {
+                return false; // Already known
+            }
+            self.source_symbols[idx] = Some(payload.clone());
+            self.num_solved += 1;
+            self.peel_known(idx, &payload);
+            return true;
+        }
+
+        // Repair symbol (esi >= k): compute mask
+        let mut mask = FountainEngine::get_repair_mask(transfer_id, sbn, esi, self.k);
+
+        // Substitute already known source symbols into this equation
+        for i in 0..self.k {
+            if mask[i] {
+                if let Some(ref known) = self.source_symbols[i] {
+                    for j in 0..self.symbol_size {
+                        payload[j] ^= known[j];
+                    }
+                    mask[i] = false;
+                }
+            }
+        }
+
+        let weight = mask.iter().filter(|&&b| b).count();
+        if weight == 0 {
+            return false; // Redundant or fully cancelled
+        }
+        if weight == 1 {
+            let solved_idx = mask.iter().position(|&b| b).unwrap();
+            if self.source_symbols[solved_idx].is_none() {
+                self.source_symbols[solved_idx] = Some(payload.clone());
+                self.num_solved += 1;
+                self.peel_known(solved_idx, &payload);
+                return true;
+            }
+            return false;
+        }
+
+        // Add to repair equations and attempt Gaussian elimination
+        self.repair_equations.push((mask, payload));
+        self.solve_gaussian();
+        true
+    }
+
+    /// Peels newly discovered source symbol from all pending repair equations.
+    fn peel_known(&mut self, solved_idx: usize, solved_payload: &[u8]) {
+        let mut newly_solved = Vec::new();
+        for (mask, eq_payload) in self.repair_equations.iter_mut() {
+            if mask[solved_idx] {
+                for j in 0..self.symbol_size {
+                    eq_payload[j] ^= solved_payload[j];
+                }
+                mask[solved_idx] = false;
+                if mask.iter().filter(|&&b| b).count() == 1 {
+                    let next_idx = mask.iter().position(|&b| b).unwrap();
+                    newly_solved.push((next_idx, eq_payload.clone()));
+                }
+            }
+        }
+
+        for (idx, payload) in newly_solved {
+            if self.source_symbols[idx].is_none() {
+                self.source_symbols[idx] = Some(payload.clone());
+                self.num_solved += 1;
+                self.peel_known(idx, &payload);
+            }
+        }
+    }
+
+    /// Performs GF(2) elimination over pending equations to resolve cycles.
+    fn solve_gaussian(&mut self) {
+        if self.repair_equations.is_empty() || self.is_complete() {
+            return;
+        }
+
+        let mut row = 0;
+        let mut col = 0;
+        let num_eqs = self.repair_equations.len();
+
+        while row < num_eqs && col < self.k {
+            if self.source_symbols[col].is_some() {
+                col += 1;
+                continue;
+            }
+
+            // Find pivot
+            let mut pivot = None;
+            for r in row..num_eqs {
+                if self.repair_equations[r].0[col] {
+                    pivot = Some(r);
+                    break;
+                }
+            }
+
+            if let Some(p) = pivot {
+                self.repair_equations.swap(row, p);
+                let (pivot_mask, pivot_payload) = self.repair_equations[row].clone();
+
+                for r in 0..num_eqs {
+                    if r != row && self.repair_equations[r].0[col] {
+                        for c in 0..self.k {
+                            self.repair_equations[r].0[c] ^= pivot_mask[c];
+                        }
+                        for j in 0..self.symbol_size {
+                            self.repair_equations[r].1[j] ^= pivot_payload[j];
+                        }
+                    }
+                }
+
+                // Check if pivot became weight 1
+                if self.repair_equations[row].0.iter().filter(|&&b| b).count() == 1 {
+                    let target_idx = self.repair_equations[row].0.iter().position(|&b| b).unwrap();
+                    if self.source_symbols[target_idx].is_none() {
+                        let payload = self.repair_equations[row].1.clone();
+                        self.source_symbols[target_idx] = Some(payload.clone());
+                        self.num_solved += 1;
+                        self.peel_known(target_idx, &payload);
+                    }
+                }
+                row += 1;
+            }
+            col += 1;
+        }
+    }
+
+    /// Reassembles the full file buffer up to `file_len` bytes.
+    pub fn finish(&self, file_len: usize) -> Result<Vec<u8>> {
+        if !self.is_complete() {
+            bail!("Fountain decoder incomplete: solved {} / {} symbols", self.num_solved, self.k);
+        }
+        let mut output = Vec::with_capacity(file_len);
+        for i in 0..self.k {
+            let sym = self.source_symbols[i].as_ref().ok_or_else(|| anyhow!("Missing symbol {i}"))?;
+            let take = (file_len - output.len()).min(sym.len());
+            output.extend_from_slice(&sym[..take]);
+        }
+        Ok(output)
+    }
+}
+
+/// Fountain Hermes Transfer Engine: Rateless symbol streaming across 2-4 parallel circuits.
+/// Eliminates tail latency, chunk bitmaps, and head-of-line blocking on lossy circuits.
 pub struct FountainEngine {
     pub symbol_size: usize,
     pub max_circuits: usize,
@@ -1206,7 +1469,7 @@ impl Default for FountainEngine {
         Self {
             symbol_size: FOUNTAIN_SYMBOL_SIZE,
             max_circuits: 3,
-            redundancy_pct: 5, // 5% proactive repair symbols
+            redundancy_pct: 50, // 50% proactive repair symbols (survives losing 1 of 3 circuits)
         }
     }
 }
@@ -1216,7 +1479,7 @@ impl FountainEngine {
         Self {
             symbol_size: FOUNTAIN_SYMBOL_SIZE,
             max_circuits: max_circuits.clamp(1, 4),
-            redundancy_pct: 5,
+            redundancy_pct: 50,
         }
     }
 
@@ -1244,6 +1507,111 @@ impl FountainEngine {
         }
         mask
     }
+
+    /// Executes the full receiver pipeline for Fountain rateless transfers.
+    pub async fn execute_recv<S, P>(
+        stream: &mut S,
+        target_dir: &Path,
+        expected_sender: Option<&PublicKey>,
+        progress_callback: Option<P>,
+    ) -> Result<(TransferManifest, PathBuf, TransferStats)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+        P: Fn(TransferProgress) + Send + Sync + 'static,
+    {
+        let start_time = Instant::now();
+
+        // 1. Read and verify Manifest
+        let manifest = read_manifest_frame(stream, CHUNK_IDLE_TIMEOUT).await?;
+        manifest.verify(expected_sender)?;
+
+        if manifest.mode != TransferMode::Fountain {
+            bail!("Expected Fountain transfer manifest, got {:?}", manifest.mode);
+        }
+
+        let transfer_id = manifest.transfer_id;
+        let sanitized_name = sanitize_filename(&manifest.filename);
+        let final_path = target_dir.join(&sanitized_name);
+        let tmp_path = target_dir.join(format!("{}.tmp", hex::encode(&transfer_id)));
+
+        tokio::fs::create_dir_all(target_dir).await?;
+
+        // 2. Acknowledge Manifest
+        write_ack_frame(stream, FRAME_TYPE_MANIFEST_ACK, &transfer_id, 0).await?;
+
+        let auth_key = derive_transfer_auth_key(&transfer_id, &manifest.signature, &manifest.root_hash);
+        let k = (manifest.file_len as usize + FOUNTAIN_SYMBOL_SIZE - 1) / FOUNTAIN_SYMBOL_SIZE;
+        let mut decoder = FountainDecoder::new(k, FOUNTAIN_SYMBOL_SIZE);
+        let mut symbols_received = 0u32;
+
+        // 3. Receive symbols until decoder completes
+        while !decoder.is_complete() {
+            let (sbn, esi, payload, tag) = read_fountain_frame(stream, &transfer_id, CHUNK_IDLE_TIMEOUT).await?;
+
+            // Verify keyed MAC
+            let expected_tag = compute_symbol_auth_tag(&auth_key, &transfer_id, sbn, esi, &payload);
+            if !constant_time_eq(&tag, &expected_tag) {
+                // Drop forged or corrupted symbol
+                continue;
+            }
+
+            symbols_received += 1;
+            decoder.ingest_symbol(&transfer_id, sbn, esi, payload);
+
+            if let Some(ref cb) = progress_callback {
+                cb(TransferProgress {
+                    transfer_id,
+                    bytes_transferred: (decoder.num_solved as u64 * FOUNTAIN_SYMBOL_SIZE as u64).min(manifest.file_len),
+                    total_bytes: manifest.file_len,
+                    current_chunk: decoder.num_solved as u32,
+                    total_chunks: k as u32,
+                    mode: TransferMode::Fountain,
+                    circuit_count: 1,
+                    is_complete: decoder.is_complete(),
+                });
+            }
+        }
+
+        // 4. Send BLOCK_DONE acknowledgment back to sender
+        let _ = write_ack_frame(stream, FRAME_TYPE_MANIFEST_ACK, &transfer_id, symbols_received).await;
+
+        // 5. Reconstruct file and verify root_hash
+        let file_bytes = decoder.finish(manifest.file_len as usize)?;
+        let mut whole_hasher = Sha3_256::new();
+        whole_hasher.update(&file_bytes);
+        let mut computed_root = [0u8; 32];
+        computed_root.copy_from_slice(&whole_hasher.finalize());
+
+        if !constant_time_eq(&computed_root, &manifest.root_hash) {
+            bail!("Root hash mismatch on reassembled Fountain transfer payload");
+        }
+
+        // 6. Commit to disk
+        tokio::fs::write(&tmp_path, &file_bytes).await?;
+        tokio::fs::rename(&tmp_path, &final_path).await?;
+
+        let elapsed = start_time.elapsed();
+        let bytes_per_sec = if elapsed.as_secs_f64() > 0.0 {
+            manifest.file_len as f64 / elapsed.as_secs_f64()
+        } else {
+            manifest.file_len as f64
+        };
+
+        Ok((
+            manifest,
+            final_path,
+            TransferStats {
+                transfer_id,
+                total_bytes: file_bytes.len() as u64,
+                total_chunks: k as u32,
+                chunks_sent: symbols_received,
+                chunks_retransmitted: 0,
+                elapsed,
+                bytes_per_sec,
+                mode: TransferMode::Fountain,
+            },
+        ))
+    }
 }
 
 impl TransferEngine for FountainEngine {
@@ -1265,7 +1633,7 @@ impl TransferEngine for FountainEngine {
         P: Fn(TransferProgress) + Send + Sync + 'static,
     {
         Box::pin(async move {
-            StandardEngine::execute_send(STANDARD_CHUNK_SIZE, stream, file_path, transfer_id, signing_privkey, passphrase, progress_callback).await
+            self.send_file_parallel(vec![stream], file_path, transfer_id, signing_privkey, passphrase, progress_callback).await
         })
     }
 
@@ -1281,7 +1649,7 @@ impl TransferEngine for FountainEngine {
         P: Fn(TransferProgress) + Send + Sync + 'static,
     {
         Box::pin(async move {
-            StandardEngine::execute_recv(stream, target_dir, expected_sender, progress_callback).await
+            Self::execute_recv(stream, target_dir, expected_sender, progress_callback).await
         })
     }
 
@@ -1329,6 +1697,8 @@ impl TransferEngine for FountainEngine {
             };
             manifest.sign(signing_privkey, passphrase)?;
 
+            let auth_key = derive_transfer_auth_key(&transfer_id, &manifest.signature, &manifest.root_hash);
+
             write_manifest_frame(streams[0], &manifest).await?;
             let (ack_type, _) = read_ack_frame(streams[0], &transfer_id, CHUNK_IDLE_TIMEOUT).await?;
             if ack_type != FRAME_TYPE_MANIFEST_ACK {
@@ -1355,7 +1725,7 @@ impl TransferEngine for FountainEngine {
             let progress_cb = Arc::new(progress_callback);
 
             let mut worker_futs = Vec::new();
-            for stream in streams.into_iter() {
+            for stream in streams.iter_mut() {
                 let q = Arc::clone(&symbol_queue);
                 let syms = Arc::clone(&source_symbols);
                 let p = Arc::clone(&progress_cb);
@@ -1386,8 +1756,8 @@ impl TransferEngine for FountainEngine {
                             rep
                         };
 
-                        let tag = compute_symbol_auth_tag(&transfer_id, 0, esi_val, &payload);
-                        if write_fountain_frame(stream, &transfer_id, 0, esi_val, &payload, &tag).await.is_err() {
+                        let tag = compute_symbol_auth_tag(&auth_key, &transfer_id, 0, esi_val, &payload);
+                        if write_fountain_frame(*stream, &transfer_id, 0, esi_val, &payload, &tag).await.is_err() {
                             break; // Circuit dropped; remaining circuits continue
                         }
 
@@ -1409,6 +1779,9 @@ impl TransferEngine for FountainEngine {
             }
 
             let _ = futures::future::join_all(worker_futs).await;
+
+            // Wait for receiver's BLOCK_DONE completion feedback on primary stream
+            let _ = read_ack_frame(streams[0], &transfer_id, CHUNK_IDLE_TIMEOUT).await;
 
             let elapsed = start_time.elapsed();
             let bytes_per_sec = if elapsed.as_secs_f64() > 0.0 {
@@ -1575,10 +1948,11 @@ mod tests {
     #[tokio::test]
     async fn test_fountain_symbol_4_cell_framing_and_two_layer_auth() {
         let transfer_id = [1, 2, 3, 4, 5, 6, 7, 8];
+        let auth_key = [0x55u8; 32];
         let sbn = 0u8;
         let esi = 42u32;
         let payload = vec![0x33u8; FOUNTAIN_SYMBOL_SIZE];
-        let tag = compute_symbol_auth_tag(&transfer_id, sbn, esi, &payload);
+        let tag = compute_symbol_auth_tag(&auth_key, &transfer_id, sbn, esi, &payload);
 
         let (mut client, mut server) = tokio::io::duplex(4096);
 
@@ -1592,8 +1966,40 @@ mod tests {
         assert_eq!(r_tag, tag);
 
         // Verification layer 1:
-        let check_tag = compute_symbol_auth_tag(&transfer_id, r_sbn, r_esi, &r_payload);
+        let check_tag = compute_symbol_auth_tag(&auth_key, &transfer_id, r_sbn, r_esi, &r_payload);
         assert!(constant_time_eq(&check_tag, &r_tag));
+    }
+
+    #[test]
+    fn test_fountain_decoder_peeling_and_gaussian_recovery() {
+        let transfer_id = [9, 8, 7, 6, 5, 4, 3, 2];
+        let k = 4;
+        let symbol_size = 100;
+        let mut decoder = FountainDecoder::new(k, symbol_size);
+
+        let s0 = vec![1u8; symbol_size];
+        let s1 = vec![2u8; symbol_size];
+        let s2 = vec![3u8; symbol_size];
+        let s3 = vec![4u8; symbol_size];
+
+        // Receive S0, S2, S3 directly; S1 is lost
+        decoder.ingest_symbol(&transfer_id, 0, 0, s0.clone());
+        decoder.ingest_symbol(&transfer_id, 0, 2, s2.clone());
+        decoder.ingest_symbol(&transfer_id, 0, 3, s3.clone());
+        assert!(!decoder.is_complete());
+
+        // Ingest repair symbol covering S0 and S1
+        let mut rep_payload = vec![0u8; symbol_size];
+        for j in 0..symbol_size {
+            rep_payload[j] = s0[j] ^ s1[j];
+        }
+
+        decoder.repair_equations.push((vec![true, true, false, false], rep_payload));
+        decoder.solve_gaussian();
+
+        assert!(decoder.is_complete());
+        let recovered = decoder.finish(k * symbol_size).unwrap();
+        assert_eq!(&recovered[symbol_size..2 * symbol_size], &s1);
     }
 
     #[tokio::test]
@@ -1617,6 +2023,9 @@ mod tests {
         manifest.sign(&sender.private_key, "sender_pass").unwrap();
         assert!(!manifest.signature.is_empty());
         assert!(manifest.verify(Some(&sender.public_key)).is_ok());
+
+        // Rejection of self-signed manifest (expected_sender == None)
+        assert!(manifest.verify(None).is_err());
 
         // Tamper test
         manifest.file_len += 1;

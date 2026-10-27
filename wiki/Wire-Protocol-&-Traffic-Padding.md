@@ -147,13 +147,13 @@ To defend against resource exhaustion and heap-based denial-of-service attacks:
 
 ```mermaid
 flowchart TD
-    Ingress["Incoming Stream from Tor"] --> PermitCheck{"Semaphore Available?<br/>(Max 32 Permits)"}
+    Ingress["Incoming Stream from Tor"] --> PermitCheck{"Semaphore Available?<br/>(Max 128 Permits)"}
 
     PermitCheck -->|No Permits| DropStream["Drop Stream Instantly<br/>(Zero Heap Allocation)"]
-    PermitCheck -->|Permit Acquired| StackHeader["Read 12-Byte Header onto Stack<br/><code>[u8; 12] stack_buf</code>"]
+    PermitCheck -->|Permit Acquired| StackHeader["Read 12-Byte Header onto Stack<br/>(5s Dual-Tier Header Timeout)"]
 
     StackHeader --> MagicCheck{"Magic == 'HPAD'?"}
-    MagicCheck -->|Invalid| DropStream
+    MagicCheck -->|Invalid / Timeout| DropStream
 
     MagicCheck -->|Valid| SizeCheck{"Payload Len <= 256 KiB?"}
     SizeCheck -->|Exceeded| DrainAndDrop["Stack Drain Remaining Bytes<br/>Zero Dynamic Allocation<br/>Drop Connection"]
@@ -167,7 +167,7 @@ flowchart TD
     style UserPrompt fill:#1b4332,stroke:#2d6a4f,stroke-width:2px,color:#fff
 ```
 
-1. **32-Permit Ingress Semaphore:** Aura caps active concurrent streams to 32 using a `tokio::sync::Semaphore`. Excess connection attempts are rejected immediately without entering the heap.
+1. **128-Permit Ingress Semaphore & 5s Header Timeout:** Aura caps active concurrent streams to 128 using a `tokio::sync::Semaphore`. To strictly prevent slowloris connection-starvation attacks, the initial 12-byte header (`[HPAD || payload_len || padded_size]`) must arrive within 5 seconds (`HEADER_READ_TIMEOUT`). Probers that fail to transmit the complete header within 5s are dropped immediately, freeing permits for legitimate peers.
 2. **Stack-Allocated Frame Validation:** Initial frame inspection reads the 12-byte header into a fixed stack array (`[u8; 12]`). If magic bytes are invalid or length exceeds `MAX_CHAT_MESSAGE_BYTES` (256 KiB), the stream is dropped immediately.
 3. **Zero-Heap Drain:** Malicious or malformed streams are drained using fixed stack buffers (`[u8; 4096]`) to prevent TCP window stalls while discarding data without heap memory growth.
 4. **Bounded Request Queue (Max 5 Pending):** Connection requests from unrecognized peers are capped at 5 pending items, preventing connection request floods.
@@ -199,13 +199,13 @@ sequenceDiagram
 ```
 
 ### Mathematical Scheduling:
-Murmur calculates inter-arrival delays using a Poisson process:
+Murmur calculates inter-arrival delays using continuous inverse-CDF sampling from a truncated exponential distribution over $[a, b] = [15\text{ s}, 90\text{ s}]$:
 
-$$T = -\mu \times \ln(U)$$
+$$T = -\mu \times \ln\left(e^{-a/\mu} - U(e^{-a/\mu} - e^{-b/\mu})\right)$$
 
 * **Mean Interval ($\mu$):** 45 seconds.
 * **Random Variate ($U$):** Uniformly distributed $U \in (0, 1)$ generated via CSPRNG.
-* **Clamping Bounds:** Delays are clamped to $[15\text{ s}, 90\text{ s}]$, ensuring neither network congestion nor observable silence occurs.
+* **Continuous Density:** Unlike naive clamping (which causes artificial spikes at boundary endpoints and leaks a statistical fingerprint), smooth inverse-CDF sampling yields zero boundary mass and a strictly continuous distribution across $[15\text{ s}, 90\text{ s}]$.
 
 ### Dummy Frame Characteristics:
 * Carries genuine `HNFR` framing with `FRAME_TYPE_COVER = 0x01`.

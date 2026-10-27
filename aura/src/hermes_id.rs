@@ -152,10 +152,47 @@ pub fn compute_bundle_commitment(
 }
 
 /// Formats a 32-byte bundle commitment into a short human-verifiable 6-digit code ("XXX-XXX")
-/// for out-of-band verification between peers over voice, QR, or physical verification.
+/// for basic out-of-band verification between peers.
 pub fn bundle_commitment_fingerprint(commitment: &[u8; 32]) -> String {
     let val = u32::from_be_bytes([commitment[0], commitment[1], commitment[2], commitment[3]]) % 1_000_000;
     format!("{:03}-{:03}", val / 1000, val % 1000)
+}
+
+/// Formats a 32-byte bundle commitment into a high-entropy 64-bit Short Authentication String
+/// ("XXXX-XXXX-XXXX-XXXX") providing 64 bits of security against brute-force grinding attacks.
+pub fn bundle_commitment_sas(commitment: &[u8; 32]) -> String {
+    let hex_str = hex::encode(&commitment[0..8]);
+    format!("{}-{}-{}-{}", &hex_str[0..4], &hex_str[4..8], &hex_str[8..12], &hex_str[12..16])
+}
+
+/// Derives a mathematically valid Curve25519 keypair from a seed or secret context.
+pub fn derive_curve25519_keypair(label: &[u8], seed: &[u8]) -> ([u8; 32], [u8; 32]) {
+    use sha3::{Digest, Sha3_256};
+    use tor_llcrypto::pk::curve25519::{PublicKey as Curve25519PublicKey, StaticSecret};
+
+    let mut h = Sha3_256::new();
+    h.update(b"hermes-curve25519-kdf-v2:");
+    h.update(label);
+    h.update(seed);
+    let digest = h.finalize();
+    let mut raw_scalar = [0u8; 32];
+    raw_scalar.copy_from_slice(&digest);
+
+    let secret = StaticSecret::from(raw_scalar);
+    let public = Curve25519PublicKey::from(&secret);
+    (*secret.as_bytes(), *public.as_bytes())
+}
+
+/// Generates a fresh random Curve25519 keypair using CSPRNG.
+pub fn generate_curve25519_keypair() -> ([u8; 32], [u8; 32]) {
+    use rand::RngCore;
+    use tor_llcrypto::pk::curve25519::{PublicKey as Curve25519PublicKey, StaticSecret};
+
+    let mut raw_scalar = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut raw_scalar);
+    let secret = StaticSecret::from(raw_scalar);
+    let public = Curve25519PublicKey::from(&secret);
+    (*secret.as_bytes(), *public.as_bytes())
 }
 
 /// Encodes an onion address, Tor client-auth public key, and bundle commitment hash
@@ -202,6 +239,7 @@ pub fn create_hermes_id(
 }
 
 /// Computes the canonical 97-byte Hermes ID directly from PGP public key bytes and onion address.
+/// Derives mathematically valid Curve25519 public keys if explicit keys are not supplied.
 pub fn create_hermes_id_from_pgp(
     onion: &str,
     pgp_pubkey_bytes: &[u8],
@@ -213,26 +251,16 @@ pub fn create_hermes_id_from_pgp(
     let client_auth: [u8; 32] = match client_auth_opt {
         Some(k) => *k,
         None => {
-            let mut h = Sha3_256::new();
-            h.update(b"hermes-client-auth-default");
-            h.update(&pgp_fp);
-            let res = h.finalize();
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&res);
-            key
+            let (_sk, pk) = derive_curve25519_keypair(b"client-auth", &pgp_fp);
+            pk
         }
     };
 
     let noise_pub: [u8; 32] = match noise_pub_opt {
         Some(k) => *k,
         None => {
-            let mut h = Sha3_256::new();
-            h.update(b"hermes-noise-default");
-            h.update(&pgp_fp);
-            let res = h.finalize();
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&res);
-            key
+            let (_sk, pk) = derive_curve25519_keypair(b"noise-static", &pgp_fp);
+            pk
         }
     };
 
@@ -374,6 +402,9 @@ mod tests {
         let verification_code = parsed.short_verification_code().expect("Verification code present");
         assert_eq!(verification_code.len(), 7); // "XXX-XXX"
         assert_eq!(verification_code, bundle_commitment_fingerprint(&commitment));
+
+        let sas_code = bundle_commitment_sas(&commitment);
+        assert_eq!(sas_code.len(), 19); // 16 hex chars + 3 hyphens
     }
 
     #[test]

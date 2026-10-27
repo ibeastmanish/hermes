@@ -177,7 +177,7 @@ sequenceDiagram
 1. **Ephemeral Key Generation:** Generates a 32-byte Ed25519 onion service keypair and an X25519 client-auth keypair.
 2. **Layer-2 Descriptor Encryption (Restricted Discovery):** Rather than publishing unencrypted service descriptors that allow HSDir relays to harvest onion hostnames, the descriptor is encrypted with the client authentication key. Only peers possessing the client-auth key can decrypt the descriptor to locate Alice's introduction points.
 3. **Virtual Port Mapping:** The onion service listens on virtual port `80`, internally mapped to an asynchronous `tokio` stream queue.
-4. **Ingress Capacity Control:** Incoming connection attempts are regulated by a 32-permit DoS semaphore to prevent socket resource exhaustion.
+4. **Ingress Capacity Control:** Incoming connection attempts are regulated by a 128-permit DoS semaphore and a strict 5-second header read timeout to prevent slowloris starvation and socket resource exhaustion.
 
 ---
 

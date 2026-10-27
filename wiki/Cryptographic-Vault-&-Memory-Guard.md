@@ -15,14 +15,14 @@ The Aura vault format (`.vault`) stores OpenPGP private key certificates, contac
 ```mermaid
 flowchart TD
     subgraph UnlockFlow ["Vault Encryption & Atomic Commit Pipeline"]
-        PW["Master Password String"] --> Argon["Argon2id KDF<br/>(64 MiB RAM, 3 Iterations, 4 Threads)"]
+        PW["Master Password String"] --> Argon["Argon2id KDF<br/>(64 MiB RAM, 3 Iterations, p=1)"]
         Salt["16-Byte CSPRNG Salt"] --> Argon
         Argon --> SymKey["256-Bit Symmetric Key<br/>(Held in MaskedMemory)"]
 
         Plaintext["Plaintext Identity & Keypair"] --> Encrypt["XChaCha20-Poly1305 Encrypt"]
         Nonce["24-Byte Random Nonce"] --> Encrypt
         SymKey --> Encrypt
-        Header["40-Byte Header (Salt + Nonce)"] -->|Bound as AAD| Encrypt
+        Header["60-Byte Header (AVLT Magic, Version, Params, Salt, Nonce)"] -->|Bound as AAD| Encrypt
 
         Encrypt --> Ciphertext["Ciphertext + 16-Byte Poly1305 Tag"]
         Header --> Staging["Write to .vault-tmp"]
@@ -37,13 +37,21 @@ flowchart TD
 
 ---
 
-## 🧱 2. Vault Binary Serialization Layout (`AVLT`)
+## 🧱 2. Vault Binary Serialization Layout (`AVLT` v2)
 
-An Aura `.vault` file is serialized into a compact binary format consisting of an unencrypted 40-byte header followed by the authenticated ciphertext:
+An Aura `.vault` file is serialized into a compact binary format consisting of an unencrypted 60-byte header followed by the authenticated ciphertext:
 
 ```text
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                       Magic "AVLT" (4 Bytes)                  |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|       Version = 2 (2 Bytes)   |       Flags = 0 (2 Bytes)     |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                    m_cost = 65,536 KiB (4 Bytes)              |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|        t_cost = 3 (4 Bytes)   |        p_cost = 1 (4 Bytes)   |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |                                                               |
 +                    Argon2id Salt (16 Bytes)                   +
@@ -85,7 +93,7 @@ Before encryption, identity data is serialized into contiguous binary memory:
 * **Algorithm:** Argon2id (hybrid data-dependent and data-independent memory-hard password hashing).
 * **Memory Cost:** 64 MiB ($65,536\text{ KiB}$).
 * **Time Cost (Iterations):** 3 passes.
-* **Parallelism:** 4 lanes/threads.
+* **Parallelism:** 1 thread/lane ($p=1$).
 * **Salt:** 16 cryptographically random bytes generated via `rand::thread_rng()`.
 * **Output:** 256-bit (32 bytes) symmetric key.
 * **GPU Resistance:** The 64 MiB memory hardness renders parallel GPU and ASIC brute-force dictionary attacks infeasible.
@@ -93,7 +101,7 @@ Before encryption, identity data is serialized into contiguous binary memory:
 ### Symmetric AEAD Cipher: XChaCha20-Poly1305
 * **Key Size:** 256 bits (32 bytes).
 * **Nonce Size:** 192 bits (24 bytes). The extended nonce eliminates the risk of nonce collisions when generating nonces randomly across millions of vault writes.
-* **Authenticated Additional Data (AAD):** The 40-byte unencrypted header (16B salt + 24B nonce) is authenticated as associated data. If an attacker modifies even a single bit of the salt or nonce, decryption fails closed before payload processing.
+* **Authenticated Additional Data (AAD):** The entire 60-byte unencrypted header (Magic, Version, Flags, m_cost, t_cost, p_cost, Salt, and Nonce) is authenticated as associated data. If an attacker modifies even a single parameter bit, decryption fails closed before payload processing.
 * **Integrity Tag:** 128-bit Poly1305 MAC tag appended to the ciphertext.
 
 ---
@@ -121,26 +129,28 @@ Aura provides `create_app_lock_record` and `verify_app_lock_record`:
 * **Record Size:** Exactly 48 bytes.
   * Bytes `0..16`: Random 16-byte Argon2id salt.
   * Bytes `16..48`: 32-byte Argon2id hash output.
-* **Constant-Time Verification:** When unlocking, the candidate password is re-hashed with the extracted 16-byte salt, and compared against the stored hash using constant-time comparison (`subtle::ConstantTimeEq`) to eliminate timing side-channels.
+* **Calibrated Argon2id:** Uses calibrated parameters (64 MiB RAM, 3 iterations, $p=1$) matching the vault KDF.
+* **Constant-Time Verification:** When unlocking, the candidate password is re-hashed with the extracted 16-byte salt, and compared against the stored hash using constant-time comparison (`constant_time_eq`) to eliminate timing side-channels.
 
 ---
 
-## 🧠 6. In-Memory Anti-Forensics: `MaskedMemory`
+## 🧠 6. In-Memory Anti-Forensics: `MaskedMemory` & Secret Protection
 
-Holding unprotected cryptographic private keys as contiguous byte arrays in RAM exposes them to:
-* Cold-boot physical DRAM extraction.
-* OS swap/paging files committed to SSDs.
-* Unauthorized memory-scraping processes or forensic RAM dumps.
+Holding unprotected cryptographic keys as contiguous byte arrays in RAM exposes them to cold-boot DRAM extraction, paging/swap file leakage, and forensic RAM scraping.
+
+Aura separates key management into two security tiers:
+1. **Primary Long-Term OpenPGP Key:** Protected at rest in memory by Sequoia's standard S2K symmetric passphrase cipher. Plaintext secret keys are only decrypted in temporary keypair scopes during active signing or decryption.
+2. **Ephemeral Noise Static Private Keys & Transfer Secrets:** Wrapped in `aura::lib::MaskedMemory`.
 
 ```mermaid
 flowchart LR
-    Secret["Plaintext Secret Key<br/>(32 Bytes)"] --> XOR["XOR Operation<br/>(M = D ⊕ K)"]
+    Secret["Ephemeral Secret Key / Static Key<br/>(32 Bytes)"] --> XOR["XOR Operation<br/>(M = D ⊕ K)"]
     Pad["CSPRNG One-Time Pad<br/>(32 Random Bytes)"] --> XOR
 
     XOR --> MaskedBuffer["Heap Buffer 1: Masked Data"]
     Pad --> MaskBuffer["Heap Buffer 2: Random Pad"]
 
-    subgraph MemoryGuard ["aura::memory_guard::MaskedMemory"]
+    subgraph MemoryGuard ["aura::lib::MaskedMemory"]
         MaskedBuffer
         MaskBuffer
     end
@@ -149,11 +159,11 @@ flowchart LR
 ```
 
 ### Random XOR Pad Obfuscation
-`aura::memory_guard::MaskedMemory` stores secret bytes split into two separate heap allocations:
+`aura::lib::MaskedMemory` stores secret bytes split into two separate heap allocations:
 1. `mask`: A random byte array of length $N$, generated via `rand::thread_rng()`.
 2. `masked_data`: The obfuscated payload where each byte $M_i = D_i \oplus K_i$.
 
-Plaintext only exists in an unmasked state for the exact microsecond required to perform a cryptographic sign or decrypt operation, and is zeroized immediately thereafter.
+Plaintext only exists in an unmasked state inside a `Zeroizing<Vec<u8>>` container for the exact microsecond required to initialize a Noise session or authenticate a transfer frame, and is wiped with zeros immediately on drop.
 
 ### Zeroize on Drop
 Both `mask` and `masked_data` implement `zeroize::Zeroize` and `zeroize::ZeroizeOnDrop`. When the struct falls out of scope, the memory buffers are overwritten with volatile zero writes, preventing residual heap scanning.

@@ -1,9 +1,9 @@
 use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
-    cert_fingerprint_32, constant_time_eq, sign_message, verify_message, PrivateKey, PublicKey,
+    cert_fingerprint_32, constant_time_eq, sign_message, verify_message, MaskedMemory, PrivateKey, PublicKey,
 };
 
 /// Noise protocol pattern used for authenticated, forward-secret sessions over Tor streams.
@@ -44,12 +44,13 @@ pub struct TransportFrame {
     pub wire_bytes: usize,
 }
 
-/// A 32-byte static Noise keypair for Curve25519 with automatic zeroization of private key material.
+/// A 32-byte static Noise keypair for Curve25519 with automatic zeroization and XOR-masked memory protection.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct NoiseStaticKeypair {
     pub private: [u8; 32],
     #[zeroize(skip)]
     pub public: [u8; 32],
+    pub masked_private: MaskedMemory,
 }
 
 impl NoiseStaticKeypair {
@@ -61,15 +62,23 @@ impl NoiseStaticKeypair {
         let mut public = [0u8; 32];
         private.copy_from_slice(&keypair.private);
         public.copy_from_slice(&keypair.public);
-        Ok(Self { private, public })
+        let masked_private = MaskedMemory::new(&private);
+        Ok(Self { private, public, masked_private })
     }
 
     /// Creates a keypair from raw private and public byte slices.
     pub fn from_bytes(private_bytes: &[u8; 32], public_bytes: &[u8; 32]) -> Self {
+        let masked_private = MaskedMemory::new(private_bytes);
         Self {
             private: *private_bytes,
             public: *public_bytes,
+            masked_private,
         }
+    }
+
+    /// Unmasks the private key into a zeroizing heap buffer for inspection or snow initialization.
+    pub fn unmask_private(&self) -> Zeroizing<Vec<u8>> {
+        self.masked_private.unmask()
     }
 }
 
@@ -270,6 +279,7 @@ impl NoiseInitiator {
 pub struct NoiseResponder {
     state: snow::HandshakeState,
     static_pub: [u8; 32],
+    cached_auth_payload: Option<Vec<u8>>,
 }
 
 impl NoiseResponder {
@@ -282,7 +292,18 @@ impl NoiseResponder {
         Ok(Self {
             state,
             static_pub: static_key.public,
+            cached_auth_payload: None,
         })
+    }
+
+    /// Creates a responder configured with a precomputed authentication payload.
+    pub fn with_precomputed_auth(
+        static_key: &NoiseStaticKeypair,
+        precomputed_auth: Vec<u8>,
+    ) -> Result<Self> {
+        let mut resp = Self::new(static_key)?;
+        resp.cached_auth_payload = Some(precomputed_auth);
+        Ok(resp)
     }
 
     /// Step 1: Processes Handshake Message 1 (`-> e`).
@@ -293,6 +314,7 @@ impl NoiseResponder {
     }
 
     /// Step 2: Generates Handshake Message 2 (`<- e, ee, s, es`) carrying the responder's signed static key.
+    /// Caches the signature over `static_pub` to prevent CPU DoS amplification from unauthenticated probers.
     pub fn write_message_2(
         &mut self,
         pgp_privkey: &PrivateKey,
@@ -300,13 +322,28 @@ impl NoiseResponder {
         pgp_fingerprint: &[u8; 32],
         out_buf: &mut [u8],
     ) -> Result<usize> {
-        let payload = pack_handshake_auth_payload(
-            pgp_privkey,
-            passphrase,
-            pgp_fingerprint,
-            &self.static_pub,
-        )?;
+        let payload = if let Some(ref cached) = self.cached_auth_payload {
+            cached.clone()
+        } else {
+            let p = pack_handshake_auth_payload(
+                pgp_privkey,
+                passphrase,
+                pgp_fingerprint,
+                &self.static_pub,
+            )?;
+            self.cached_auth_payload = Some(p.clone());
+            p
+        };
         self.state.write_message(&payload, out_buf).map_err(Into::into)
+    }
+
+    /// Transmits Message 2 using a precomputed authentication payload with zero signature calculation overhead.
+    pub fn write_message_2_precomputed(
+        &mut self,
+        precomputed_payload: &[u8],
+        out_buf: &mut [u8],
+    ) -> Result<usize> {
+        self.state.write_message(precomputed_payload, out_buf).map_err(Into::into)
     }
 
     /// Step 3: Processes Handshake Message 3 (`-> s, se`), verifies initiator's PGP signature,
@@ -712,15 +749,30 @@ impl MurmurEngine {
         }
     }
 
-    /// Samples a randomized Poisson (exponential inter-arrival) interval in seconds:
-    /// T = -mean * ln(U), clamped to [min_interval, max_interval].
+    /// Samples a randomized Poisson (exponential inter-arrival) interval in seconds.
+    /// Uses continuous inverse-CDF sampling from a truncated exponential distribution across
+    /// [min_interval, max_interval] to eliminate boundary clamping spikes (which otherwise
+    /// creates a distinct traffic-analysis fingerprint at exactly min and max intervals).
     pub fn next_interval(&self) -> Duration {
         use rand::Rng;
+        let a = self.config.min_interval_secs;
+        let b = self.config.max_interval_secs;
+        let mu = self.config.mean_interval_secs;
+
+        if a >= b || mu <= 0.0 {
+            return Duration::from_secs_f64(mu.max(1.0));
+        }
+
         let mut rng = rand::thread_rng();
-        let u: f64 = rng.gen_range(0.0001..1.0);
-        let sample = -self.config.mean_interval_secs * u.ln();
-        let clamped = sample.clamp(self.config.min_interval_secs, self.config.max_interval_secs);
-        Duration::from_secs_f64(clamped)
+        let u: f64 = rng.gen_range(0.000001..0.999999);
+
+        // Truncated exponential inverse-CDF:
+        // t = -mu * ln(e^(-a/mu) - U * (e^(-a/mu) - e^(-b/mu)))
+        let exp_a = (-a / mu).exp();
+        let exp_b = (-b / mu).exp();
+        let cdf_term = exp_a - u * (exp_a - exp_b);
+        let sample = -mu * cdf_term.ln();
+        Duration::from_secs_f64(sample)
     }
 
     /// Generates a randomized dummy payload with CSPRNG bytes.

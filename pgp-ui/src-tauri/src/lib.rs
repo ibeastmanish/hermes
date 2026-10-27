@@ -115,10 +115,10 @@ async fn start_temporary_chat() -> Result<(Vec<u8>, Vec<u8>), String> {
 async fn save_vault(pub_key_bytes: Vec<u8>, priv_key_bytes: Vec<u8>, passphrase: String, path: String, app: AppHandle) -> Result<String, String> {
     let path = vault_path(&path, &app)?;
     blocking(move || {
-        let identity = aura::Identity {
-            public_key: aura::PublicKey { bytes: pub_key_bytes },
-            private_key: aura::PrivateKey { bytes: priv_key_bytes },
-        };
+        let identity = aura::Identity::new(
+            aura::PublicKey { bytes: pub_key_bytes },
+            aura::PrivateKey { bytes: priv_key_bytes },
+        );
         aura::save_identity_to_vault(&identity, &passphrase, &path)?;
         Ok(path.display().to_string())
     })
@@ -631,10 +631,10 @@ async fn unpack_authenticated_message(
     verified_contact_pub_keys: Vec<Vec<u8>>,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
     blocking(move || {
-        let recipient_identity = aura::Identity {
-            public_key: aura::PublicKey { bytes: recipient_pub_key_bytes },
-            private_key: aura::PrivateKey { bytes: recipient_priv_key_bytes },
-        };
+        let recipient_identity = aura::Identity::new(
+            aura::PublicKey { bytes: recipient_pub_key_bytes },
+            aura::PrivateKey { bytes: recipient_priv_key_bytes },
+        );
         let contacts: Vec<aura::PublicKey> = verified_contact_pub_keys
             .into_iter()
             .map(|bytes| aura::PublicKey { bytes })

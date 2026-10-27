@@ -45,7 +45,7 @@ flowchart TD
 |---|---|---|---|---|
 | **`Standard`** | Single Circuit | 64 KiB Chunks + Stop-and-Wait ACKs | **0% surplus** | High-security, low-bandwidth text, audio clips, and documents. |
 | **`Turbo`** | 2–3 Parallel Circuits | Parallel Work-Stealing Chunks | **0% surplus** | High-throughput transfers over stable Tor circuits (2–3× speedup). |
-| **`Fountain`** | 2–4 Parallel Circuits | Rateless Fountain Symbols (RFC 6330 style) | **~5% surplus** | Flaky, high-latency, or censored connections; zero tail latency. |
+| **`Fountain`** | 2–4 Parallel Circuits | Rateless Fountain Symbols (GF(2) Peeling + Elimination) | **~35–50% proactive surplus** | Flaky, high-latency, or censored connections; zero tail latency; survives losing 1 in 3 circuits (~33% symbol loss). |
 
 ---
 
@@ -123,7 +123,7 @@ sequenceDiagram
     Note over Sender: Step 2: Join Auxiliary Circuit 1
     Sender->>C1: FRAME_TYPE_CIRCUIT_JOIN (TransferID, CircuitIdx, AUTH_TAG)
     C1->>Receiver: Forward Join Request
-    Receiver->>Receiver: Verify AUTH_TAG against Manifest Root Hash
+    Receiver->>Receiver: Verify AUTH_TAG (Keyed HMAC via transfer_auth_key)
     Receiver->>C1: FRAME_TYPE_CIRCUIT_JOIN_ACK
     C1-->>Sender: Circuit 1 Joined
 
@@ -140,7 +140,7 @@ sequenceDiagram
    ```text
    [MAGIC (4B: HCTP) || TYPE (1B: 0x12) || TRANSFER_ID (8B) || CIRCUIT_INDEX (1B) || AUTH_TAG (16B)]
    ```
-3. **Session Association:** The receiver validates `AUTH_TAG` (derived from the manifest's root hash), binds the incoming stream to the active transfer session, and returns `FRAME_TYPE_CIRCUIT_JOIN_ACK`.
+3. **Session Association:** The receiver validates `AUTH_TAG` (derived via `derive_transfer_auth_key` and `compute_circuit_join_tag` using the manifest signature and root hash), binding the incoming stream to the active transfer session with unguessable cryptographic authentication, and returns `FRAME_TYPE_CIRCUIT_JOIN_ACK`.
 
 ---
 
@@ -193,15 +193,16 @@ flowchart TD
 
 ---
 
-## 💧 7. FountainEngine: Rateless Symbols & Two-Layer Verification
+## 💧 7. FountainEngine: Rateless Symbols & GF(2) Decoder
 
 * **Symbol Size:** $T = 1960\text{ bytes}$ (exact 4-cell packed frame).
 * **Systematic + Repair Symbols:** The first $K = \lceil \text{file\_len} / T \rceil$ symbols are systematic source slices. Repair symbols ($ESI \ge K$) are generated via deterministic $\text{GF}(2)$ XOR combination masks seeded by `transfer_id ^ sbn ^ esi`.
+* **Proactive Redundancy:** Transmits 50% proactive repair symbols by default, allowing the receiver to fully reconstruct the file even if 1 of 3 parallel Tor circuits abruptly dies (~33% symbol loss).
 * **Two-Layer Authentication:**
-  1. **Layer 1 (Per-Symbol MAC):** Every symbol frame carries a 16-byte SHA3-256 MAC tag over `(transfer_id || sbn || esi || payload)`. Injected or corrupted symbols are dropped immediately before entering the decoder.
-  2. **Layer 2 (Per-Block SHA3-256):** When $K$ symbols are received and decoded, the recovered block is checked against `manifest.chunk_hashes[sbn]`.
+  1. **Layer 1 (Keyed Per-Symbol MAC):** Every symbol frame carries a 16-byte HMAC/SHA3-256 tag computed with `transfer_auth_key` (derived from the manifest's non-malleable OpenPGP signature) over `(auth_key || transfer_id || sbn || esi || payload)`. Injected, unauthenticated, or corrupted symbols are dropped immediately before entering the decoder.
+  2. **Layer 2 (GF(2) Peeling & Elimination Decoder):** Solves linear equations over GF(2) as symbols arrive. Systematic symbols are ingested in $O(1)$ time and peeled from pending repair equations. Once $K$ linearly independent symbols are received, the decoder completes without requesting retransmissions and acknowledges `FRAME_TYPE_MANIFEST_ACK` (`BLOCK_DONE`).
   3. **Whole-File Integrity:** Final verification against `manifest.root_hash` before atomic commit.
-* **Zero Tail Latency:** If one circuit drops, no retransmission requests are needed. Surviving circuits continuously generate fresh ESIs until the receiver decodes the block and sends `FRAME_TYPE_BLOCK_DONE`.
+* **Zero Tail Latency:** Surviving circuits continuously generate fresh ESIs until the receiver decodes the block and sends the `BLOCK_DONE` completion signal.
 
 ---
 

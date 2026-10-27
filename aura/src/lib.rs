@@ -35,7 +35,7 @@ use rand::RngCore;
 /// Upon dropping, both the mask and masked data are securely zeroized.
 /// Calling `unmask()` returns a `Zeroizing<Vec<u8>>` ensuring that the
 /// temporary plaintext allocation is also zeroized upon drop.
-#[derive(Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct MaskedMemory {
     mask: Vec<u8>,
     masked_data: Vec<u8>,
@@ -92,11 +92,23 @@ pub fn protect_process() {
     // Stub for non-Windows platforms
 }
 
-#[derive(Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct Identity {
     #[zeroize(skip)]
     pub public_key: PublicKey,
     pub private_key: PrivateKey,
+    pub masked_key: MaskedMemory,
+}
+
+impl Identity {
+    pub fn new(public_key: PublicKey, private_key: PrivateKey) -> Self {
+        let masked_key = MaskedMemory::new(&private_key.bytes);
+        Self {
+            public_key,
+            private_key,
+            masked_key,
+        }
+    }
 }
 
 /// Creates a new OpenPGP identity, its secret keys protected by `passphrase`.
@@ -122,9 +134,11 @@ pub fn create_identity(passphrase: &str, user_id: &str, algo: &str) -> Result<Id
     let private_bytes = cert.as_tsk().to_vec()?;
     let public_bytes = cert.to_vec()?;
 
+    let masked_key = MaskedMemory::new(&private_bytes);
     Ok(Identity {
         public_key: PublicKey { bytes: public_bytes },
         private_key: PrivateKey { bytes: private_bytes },
+        masked_key,
     })
 }
 
@@ -388,17 +402,28 @@ pub fn verify_message(message: &[u8], signature: &[u8], public_key: &PublicKey) 
     Ok(true)
 }
 
-/// Extracts and normalizes the OpenPGP certificate fingerprint to a 32-byte array (left-aligned).
+/// Extracts and normalizes the OpenPGP certificate fingerprint to a 32-byte cryptographic identifier.
 ///
-/// V4 fingerprints are 20 bytes (SHA-1) and padded with 12 trailing zero bytes.
-/// V5/V6 fingerprints are 32 bytes (SHA-256) and occupy the full 32 bytes.
+/// If the native certificate fingerprint is 32 bytes (V5/V6 OpenPGP, SHA-256), it is used directly.
+/// If the fingerprint is 20 bytes (V4 OpenPGP, SHA-1), it is hashed via SHA3-256 with domain separation
+/// to produce a uniform 32-byte collision-resistant identifier without predictable trailing zeros.
 pub fn cert_fingerprint_32(cert: &sequoia_openpgp::Cert) -> [u8; 32] {
     let binding = cert.fingerprint();
     let raw = binding.as_bytes();
-    let mut fp = [0u8; 32];
-    let len = raw.len().min(32);
-    fp[..len].copy_from_slice(&raw[..len]);
-    fp
+    if raw.len() == 32 {
+        let mut fp = [0u8; 32];
+        fp.copy_from_slice(raw);
+        fp
+    } else {
+        use sha3::{Digest, Sha3_256};
+        let mut hasher = Sha3_256::new();
+        hasher.update(b"hermes-openpgp-fp32-v2:");
+        hasher.update(raw);
+        let digest = hasher.finalize();
+        let mut fp = [0u8; 32];
+        fp.copy_from_slice(&digest);
+        fp
+    }
 }
 
 /// Extracts and normalizes the fingerprint of a PublicKey to 32 bytes.
@@ -679,9 +704,11 @@ pub fn start_temporary_chat() -> Result<Identity> {
     let private_bytes = cert.as_tsk().to_vec()?;
     let public_bytes = cert.to_vec()?;
 
+    let masked_key = MaskedMemory::new(&private_bytes);
     Ok(Identity {
         public_key: PublicKey { bytes: public_bytes },
         private_key: PrivateKey { bytes: private_bytes },
+        masked_key,
     })
 }
 
@@ -733,9 +760,11 @@ fn parse_vault_identity(plaintext: &[u8]) -> Result<Identity> {
     }
     let priv_bytes = plaintext[priv_len_start + 4..priv_len_start + 4 + priv_len].to_vec();
 
+    let masked_key = MaskedMemory::new(&priv_bytes);
     Ok(Identity {
         public_key: PublicKey { bytes: pub_bytes },
         private_key: PrivateKey { bytes: priv_bytes },
+        masked_key,
     })
 }
 
@@ -956,11 +985,20 @@ pub fn load_identity_from_vault(passphrase: &str, path: &Path) -> Result<Identit
 }
 
 /// Creates a 48-byte Master Lock verification record: 16-byte random salt + 32-byte Argon2id hash.
+/// Uses calibrated Argon2id parameters (64 MiB RAM, 3 iterations) to resist GPU/ASIC offline attacks.
 pub fn create_app_lock_record(password: &str) -> Result<Vec<u8>> {
     let mut salt = [0u8; 16];
     rand::thread_rng().fill(&mut salt);
     let mut hash_bytes = [0u8; 32];
-    Argon2::default()
+    let params = argon2::Params::new(
+        VAULT_DEFAULT_M_COST,
+        VAULT_DEFAULT_T_COST,
+        VAULT_DEFAULT_P_COST,
+        Some(32),
+    )
+    .map_err(|e| anyhow::anyhow!("Argon2 params error: {e}"))?;
+    let argon2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    argon2
         .hash_password_into(password.as_bytes(), &salt, &mut hash_bytes)
         .map_err(|e| anyhow::anyhow!("Argon2 error: {e}"))?;
 
@@ -970,7 +1008,7 @@ pub fn create_app_lock_record(password: &str) -> Result<Vec<u8>> {
     Ok(record)
 }
 
-/// Verifies a password against a 48-byte Master Lock record.
+/// Verifies a password against a 48-byte Master Lock record using constant-time comparison.
 pub fn verify_app_lock_record(password: &str, record: &[u8]) -> Result<bool> {
     if record.len() < 48 {
         return Ok(false);
@@ -979,11 +1017,27 @@ pub fn verify_app_lock_record(password: &str, record: &[u8]) -> Result<bool> {
     let expected_hash = &record[16..48];
 
     let mut actual_hash = [0u8; 32];
-    Argon2::default()
-        .hash_password_into(password.as_bytes(), salt, &mut actual_hash)
-        .map_err(|e| anyhow::anyhow!("Argon2 error: {e}"))?;
+    // Check calibrated Argon2id first
+    if let Ok(params) = argon2::Params::new(
+        VAULT_DEFAULT_M_COST,
+        VAULT_DEFAULT_T_COST,
+        VAULT_DEFAULT_P_COST,
+        Some(32),
+    ) {
+        let argon2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+        if argon2.hash_password_into(password.as_bytes(), salt, &mut actual_hash).is_ok()
+            && constant_time_eq(&actual_hash, expected_hash)
+        {
+            return Ok(true);
+        }
+    }
 
-    Ok(actual_hash == expected_hash)
+    // Fallback verification for legacy records generated with Argon2::default()
+    if Argon2::default().hash_password_into(password.as_bytes(), salt, &mut actual_hash).is_ok() {
+        return Ok(constant_time_eq(&actual_hash, expected_hash));
+    }
+
+    Ok(false)
 }
 
 #[cfg(test)]

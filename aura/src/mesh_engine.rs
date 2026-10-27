@@ -68,8 +68,10 @@ pub const MAX_MESSAGE_BYTES: usize = MAX_CHAT_MESSAGE_BYTES;
 pub const READ_CHUNK_SIZE: usize = 8 * 1024;
 /// Timeout for reading any single chunk from an incoming stream (30s).
 pub const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Header read timeout (5s) to mitigate slowloris listener permit starvation.
+pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum concurrent incoming streams processed simultaneously.
-pub const MAX_CONCURRENT_STREAMS: usize = 32;
+pub const MAX_CONCURRENT_STREAMS: usize = 128;
 /// How long to wait for a peer's onion service (descriptor lookup + rendezvous).
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Resolved through Tor to prove a full circuit works (see `check_circuits`).
@@ -864,6 +866,11 @@ impl TorMeshNode {
     /// The service key is kept in Arti's keystore, so the address is stable across restarts.
     /// Peers can reach it once its descriptor is published; `status().onion` reports that.
     pub async fn start_hidden_service(&self) -> Result<String> {
+        self.start_hidden_service_with_auth(&[]).await
+    }
+
+    /// Launch our onion service with optional client authorization keys for Tor v3 `restricted_discovery`.
+    pub async fn start_hidden_service_with_auth(&self, auth_keys: &[[u8; 32]]) -> Result<String> {
         use safelog::DisplayRedacted;
         use tor_hsservice::config::OnionServiceConfigBuilder;
 
@@ -876,6 +883,22 @@ impl TorMeshNode {
         builder.nickname(nickname);
         #[cfg(feature = "hs-pow-full")]
         builder.enable_pow(true);
+
+        if !auth_keys.is_empty() {
+            use tor_hscrypto::pk::HsClientDescEncKey;
+            use tor_hsservice::config::restricted_discovery::HsClientNickname;
+            use tor_llcrypto::pk::curve25519::PublicKey as Curve25519PublicKey;
+
+            let rd = builder.restricted_discovery();
+            rd.enabled(true);
+            for (idx, &key_bytes) in auth_keys.iter().enumerate() {
+                let client_nick: HsClientNickname = format!("client{idx}").parse()?;
+                let curve_pk = Curve25519PublicKey::from(key_bytes);
+                let client_desc_key = HsClientDescEncKey::from(curve_pk);
+                rd.static_keys().access().push((client_nick, client_desc_key));
+            }
+        }
+
         let svc_config = builder
             .build()
             .map_err(|e| anyhow!("Onion service config failed: {e}"))?;
@@ -1201,9 +1224,11 @@ pub async fn read_framed_message_with_timeouts<R: tokio::io::AsyncRead + Unpin>(
     chunk_idle_timeout: Duration,
     custom_overall_deadline: Option<Duration>,
 ) -> Result<(Vec<u8>, usize)> {
-    // Step 1: Read Magic (4 bytes) with chunk_idle_timeout
+    let header_timeout = chunk_idle_timeout.min(HEADER_READ_TIMEOUT);
+
+    // Step 1: Read Magic (4 bytes) with bounded header_timeout
     let mut magic = [0u8; 4];
-    tokio::time::timeout(chunk_idle_timeout, stream.read_exact(&mut magic))
+    tokio::time::timeout(header_timeout, stream.read_exact(&mut magic))
         .await
         .map_err(|_| anyhow!("Timeout reading frame magic"))?
         .context("Failed to read frame magic")?;
@@ -1212,9 +1237,9 @@ pub async fn read_framed_message_with_timeouts<R: tokio::io::AsyncRead + Unpin>(
         bail!("Invalid frame magic; expected HPAD, got {:?}", magic);
     }
 
-    // Step 2: Read payload_len (4 bytes LE) with chunk_idle_timeout
+    // Step 2: Read payload_len (4 bytes LE) with bounded header_timeout
     let mut len_buf = [0u8; 4];
-    tokio::time::timeout(chunk_idle_timeout, stream.read_exact(&mut len_buf))
+    tokio::time::timeout(header_timeout, stream.read_exact(&mut len_buf))
         .await
         .map_err(|_| anyhow!("Timeout reading payload length"))?
         .context("Failed to read payload length")?;
@@ -1224,9 +1249,9 @@ pub async fn read_framed_message_with_timeouts<R: tokio::io::AsyncRead + Unpin>(
         bail!("Invalid payload length: {payload_len} (max {MAX_CHAT_MESSAGE_BYTES})");
     }
 
-    // Step 2b: Read padded_size (4 bytes LE) with chunk_idle_timeout
+    // Step 2b: Read padded_size (4 bytes LE) with bounded header_timeout
     let mut pad_buf = [0u8; 4];
-    tokio::time::timeout(chunk_idle_timeout, stream.read_exact(&mut pad_buf))
+    tokio::time::timeout(header_timeout, stream.read_exact(&mut pad_buf))
         .await
         .map_err(|_| anyhow!("Timeout reading padded size"))?
         .context("Failed to read padded size")?;
@@ -1656,7 +1681,7 @@ mod tests {
     #[tokio::test]
     async fn test_stream_semaphore_concurrency_cap_and_drop() {
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STREAMS));
-        assert_eq!(sem.available_permits(), 32);
+        assert_eq!(sem.available_permits(), MAX_CONCURRENT_STREAMS);
 
         let mut permits = Vec::new();
         for _ in 0..MAX_CONCURRENT_STREAMS {
@@ -1667,9 +1692,9 @@ mod tests {
 
         assert_eq!(sem.available_permits(), 0);
 
-        // 33rd permit attempt must fail without blocking or panicking
+        // Excess permit attempt must fail without blocking or panicking
         let excess_attempt = sem.clone().try_acquire_owned();
-        assert!(excess_attempt.is_err(), "33rd connection attempt must be rejected");
+        assert!(excess_attempt.is_err(), "Excess connection attempt must be rejected");
 
         // Release 1 permit
         permits.pop();
@@ -1679,7 +1704,7 @@ mod tests {
         let new_permit = sem.clone().try_acquire_owned();
         assert!(new_permit.is_ok());
 
-        // Clean drop of all permits returns capacity to 32
+        // Clean drop of all permits returns capacity to MAX_CONCURRENT_STREAMS
         drop(permits);
         drop(new_permit);
         assert_eq!(sem.available_permits(), MAX_CONCURRENT_STREAMS);

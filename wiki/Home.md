@@ -62,7 +62,7 @@ graph TD
 |---|---|---|
 | **[Aura Engine Architecture](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Aura-Engine-Architecture.md)** | Core engine runtime, embedded Tor Arti client, pluggable transports, resilient bootstrap, and circuit failover. | `aura::mesh_engine`, `tor-guardmgr` patches, Lyrebird sidecars, stealth hidden services. |
 | **[Hermes ID Specification](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Hermes-ID-Specification.md)** | Canonical 97-byte compact identity format, Base32 encoding, CRC32 checksum, and Restricted Discovery. | `aura::hermes_id`, Layer-2 stealth descriptors, HSDir metadata shielding, dual-mode UI. |
-| **[Wire Protocol & Traffic Padding](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Wire-Protocol-&-Traffic-Padding.md)** | HPAD framing, 514-byte cell-aligned quantization, zero-heap stack drain, 32-permit DoS semaphore, and Murmur cover traffic. | `aura::mesh_engine`, `HPAD` protocol, `MurmurEngine`, connection request queue. |
+| **[Wire Protocol & Traffic Padding](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Wire-Protocol-&-Traffic-Padding.md)** | HPAD framing, 514-byte cell-aligned quantization, zero-heap stack drain, 128-permit DoS semaphore with 5s header timeout, and Murmur cover traffic. | `aura::mesh_engine`, `HPAD` protocol, `MurmurEngine`, connection request queue. |
 | **[CTP & Fountain Transfer Architecture](file:///c:/Users/yajath%20krushna/pgp-software/wiki/CTP-Fountain-Transfer-Architecture.md)** | Concurrent Tor Transfer Protocol (CTP), 64 KiB chunks, work-stealing Turbo pipeline, and rateless 4-cell fountain coding. | `aura::transfer`, `StandardEngine`, `TurboEngine`, `FountainEngine`, `CircuitScheduler`. |
 | **[Cryptographic Vault & Memory Guard](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Cryptographic-Vault-&-Memory-Guard.md)** | Authenticated local storage, Argon2id key derivation, XChaCha20-Poly1305 AEAD, `MaskedMemory` XOR pads, and anti-debug. | `aura::lib`, `AVLT` vault, `MaskedMemory`, `zeroize`, Win32 anti-debug. |
 | **[Security Architecture & Threat Model](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Security-Architecture-&-Threat-Model.md)** | Formal adversary models (ADV-1 to ADV-6), defense matrix, cryptographic invariants, and security boundaries. | Threat modeling, passive/active network defense, memory forensics, HSDir harvesting. |
@@ -87,13 +87,13 @@ graph TD
 ### 3. Cell-Aligned Wire Framing & Murmur Cover Traffic
 * **514-Byte Tor Link Cell Alignment:** The `HPAD` binary framing calculates exact multiples of 498 payload bytes ($\text{Bucket}(n) \in \{498\text{ B}, 996\text{ B}, 1992\text{ B}, \dots\}$), completely eliminating fractional Tor cells and defeating packet-size profiling.
 * **Zero-Heap Stack Drain:** Network ingress streams process and discard incoming frames on the stack without intermediate heap reallocations, defeating memory bloat and Slowloris socket exhaustion.
-* **Murmur Cover Traffic Engine:** Autonomous Poisson-distributed dummy frames ($\mu = 45\text{ s}$, clamped $[15\text{ s}, 90\text{ s}]$) mask conversational gaps, frustrating traffic analysis and idle-state timing detection.
-* **Anti-Flood Authorization Gating:** Incoming connection attempts are bounded by a 32-permit DoS semaphore and throttled through an interactive Accept/Decline queue capped at 5 pending requests.
+* **Murmur Cover Traffic Engine:** Continuous dummy frames sampled from a truncated exponential distribution ($\mu = 45\text{ s}$, $[15\text{ s}, 90\text{ s}]$) mask conversational gaps, frustrating traffic analysis and idle-state timing detection with smooth probability density.
+* **Anti-Flood Authorization Gating:** Incoming connection attempts are bounded by a 128-permit DoS semaphore with 5-second header deadlines, and throttled through an interactive Accept/Decline queue capped at 5 pending requests.
 
 ### 4. High-Throughput Concurrent Transfer Protocol (CTP)
 * **Standard Mode:** Sequential 64 KiB chunk streaming with stop-and-wait ACKs for minimal-footprint transfers (0% overhead).
 * **Turbo Mode:** Dynamic multi-circuit streaming (2–3 parallel circuits) utilizing an atomic work-stealing queue and pre-allocated file sinks (0% overhead, 2–3× throughput).
-* **Fountain Mode:** Rateless erasure-coded symbols ($T = 1960\text{ bytes}$, calibrated to fill exactly 4 Tor cells) generated via systematic + repair symbols. Transfers succeed across 2–4 parallel circuits with zero retransmission round-trips and resilience against single-circuit drops (~5% data surplus).
+* **Fountain Mode:** Rateless erasure-coded symbols ($T = 1960\text{ bytes}$, calibrated to fill exactly 4 Tor cells) generated via systematic + repair symbols with 50% redundancy and full GF(2) Gaussian elimination decoder. Transfers succeed across 2–4 parallel circuits with zero retransmission round-trips and complete survival against single-circuit drops.
 
 ### 5. Authenticated Vaults & Anti-Forensics
 * **Argon2id + XChaCha20-Poly1305 (`AVLT`):** Vault storage hardened with memory-intensive key derivation (64 MiB RAM, 3 iterations) and 192-bit extended nonce AEAD authenticated additional data (AAD).

@@ -100,17 +100,27 @@ To guarantee that an adversary cannot alter any sub-component of a peer's identi
 
 $$\text{Commitment} = \text{SHA3-256}\Big(\mathtt{"hermes\text{-}id\text{-}v2"} \parallel \text{PGP\_Fingerprint} \parallel \text{Noise\_Static\_PubKey} \parallel \text{Client\_Auth\_PubKey}\Big)$$
 
-### Short Verification Code (Human-Verifiable Fingerprint)
-To enable out-of-band verification over voice, printed paper, or physical meeting, Aura derives a 6-digit verification code (`XXX-XXX`) from the commitment hash:
-
+### Short Verification Code & 64-bit SAS Token
+To enable out-of-band verification over voice, printed paper, or physical meeting:
+1. **Human-Friendly 6-Digit Code:**
 ```rust
 pub fn bundle_commitment_fingerprint(commitment: &[u8; 32]) -> String {
     let val = u32::from_be_bytes([commitment[0], commitment[1], commitment[2], commitment[3]]) % 1_000_000;
     format!("{:03}-{:03}", val / 1000, val % 1000)
 }
 ```
+2. **High-Entropy 64-Bit SAS Token (Grind-Resistant):**
+To completely eliminate birthday or brute-force key-grinding risks ($2^{64}$ work factor), Aura provides `bundle_commitment_sas`:
+```rust
+pub fn bundle_commitment_sas(commitment: &[u8; 32]) -> String {
+    let hex_str = hex::encode(&commitment[0..8]);
+    format!("{}-{}-{}-{}", &hex_str[0..4], &hex_str[4..8], &hex_str[8..12], &hex_str[12..16])
+}
+```
+If Alice and Bob compare their 64-bit SAS tokens and they match, both users are cryptographically guaranteed that no man-in-the-middle has altered their keys.
 
-If Alice and Bob compare their 6-digit codes and they match, both users are cryptographically guaranteed that no man-in-the-middle has altered their keys.
+### Curve25519 Key Derivation
+All client-authorization keys and Noise static keys bound within Hermes ID are mathematically valid Curve25519 points (`[u8; 32]`) derived via clamped scalars (`derive_curve25519_keypair`) or generated with CSPRNG. Their private keys are strictly retained, enabling real Tor v3 `restricted_discovery` across both default and per-contact hidden services.
 
 ---
 

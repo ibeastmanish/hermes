@@ -16,11 +16,11 @@ graph TD
         direction TB
         AppLayer["Application Layer:<br/>Context-Bound Sign-Then-Encrypt Envelope<br/>(Recipient FP + Timestamp + Nonce + Payload)"]
         SessionLayer["Session Layer:<br/>Noise_XX Forward Secrecy Ratchets<br/>(X25519 + ChaCha20-Poly1305 + BLAKE2s)"]
-        CoverLayer["Traffic Obfuscation Layer:<br/>Murmur Poisson-Distributed Cover Traffic<br/>(μ = 45s, clamped [15s, 90s])"]
+        CoverLayer["Traffic Obfuscation Layer:<br/>Murmur Continuous Truncated-Exponential Cover Traffic<br/>(μ = 45s, truncated [15s, 90s])"]
         FramingLayer["Framing Layer:<br/>HPAD 514B Tor Cell Alignment<br/>(Quantized Multiples of 498 Bytes)"]
         NetworkLayer["Network & Routing Layer:<br/>Pure-Rust Arti Tor v3 Onion Services<br/>+ Restricted Discovery (Layer-2 Descriptor Encryption)"]
         CircuitLayer["Circuit Hardening Layer:<br/>Per-Contact IsolationTokens<br/>+ Vanguards-Lite Guard Pinning"]
-        StorageLayer["Storage & Memory Protection:<br/>AVLT v2 Vault (Argon2id 64 MiB + XChaCha20-Poly1305)<br/>+ MaskedMemory XOR Pads & ZeroizeOnDrop"]
+        StorageLayer["Storage & Memory Protection:<br/>AVLT v2 Vault (Argon2id 64 MiB, p=1 + XChaCha20-Poly1305)<br/>+ MaskedMemory XOR Pads & ZeroizeOnDrop"]
     end
 
     AppLayer --> SessionLayer
@@ -57,7 +57,7 @@ We classify potential adversaries according to their positioning, computational 
   This standardizes packet sizes into discrete geometric buckets:
   $$\text{Bucket}(n) \in \{498\text{ B}, 996\text{ B}, 1992\text{ B}, 3984\text{ B}, 7968\text{ B}, \dots\}$$
   eliminating fractional Tor cells and defeating packet-size profiling.
-* **"Murmur" Poisson-Distributed Cover Traffic:** Active Noise sessions periodically transmit genuine cell-aligned dummy frames (`FRAME_TYPE_COVER = 0x01`) governed by an exponential inter-arrival distribution ($T = -\mu \ln(U)$, mean $\mu = 45\text{s}$, clamped to $[15\text{s}, 90\text{s}]$). Observers cannot distinguish active chat from idling channels.
+* **"Murmur" Continuous Truncated-Exponential Cover Traffic:** Active Noise sessions periodically transmit genuine cell-aligned dummy frames (`FRAME_TYPE_COVER = 0x01`) governed by continuous inverse-CDF sampling from a truncated exponential distribution over $[15\text{s}, 90\text{s}]$ with mean $\mu = 45\text{s}$ ($T = -\mu \ln(e^{-a/\mu} - U(e^{-a/\mu} - e^{-b/\mu}))$). This eliminates boundary clustering spikes at 15s and 90s, ensuring passive network observers cannot distinguish active conversation from idling channels.
 
 ### 3.2 Malicious Tor Directory Relays (HSDirs) (Mitigates ADV-2)
 * **Restricted Discovery (Layer-2 Descriptor Encryption):** Standard Tor onion services publish descriptors in plaintext to HSDir relays, leaking service uptime and hostnames. Aura hidden services enable `restricted_discovery`, encrypting the onion descriptor with an authorized client's 32-byte X25519 key. Untrusted directory relays and internet crawlers cannot decrypt the descriptor and perceive the service as completely non-existent.
@@ -70,6 +70,7 @@ We classify potential adversaries according to their positioning, computational 
 * **Noise_XX Forward Secrecy Ratchets:** All stream communication executes inside a mutually authenticated `Noise_XX_25519_ChaChaPoly_BLAKE2s` handshake.
 * Ephemeral keys are wiped immediately upon transition to transport mode.
 * Monotonically ratcheted symmetric keys ensure that even if long-term identity keys are compromised in the future, past communications cannot be decrypted.
+* **Precomputed Responder Signature Caching:** To defend against asymmetric CPU-exhaustion DoS attacks, the Noise responder precomputes and caches the detached OpenPGP signature over its static Noise public key upon initialization. Unauthenticated connection probes receive message 2 with zero real-time CPU signature overhead, eliminating DoS amplification vectors.
 
 ```mermaid
 sequenceDiagram
@@ -98,12 +99,12 @@ sequenceDiagram
 * **In-Memory Sliding Nonce Cache (`ReplayNonceCache`):** Observed 16-byte random nonces are recorded in a thread-safe sliding cache. Duplicate nonces within the active window are dropped immediately.
 
 ### 3.7 Connection Flooding & DoS Defense (Mitigates ADV-4 & ADV-6)
-* **32-Permit Ingress Semaphore:** Aura strictly caps concurrent incoming rendezvous streams to 32. Excess connection attempts are dropped without entering heap memory.
+* **128-Permit Ingress Semaphore & 5s Header Timeout:** Aura strictly caps concurrent incoming rendezvous streams to 128. Unauthenticated streams that fail to deliver a valid framed header within 5 seconds (`HEADER_READ_TIMEOUT`) are dropped immediately, defeating slowloris permit exhaustion before heap allocation.
 * **Bounded Connection Request Queue (Max 5 Pending):** Unknown peers attempting to connect are buffered in a queue capped at 5 pending requests. The user must manually **Accept** or **Decline** before any session or transfer is authorized.
 * **Proof-of-Work (PoW) Introduction Circuit Defense (Tor Prop 327):** Under elevated load, onion services require connecting clients to solve Equi-X / HashX memory-hard CPU puzzles before rendezvous circuits are accepted.
 
 ### 3.8 Forensic Disk & RAM Extraction (Mitigates ADV-5)
-* **Hardened Vault Architecture (`AVLT` v2):** Key derivation via Argon2id with 64 MiB RAM, 3 iterations, 4 threads, and XChaCha20-Poly1305 authenticated encryption with header AAD binding.
+* **Hardened Vault Architecture (`AVLT` v2):** Key derivation via Argon2id with 64 MiB RAM, 3 iterations, 1 lane ($p=1$, calibrated for cross-platform deterministic memory guarantees), and XChaCha20-Poly1305 authenticated encryption with 60-byte header AAD binding and constant-time password verification.
 * **Zero Disk Forensics for Ephemeral Keys:** Onion service keys are stored encrypted in the local vault and injected into Arti's keystore in RAM only upon unlock. On app shutdown or lock, plaintext keys are overwritten with zeros, flushed via `sync_all()`, and unlinked.
 * **`MaskedMemory` XOR Obfuscation:** Plaintext secrets in RAM are immediately split into random XOR masks, reconstructed only during active crypto operations, and zeroized on drop.
 * **Process Anti-Debugging Protection:** On Windows, active Win32 debugger checks (`IsDebuggerPresent`, `CheckRemoteDebuggerPresent`) terminate execution immediately if memory inspection tools attach.
@@ -130,16 +131,16 @@ The following threats are outside the security boundaries of Hermes and Aura and
 | Threat / Attack Vector | Target Adversary | Aura Countermeasure | Invariant Guaranteed |
 |---|---|---|---|
 | **DPI / ISP Packet Size Profiling** | ADV-1 | 514B Cell-Aligned HPAD Quantization | Wire size is exact multiple of 498B; zero fractional cell leakage. |
-| **Conversational Timing Analysis** | ADV-1 | Murmur Poisson Cover Engine | Continuous dummy frames mask active vs idle chatter. |
+| **Conversational Timing Analysis** | ADV-1 | Murmur Truncated-Exp Cover Engine | Continuous dummy frames mask active vs idle chatter with smooth probability density. |
 | **HSDir Service Harvesting** | ADV-2 | Restricted Discovery (Client-Auth) | Onion descriptors encrypted with X25519 key; invisible to relays. |
 | **Guard Discovery via Middles** | ADV-2 | Vanguards-Lite (Prop 333/292) | Pins 4 L2 middle guards for 1–12 days; prevents path unraveling. |
 | **Cross-Contact Circuit Tracing**| ADV-2 | Per-Contact `IsolationToken` | Independent circuits; traffic with Alice never shares hops with Bob. |
 | **Wire Eavesdropping / MITM** | ADV-3 | Noise_XX Symmetric Ratchets | Perfect Forward Secrecy; past traffic secure against key theft. |
 | **Surreptitious Message Forwarding**| ADV-4 | Sign-Then-Encrypt Envelope | Recipient fingerprint bound inside signature; cannot be re-addressed. |
 | **Message Replay Attacks** | ADV-3 | ReplayNonceCache ($\pm 300$s Window) | Replayed packets dropped immediately; duplicate nonces rejected. |
-| **Connection Request Flooding** | ADV-4 | Bounded Queue (Max 5) + Accept/Decline | Unknown peers cannot flood node; explicit user authorization required. |
+| **Connection Request Flooding** | ADV-4 | 128 Permits + 5s Timeout + Bounded Queue | Slowloris probes dropped in 5s; unknown peers held in bounded queue for user decision. |
 | **Introduction Circuit DoS** | ADV-6 | Equi-X / HashX PoW (Prop 327) | Clients must solve memory-hard puzzle before circuit allocation. |
-| **Offline Disk Extraction** | ADV-5 | AVLT v2 Vault (Argon2id 64 MiB) | Hardware-synced atomic commit, zero plaintext keys on disk. |
+| **Offline Disk Extraction** | ADV-5 | AVLT v2 Vault (Argon2id 64 MiB, p=1) | Hardware-synced atomic commit, zero plaintext keys on disk. |
 | **Live RAM Inspection / Dumps** | ADV-5 | MaskedMemory XOR Pads + Zeroize | Secrets stored as XOR split; erased with zeros on drop. |
 
 ---
