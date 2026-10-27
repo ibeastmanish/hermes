@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Globe, RefreshCw, Send, ShieldCheck, ShieldAlert, Check, Copy, Wifi, WifiOff, Link2, Key, Lock, BookUser, Share2, Ban, X, Flame, Timer, Paperclip, Zap, UploadCloud, AlertTriangle, FileText } from 'lucide-react';
+import { Globe, RefreshCw, Send, ShieldCheck, ShieldAlert, Check, Copy, Wifi, WifiOff, Link2, Key, Lock, BookUser, Share2, Ban, X, Flame, Timer, Paperclip, Zap, UploadCloud, AlertTriangle, FileText, ChevronDown } from 'lucide-react';
 import { getTransferMode, getTransferCircuits } from '../prefs';
 import './SecureChat.css';
 import { toHex, fromHex, textBytes } from '../hex';
@@ -31,6 +31,19 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
   const [draft, setDraft] = useState('');
   const [messages, setMessages] = useState([]);
   const [copied, setCopied] = useState(false);
+  const [hermesId, setHermesId] = useState('');
+  const [copiedHermes, setCopiedHermes] = useState(false);
+  const [showAdvancedConnection, setShowAdvancedConnection] = useState(false);
+
+  useEffect(() => {
+    if (onionAddress && keys?.pub) {
+      invoke('format_hermes_id', { onion: onionAddress, pubKeyHex: keys.pub })
+        .then(hid => setHermesId(hid))
+        .catch(err => console.error('Failed to compute Hermes ID:', err));
+    } else {
+      setHermesId('');
+    }
+  }, [onionAddress, keys?.pub]);
   const [sending, setSending] = useState(false);
   const [showPhoneBook, setShowPhoneBook] = useState(false);
   const [pendingRequests, setPendingRequests] = useState([]);
@@ -712,39 +725,88 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
           56-character v3 onion address always fits (it wraps inside its box). */}
       <div style={{ padding: '1rem 1.25rem', background: 'var(--inset-strong)', borderBottom: '1px solid var(--panel-border)', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
 
-        {/* Your Tor Onion */}
+        {/* Your Shielded Hermes ID (Default) */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', minWidth: 0 }}>
-          <div style={{ fontSize: '11px', color: 'var(--success)', display: 'flex', alignItems: 'center', gap: '4px' }}>
-            <Globe size={13}/> Your Local Tor Node Service:
+          <div style={{ fontSize: '11px', color: 'var(--success)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <span style={{ display: 'flex', alignItems: 'center', gap: '5px', fontWeight: 600 }}>
+              <ShieldCheck size={14} color="var(--success)"/> Your Shielded Hermes ID (Stealth & Anti-Snoop):
+            </span>
+            <button
+              onClick={() => setShowAdvancedConnection(prev => !prev)}
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: 'var(--text-secondary)',
+                fontSize: '11px',
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '4px',
+                padding: '2px 4px'
+              }}
+              title="Toggle raw Tor .onion address and PGP public key"
+            >
+              <ChevronDown size={13} style={{ transform: showAdvancedConnection ? 'rotate(180deg)' : 'none', transition: 'transform 0.2s ease' }} />
+              {showAdvancedConnection ? 'Hide Advanced Details' : 'Advanced Connection Details'}
+            </button>
           </div>
+
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', background: 'var(--surface-2)', padding: '8px 8px 8px 12px', borderRadius: '6px', border: '1px solid var(--panel-border)', minWidth: 0 }}>
-            <div title={myId} style={{ flex: 1, minWidth: 0, fontFamily: 'var(--font-mono)', color: 'var(--text-primary)', fontSize: '13px', lineHeight: 1.5, wordBreak: 'break-all', overflowWrap: 'anywhere' }}>
-              {myId}
+            <div title={hermesId || myId} style={{ flex: 1, minWidth: 0, fontFamily: 'var(--font-mono)', color: 'var(--text-primary)', fontSize: '12px', lineHeight: 1.5, wordBreak: 'break-all', overflowWrap: 'anywhere' }}>
+              {hermesId || (onionAddress ? (keys?.pub ? 'Generating Hermes ID...' : 'Load identity to generate Hermes ID') : myId)}
             </div>
-            <ClickSpark sparkColor="var(--success)" sparkCount={8}>
-              <button onClick={() => copyToClipboard(onionAddress)} disabled={!onionAddress} title="Copy onion address" style={{ flex: 'none', background: 'var(--tint-strong)', border: 'none', color: 'var(--text-primary)', padding: '5px 10px', borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11px', fontWeight: 500 }}>
-                {copied ? <Check size={13} color="var(--success)"/> : <Copy size={13}/>}
-                {copied ? 'Copied' : 'Copy'}
-              </button>
-            </ClickSpark>
-            <ClickSpark sparkColor="var(--accent)" sparkCount={8}>
-              <button onClick={onCopyPublicKey} disabled={!keys?.pub} title={keys?.pub ? 'Copy your public key for your peer' : 'Create or load an identity first'} style={{ flex: 'none', background: 'var(--tint-strong)', border: 'none', color: 'var(--text-primary)', padding: '5px 10px', borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11px', fontWeight: 500 }}>
-                <Key size={13}/> Copy Public Key
-              </button>
-            </ClickSpark>
-            <ClickSpark sparkColor="var(--accent)" sparkCount={8}>
-              <button onClick={copyHermesId} disabled={!onionAddress || !keys?.pub} title={onionAddress && keys?.pub ? "Copy combined Hermes ID (onion + public key)" : "Requires active Tor onion address and PGP public key"} style={{ flex: 'none', background: 'var(--tint-strong)', border: 'none', color: 'var(--text-primary)', padding: '5px 10px', borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11px', fontWeight: 500 }}>
-                <Share2 size={13}/> Copy Hermes ID
+            <ClickSpark sparkColor="var(--accent)" sparkCount={10}>
+              <button 
+                onClick={copyHermesId} 
+                disabled={!onionAddress || !keys?.pub} 
+                title={onionAddress && keys?.pub ? "Copy unified Hermes ID (shields metadata & binds PGP key)" : "Requires active Tor node and PGP key"} 
+                style={{ flex: 'none', background: 'var(--accent)', border: 'none', color: 'var(--on-accent)', padding: '6px 14px', borderRadius: '5px', display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', fontWeight: 600, cursor: 'pointer' }}
+              >
+                {copiedHermes ? <Check size={13} color="var(--on-accent)"/> : <Share2 size={13}/>}
+                {copiedHermes ? 'Copied Hermes ID' : 'Copy Hermes ID'}
               </button>
             </ClickSpark>
           </div>
+
+          {/* Advanced / Raw Onion & PGP Key Dropdown Drawer */}
+          {showAdvancedConnection && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', background: 'var(--surface-1)', padding: '10px 12px', borderRadius: '6px', border: '1px dashed var(--panel-border)', marginTop: '2px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0, flex: '1 1 240px' }}>
+                  <span style={{ fontSize: '10px', color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '0.5px', fontWeight: 600 }}>Raw Tor .onion Address:</span>
+                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--text-primary)', wordBreak: 'break-all' }}>{onionAddress || 'Not available'}</span>
+                </div>
+                <ClickSpark sparkColor="var(--success)" sparkCount={8}>
+                  <button onClick={() => copyToClipboard(onionAddress)} disabled={!onionAddress} style={{ flex: 'none', background: 'var(--tint-strong)', border: 'none', color: 'var(--text-primary)', padding: '5px 10px', borderRadius: '4px', fontSize: '11px', display: 'flex', alignItems: 'center', gap: '5px', cursor: 'pointer' }}>
+                    {copied ? <Check size={12} color="var(--success)"/> : <Copy size={12}/>} {copied ? 'Copied' : 'Copy Onion'}
+                  </button>
+                </ClickSpark>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0, flex: '1 1 240px' }}>
+                  <span style={{ fontSize: '10px', color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '0.5px', fontWeight: 600 }}>PGP Public Key (Hex):</span>
+                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--text-primary)', wordBreak: 'break-all' }}>{keys?.pub ? `${keys.pub.slice(0, 32)}...${keys.pub.slice(-16)}` : 'No identity loaded'}</span>
+                </div>
+                <ClickSpark sparkColor="var(--accent)" sparkCount={8}>
+                  <button onClick={onCopyPublicKey} disabled={!keys?.pub} style={{ flex: 'none', background: 'var(--tint-strong)', border: 'none', color: 'var(--text-primary)', padding: '5px 10px', borderRadius: '4px', fontSize: '11px', display: 'flex', alignItems: 'center', gap: '5px', cursor: 'pointer' }}>
+                    <Key size={12}/> Copy Public Key
+                  </button>
+                </ClickSpark>
+              </div>
+
+              <div style={{ fontSize: '10px', color: 'var(--text-secondary)', lineHeight: 1.4, borderTop: '1px solid var(--panel-border)', paddingTop: '6px' }}>
+                🛡️ <b>Why Hermes ID is default:</b> The Hermes ID bundles your onion service and client authorization key together. This prevents Tor HSDir directory relays from harvesting metadata or tracking your online uptime, and prevents onion-substitution attacks.
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Connect to Friend */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', minWidth: 0 }}>
           <div style={{ fontSize: '11px', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <Link2 size={13} color="var(--accent)"/> Connect to Peer via Tor Onion Link or Hermes ID:
+              <Link2 size={13} color="var(--accent)"/> Connect to Peer via Hermes ID or Tor Onion Link:
             </span>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               {blockedPeers.length > 0 && (
@@ -795,19 +857,21 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
             <input
               value={friendId}
               onChange={e => handlePeerInput(e.target.value)}
-              placeholder="Peer's address (…xyz.onion or hermes:…)"
+              placeholder="Paste Peer's Hermes ID (hermes:…) or Tor address (.onion)"
               disabled={conn || connecting}
               spellCheck={false}
-              style={{ flex: '2 1 280px', minWidth: 0, background: 'var(--surface-2)', border: '1px solid var(--panel-border)', color: 'var(--text-primary)', padding: '8px 10px', borderRadius: '6px', fontSize: '12px', fontFamily: 'var(--font-mono)' }}
+              style={{ flex: (showAdvancedConnection || (friendId && !friendId.startsWith('hermes:') && !friendId.startsWith('hermes://'))) ? '2 1 280px' : '1 1 360px', minWidth: 0, background: 'var(--surface-2)', border: '1px solid var(--panel-border)', color: 'var(--text-primary)', padding: '8px 10px', borderRadius: '6px', fontSize: '12px', fontFamily: 'var(--font-mono)' }}
             />
-            <input
-              value={friendPubKey}
-              onChange={e => setFriendPubKey(e.target.value)}
-              placeholder="Peer's PGP public key (hex)"
-              disabled={conn || connecting}
-              spellCheck={false}
-              style={{ flex: '1 1 200px', minWidth: 0, background: 'var(--surface-2)', border: '1px solid var(--panel-border)', color: 'var(--text-primary)', padding: '8px 10px', borderRadius: '6px', fontSize: '12px', fontFamily: 'var(--font-mono)' }}
-            />
+            {(showAdvancedConnection || (friendId && !friendId.startsWith('hermes:') && !friendId.startsWith('hermes://'))) && (
+              <input
+                value={friendPubKey}
+                onChange={e => setFriendPubKey(e.target.value)}
+                placeholder="Peer's PGP public key (hex)"
+                disabled={conn || connecting}
+                spellCheck={false}
+                style={{ flex: '1 1 200px', minWidth: 0, background: 'var(--surface-2)', border: '1px solid var(--panel-border)', color: 'var(--text-primary)', padding: '8px 10px', borderRadius: '6px', fontSize: '12px', fontFamily: 'var(--font-mono)' }}
+              />
+            )}
             {conn ? (
               <ClickSpark sparkColor="var(--error)" sparkCount={8}>
                 <button onClick={handleDisconnect} style={{ flex: 'none', padding: '8px 16px', background: 'var(--error)', color: 'var(--on-accent)', border: 'none', borderRadius: '6px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '6px' }}>
