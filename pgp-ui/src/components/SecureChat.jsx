@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Globe, RefreshCw, Send, ShieldCheck, ShieldAlert, Check, Copy, Wifi, WifiOff, Link2, Key, Lock, BookUser, Share2, Ban, X, Flame, Timer, Paperclip, Zap, UploadCloud, AlertTriangle, FileText, ChevronDown } from 'lucide-react';
+import { Globe, RefreshCw, Send, ShieldCheck, ShieldAlert, Check, Copy, Wifi, WifiOff, Link2, Key, Lock, BookUser, Share2, Ban, X, Flame, Timer, Paperclip, Zap, UploadCloud, AlertTriangle, FileText, ChevronDown, Info, Clock } from 'lucide-react';
 import { getTransferMode, getTransferCircuits } from '../prefs';
 import './SecureChat.css';
 import { toHex, fromHex, textBytes } from '../hex';
@@ -24,10 +24,13 @@ const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
 const SAFE_IMAGE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
 
 export default function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, torPhase, torError, onRetryTor, onCopyPublicKey }) {
+  const [peerInput, setPeerInput] = useState('');
   const [friendId, setFriendId] = useState('');
   const [friendPubKey, setFriendPubKey] = useState('');
   const [conn, setConn] = useState(false);
   const [connecting, setConnecting] = useState(false);
+  const [friendCommitment, setFriendCommitment] = useState(null);
+  const [awaitingApproval, setAwaitingApproval] = useState(false);
   const [draft, setDraft] = useState('');
   const [messages, setMessages] = useState([]);
   const [copied, setCopied] = useState(false);
@@ -70,6 +73,8 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
   const myId = onionAddress || (torPhase === 'error' ? 'Tor is not connected' : 'Connecting to Tor...');
   const connectionStatus = conn
     ? 'Tor Circuit Established (E2EE Active)'
+    : awaitingApproval
+      ? 'Connection Request Sent: Waiting for peer to Accept...'
     : connecting
       ? 'Building Tor circuit to peer...'
       : torPhase === 'error'
@@ -84,7 +89,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
   // The message listener subscribes once and reads identity and pinned peer key
   // through refs, so typing in a field never re-subscribes it.
   const latest = useRef({});
-  latest.current = { keys, passphrase, friendPubKey, friendId, showNotification, onionAddress, blockedPeers };
+  latest.current = { keys, passphrase, friendPubKey, friendId, peerInput, showNotification, onionAddress, blockedPeers };
 
   // Listen for incoming messages from Tor Circuit
   useEffect(() => {
@@ -156,9 +161,22 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         try {
           plainBytes = await invoke('decrypt_message', { ciphertext: rawBytes, privKeyBytes: fromHex(keys.priv), passphrase });
         } catch (err) {
-          console.error('Dropped undecryptable message:', err);
-          showNotification(`Dropped an incoming message: ${err}`, 'error');
-          return; // never fall back to plaintext
+          // If decrypt fails, check if this is an initial signed 'connect_request' (transport-encrypted by Tor)
+          try {
+            const candidateText = new TextDecoder().decode(new Uint8Array(rawBytes));
+            const candidateObj = JSON.parse(candidateText);
+            if (candidateObj && candidateObj.type === 'connect_request' && candidateObj.pubHex) {
+              plainBytes = rawBytes;
+            } else {
+              throw err;
+            }
+          } catch {
+            showNotification(`Dropped an incoming message: ${err}`, 'error');
+            return;
+          }
+          if (!plainBytes) return;
+
+
         }
       }
 
@@ -195,8 +213,9 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       const text = typeof payloadObj?.text === 'string' ? payloadObj.text : null;
       const media = typeof payloadObj?.media === 'string' && SAFE_IMAGE.test(payloadObj.media) ? payloadObj.media : null;
       const isConnectAccepted = payloadObj.type === 'connect_accepted';
+      const isConnectRequest = payloadObj.type === 'connect_request';
 
-      if (text === null && media === null && !isConnectAccepted) {
+      if (text === null && media === null && !isConnectAccepted && !isConnectRequest) {
         showNotification('Dropped a malformed message.', 'error');
         return;
       }
@@ -204,7 +223,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       // 2. VERIFY SIGNATURE (if not already authenticated via unpack_authenticated_message)
       if (!isVerified && typeof payloadObj.signatureHex === 'string' && payloadObj.pubHex) {
         try {
-          const contentToVerify = text ?? media ?? (isConnectAccepted ? 'Connection request accepted.' : '');
+          const contentToVerify = text ?? media ?? (isConnectAccepted ? 'Connection request accepted.' : (isConnectRequest ? 'Connection request from Hermes peer' : ''));
           const sigOk = await invoke('verify_message', {
             message: textBytes(contentToVerify),
             signature: fromHex(payloadObj.signatureHex),
@@ -252,7 +271,13 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       // 4. HANDLE 'connect_accepted' HANDSHAKE CONFIRMATION
       if (isConnectAccepted) {
         setConn(true);
-        if (senderOnion && !friendId) setFriendId(senderOnion);
+        setAwaitingApproval(false);
+        if (senderOnion) setFriendId(senderOnion);
+        if (payloadObj.senderHermesId) {
+          setPeerInput(payloadObj.senderHermesId);
+        } else if (senderOnion && (!peerInput || peerInput.endsWith('.onion'))) {
+          setPeerInput(senderOnion);
+        }
         if (payloadObj.pubHex && !friendPubKey) setFriendPubKey(payloadObj.pubHex);
         setMessages(prev => [...prev, {
           id: Date.now() + Math.random(),
@@ -266,12 +291,13 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       }
 
       // 5. IF SENDER IS KNOWN (Active peer or in Phone Book):
-      if (isCurrentPeer || existingContact) {
+      if (!isConnectRequest && (isCurrentPeer || existingContact)) {
         // If not currently chatting with them but they are a saved contact and we are idle:
         if (!isCurrentPeer && (!friendPubKey || !conn)) {
           if (senderOnion) setFriendId(senderOnion);
           if (payloadObj.pubHex) setFriendPubKey(payloadObj.pubHex);
           setConn(true);
+        setAwaitingApproval(false);
         }
         const incomingTtl = typeof payloadObj?.ttl === 'number' && payloadObj.ttl > 0 ? payloadObj.ttl : undefined;
         setMessages(prev => [...prev, {
@@ -291,12 +317,13 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       // 6. IF SENDER IS UNKNOWN -> CONNECTION REQUEST WORKFLOW
       // Queue into pendingRequests for user acceptance/declination
       setPendingRequests(prev => {
-        if (prev.some(r => r.id === payloadObj.signatureHex)) return prev;
+        if (prev.some(r => r.id === (payloadObj.signatureHex || payloadObj.pubHex))) return prev;
         return [...prev, {
           id: payloadObj.signatureHex || String(Date.now() + Math.random()),
           senderOnion: payloadObj.senderOnion || null,
           senderPubKey: payloadObj.pubHex,
-          preview: text || (media ? '[Encrypted Image Attachment]' : '[Encrypted Content]'),
+          senderHermesId: payloadObj.senderHermesId || null,
+          preview: isConnectRequest ? 'Peer requested to establish an encrypted connection' : (text || (media ? '[Encrypted Image Attachment]' : '[Encrypted Content]')),
           rawPayload: payloadObj,
           timestamp: Date.now(),
           verified: isVerified
@@ -342,6 +369,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
   };
 
   const handlePeerInput = async (value) => {
+    setPeerInput(value);
     const trimmed = value.trim();
     if (trimmed.startsWith('hermes:') || trimmed.startsWith('hermes://')) {
       try {
@@ -351,7 +379,8 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
           if (parsed.pub_key_hex) {
             setFriendPubKey(parsed.pub_key_hex);
           }
-          showNotification('Hermes ID unpacked: Onion address and PGP public key configured!', 'success');
+          if (parsed.commitment_hex) setFriendCommitment(parsed.commitment_hex);
+          showNotification('Hermes ID verified! Click Connect to send a connection request.', 'success');
           return;
         }
       } catch (err) {
@@ -362,31 +391,106 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
   };
 
   const connectToFriend = async () => {
-    const target = friendId.trim().toLowerCase();
+    let target = friendId.trim().toLowerCase();
+    if (!target && (peerInput.startsWith('hermes:') || peerInput.startsWith('hermes://'))) {
+      try {
+        const parsed = await invoke('parse_hermes_id', { input: peerInput.trim() });
+        if (parsed.onion) {
+          target = parsed.onion.toLowerCase();
+          setFriendId(target);
+          if (parsed.commitment_hex) setFriendCommitment(parsed.commitment_hex);
+          if (parsed.pub_key_hex) setFriendPubKey(parsed.pub_key_hex);
+        }
+      } catch (err) {
+        showNotification(`Invalid Hermes ID: ${err}`, 'error');
+        return;
+      }
+    } else if (!target && peerInput.trim().endsWith('.onion')) {
+      target = peerInput.trim().toLowerCase();
+      setFriendId(target);
+    }
+
     if (!target.endsWith('.onion')) {
-      showNotification('Please enter a valid Tor .onion address.', 'error');
+      showNotification('Please enter a valid Tor .onion address or Hermes ID.', 'error');
       return;
     }
     if (target === onionAddress) {
-      showNotification("That's your own address. Enter your peer's onion address.", 'error');
+      showNotification("That's your own address. Enter your peer's Hermes ID or onion address.", 'error');
       return;
     }
-    try {
-      if (friendPubKey.trim()) fromHex(friendPubKey, "Peer's public key");
-    } catch (e) {
-      showNotification(e.message, 'error');
-      return;
-    }
+    if (connecting || awaitingApproval) return;
+
     setConnecting(true);
     try {
-      // Opens a real stream to the peer's onion service to prove it is reachable with contact circuit isolation.
+      showNotification('Building Tor circuit to peer (may take up to 60s)...', 'info');
+
+      // 1. Verify reachability over Tor
       await invoke('connect_peer_isolated', { targetOnion: target, contactId: target });
-      setFriendId(target);
-      setConn(true);
-      showNotification('Secure Tor Channel Established!', 'success');
+
+      // 2. Build signed connection request
+      const reqContent = 'Connection request from Hermes peer';
+      let sigHex = '';
+      if (keys?.priv) {
+        try {
+          const sigBytes = await invoke('sign_message', { 
+            message: textBytes(reqContent), 
+            privKeyBytes: fromHex(keys.priv), 
+            passphrase 
+          });
+          sigHex = toHex(sigBytes);
+        } catch (e) {
+          console.warn('Could not sign connect_request:', e);
+        }
+      }
+
+      const reqPayload = JSON.stringify({
+        type: 'connect_request',
+        text: reqContent,
+        signatureHex: sigHex,
+        pubHex: keys?.pub || null,
+        senderOnion: onionAddress || null,
+        senderHermesId: hermesId || null,
+        timestamp: Date.now()
+      });
+
+      let payloadBytes;
+      if (friendPubKey && friendPubKey.trim()) {
+        try {
+          payloadBytes = await invoke('pack_authenticated_message', {
+            payload: textBytes(reqPayload),
+            recipientPubKeyBytes: fromHex(friendPubKey, "Peer's public key"),
+            senderPrivKeyBytes: fromHex(keys.priv),
+            senderPassphrase: passphrase,
+          });
+        } catch {
+          payloadBytes = await invoke('encrypt_message', {
+            message: textBytes(reqPayload),
+            pubKeyBytes: fromHex(friendPubKey, "Peer's public key")
+          });
+        }
+      } else {
+        // Send signed request across the end-to-end encrypted Tor rendezvous circuit
+        payloadBytes = textBytes(reqPayload);
+      }
+
+      // 3. Dispatch connection request across the isolated circuit
+      await invoke('send_mesh_message_isolated', {
+        targetOnion: target,
+        contactId: target,
+        payload: payloadBytes
+      });
+
+      setAwaitingApproval(true);
+      showNotification('Connection request sent! Waiting for peer to Accept...', 'info');
     } catch (e) {
       setConn(false);
-      showNotification(`Failed to connect: ${e}`, 'error');
+      setAwaitingApproval(false);
+      const errMsg = e?.message ?? String(e);
+      if (errMsg.includes('Timed out') || errMsg.includes('Could not reach')) {
+        showNotification('Could not reach peer over Tor. If your peer recently started the app, Tor takes 1–2 minutes to publish service descriptors. Please wait a moment and retry.', 'error');
+      } else {
+        showNotification(`Failed to connect: ${errMsg}`, 'error');
+      }
     } finally {
       setConnecting(false);
     }
@@ -394,6 +498,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
 
   const handleDisconnect = () => {
     setConn(false);
+    setAwaitingApproval(false);
     showNotification('Disconnected Tor circuit.', 'success');
   };
 
@@ -405,8 +510,14 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
     if (req.senderOnion) {
       setFriendId(req.senderOnion);
     }
+    if (req.senderHermesId) {
+      setPeerInput(req.senderHermesId);
+    } else if (req.senderOnion) {
+      setPeerInput(req.senderOnion);
+    }
     setFriendPubKey(req.senderPubKey);
     setConn(true);
+    setAwaitingApproval(false);
 
     // 3. Auto-save to Phone Book (hermes_contacts)
     try {
@@ -424,6 +535,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
           id: Date.now().toString(),
           alias: aliasName,
           onion: req.senderOnion || '',
+          hermesId: req.senderHermesId || '',
           pubKeyHex: req.senderPubKey,
           tags: ['contacts'],
           pinned: false,
@@ -437,11 +549,12 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       console.error('Failed to auto-save accepted peer to Phone Book:', e);
     }
 
+    const isConnReq = req.rawPayload?.type === 'connect_request';
     const reqTtl = typeof req.rawPayload?.ttl === 'number' && req.rawPayload.ttl > 0 ? req.rawPayload.ttl : undefined;
     setMessages(prev => [...prev, {
       id: Date.now() + Math.random(),
-      text: req.rawPayload?.text || null,
-      media: req.rawPayload?.media || null,
+      text: isConnReq ? 'Connected via Hermes ID handshake.' : (req.rawPayload?.text || null),
+      media: isConnReq ? null : (req.rawPayload?.media || null),
       type: 'received',
       time: new Date(req.timestamp || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       verified: req.verified,
@@ -466,6 +579,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
           signatureHex: toHex(sigBytes),
           pubHex: keys.pub,
           senderOnion: onionAddress || null,
+          senderHermesId: hermesId || null,
           timestamp: Date.now()
         });
         let encBytes;
@@ -768,6 +882,11 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
             </ClickSpark>
           </div>
 
+          <div style={{ fontSize: '11px', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '6px', marginTop: '3px' }}>
+            <Info size={12} color="var(--accent)" style={{ flexShrink: 0 }} />
+            <span>Newly started onion services require 1–2 minutes for Tor to publish descriptors before incoming connections can succeed.</span>
+          </div>
+
           {/* Advanced / Raw Onion & PGP Key Dropdown Drawer */}
           {showAdvancedConnection && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', background: 'var(--surface-1)', padding: '10px 12px', borderRadius: '6px', border: '1px dashed var(--panel-border)', marginTop: '2px' }}>
@@ -855,33 +974,33 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
           </div>
           <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
             <input
-              value={friendId}
+              value={peerInput}
               onChange={e => handlePeerInput(e.target.value)}
               placeholder="Paste Peer's Hermes ID (hermes:…) or Tor address (.onion)"
-              disabled={conn || connecting}
+              disabled={conn || connecting || awaitingApproval}
               spellCheck={false}
-              style={{ flex: (showAdvancedConnection || (friendId && !friendId.startsWith('hermes:') && !friendId.startsWith('hermes://'))) ? '2 1 280px' : '1 1 360px', minWidth: 0, background: 'var(--surface-2)', border: '1px solid var(--panel-border)', color: 'var(--text-primary)', padding: '8px 10px', borderRadius: '6px', fontSize: '12px', fontFamily: 'var(--font-mono)' }}
+              style={{ flex: (showAdvancedConnection || (peerInput && !peerInput.startsWith('hermes:') && !peerInput.startsWith('hermes://'))) ? '2 1 280px' : '1 1 360px', minWidth: 0, background: 'var(--surface-2)', border: '1px solid var(--panel-border)', color: 'var(--text-primary)', padding: '8px 10px', borderRadius: '6px', fontSize: '12px', fontFamily: 'var(--font-mono)' }}
             />
-            {(showAdvancedConnection || (friendId && !friendId.startsWith('hermes:') && !friendId.startsWith('hermes://'))) && (
+            {(showAdvancedConnection || (peerInput && !peerInput.startsWith('hermes:') && !peerInput.startsWith('hermes://'))) && (
               <input
                 value={friendPubKey}
                 onChange={e => setFriendPubKey(e.target.value)}
                 placeholder="Peer's PGP public key (hex)"
-                disabled={conn || connecting}
+                disabled={conn || connecting || awaitingApproval}
                 spellCheck={false}
                 style={{ flex: '1 1 200px', minWidth: 0, background: 'var(--surface-2)', border: '1px solid var(--panel-border)', color: 'var(--text-primary)', padding: '8px 10px', borderRadius: '6px', fontSize: '12px', fontFamily: 'var(--font-mono)' }}
               />
             )}
-            {conn ? (
+            {conn || awaitingApproval ? (
               <ClickSpark sparkColor="var(--error)" sparkCount={8}>
-                <button onClick={handleDisconnect} style={{ flex: 'none', padding: '8px 16px', background: 'var(--error)', color: 'var(--on-accent)', border: 'none', borderRadius: '6px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <WifiOff size={13}/> Disconnect
+                <button onClick={handleDisconnect} style={{ flex: 'none', padding: '8px 16px', background: 'var(--error)', color: 'var(--on-accent)', border: 'none', borderRadius: '6px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
+                  <WifiOff size={13}/> {awaitingApproval ? 'Cancel Request' : 'Disconnect'}
                 </button>
               </ClickSpark>
             ) : (
               <ClickSpark sparkColor="var(--accent)" sparkCount={10}>
-                <button onClick={connectToFriend} disabled={!torOnline || connecting} title={torOnline ? 'Open a Tor circuit to the peer' : 'Wait until Tor is online'} style={{ flex: 'none', padding: '8px 16px', background: 'var(--accent)', color: 'var(--on-accent)', border: 'none', borderRadius: '6px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '6px', opacity: (!torOnline || connecting) ? 0.6 : 1 }}>
-                  <Wifi size={13}/> {connecting ? 'Connecting...' : 'Connect'}
+                <button onClick={connectToFriend} disabled={!torOnline || connecting} title={torOnline ? 'Send a connection request to the peer over Tor' : 'Wait until Tor is online'} style={{ flex: 'none', padding: '8px 16px', background: 'var(--accent)', color: 'var(--on-accent)', border: 'none', borderRadius: '6px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '6px', opacity: (!torOnline || connecting) ? 0.6 : 1, cursor: (!torOnline || connecting) ? 'not-allowed' : 'pointer' }}>
+                  {connecting ? <><Clock size={13} /> Connecting...</> : <><Wifi size={13}/> Connect</>}
                 </button>
               </ClickSpark>
             )}
@@ -1148,6 +1267,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         isOpen={showPhoneBook}
         onClose={() => setShowPhoneBook(false)}
         onSelectContact={(c) => {
+          setPeerInput(c.hermesId || c.onion);
           setFriendId(c.onion);
           if (c.pubKeyHex) setFriendPubKey(c.pubKeyHex);
           setShowPhoneBook(false);

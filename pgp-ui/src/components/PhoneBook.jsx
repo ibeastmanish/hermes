@@ -85,6 +85,7 @@ export default function PhoneBook({ isOpen, onClose, onSelectContact, showNotifi
       id: Date.now().toString(),
       alias: newAlias.trim(),
       onion: targetOnion,
+      hermesId: (newInput.startsWith('hermes:') || newInput.startsWith('hermes://')) ? newInput.trim() : null,
       pubKeyHex: targetPub,
       tags: tagsArr,
       pinned: false,
