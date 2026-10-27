@@ -20,13 +20,42 @@ export default function PhoneBook({ isOpen, onClose, onSelectContact, showNotifi
   const [newTags, setNewTags] = useState('');
   const [copiedId, setCopiedId] = useState(null);
 
-  useEffect(() => {
+  const reloadContacts = () => {
     try {
-      localStorage.setItem('hermes_contacts', JSON.stringify(contacts));
+      const raw = localStorage.getItem('hermes_contacts');
+      setContacts(raw ? JSON.parse(raw) : []);
+    } catch {
+      setContacts([]);
+    }
+  };
+
+  // Reload contacts whenever the modal opens
+  useEffect(() => {
+    if (isOpen) {
+      reloadContacts();
+    }
+  }, [isOpen]);
+
+  // Listen for storage or internal contacts updated events
+  useEffect(() => {
+    const handleUpdate = () => reloadContacts();
+    window.addEventListener('storage', handleUpdate);
+    window.addEventListener('hermes_contacts_updated', handleUpdate);
+    return () => {
+      window.removeEventListener('storage', handleUpdate);
+      window.removeEventListener('hermes_contacts_updated', handleUpdate);
+    };
+  }, []);
+
+  const saveContacts = (updated) => {
+    setContacts(updated);
+    try {
+      localStorage.setItem('hermes_contacts', JSON.stringify(updated));
+      window.dispatchEvent(new Event('hermes_contacts_updated'));
     } catch (e) {
       console.error('Failed to save contacts:', e);
     }
-  }, [contacts]);
+  };
 
   // When input is typed into Add Contact, auto-detect Hermes ID
   const handleInputChange = async (val) => {
@@ -93,7 +122,7 @@ export default function PhoneBook({ isOpen, onClose, onSelectContact, showNotifi
       addedAt: Date.now()
     };
 
-    setContacts(prev => [newContact, ...prev]);
+    saveContacts([newContact, ...contacts]);
     showNotification(`Contact '${newAlias}' added to Phone Book!`, 'success');
     setShowAddModal(false);
     setNewAlias('');
@@ -103,12 +132,12 @@ export default function PhoneBook({ isOpen, onClose, onSelectContact, showNotifi
   };
 
   const handleDeleteContact = (id, alias) => {
-    setContacts(prev => prev.filter(c => c.id !== id));
+    saveContacts(contacts.filter(c => c.id !== id));
     showNotification(`Contact '${alias}' deleted.`, 'info');
   };
 
   const togglePin = (id) => {
-    setContacts(prev => prev.map(c => c.id === id ? { ...c, pinned: !c.pinned } : c));
+    saveContacts(contacts.map(c => c.id === id ? { ...c, pinned: !c.pinned } : c));
   };
 
   const copyToClipboard = async (text, id) => {

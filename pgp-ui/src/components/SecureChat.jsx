@@ -213,9 +213,10 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       const text = typeof payloadObj?.text === 'string' ? payloadObj.text : null;
       const media = typeof payloadObj?.media === 'string' && SAFE_IMAGE.test(payloadObj.media) ? payloadObj.media : null;
       const isConnectAccepted = payloadObj.type === 'connect_accepted';
+      const isConnectDeclined = payloadObj.type === 'connect_declined';
       const isConnectRequest = payloadObj.type === 'connect_request';
 
-      if (text === null && media === null && !isConnectAccepted && !isConnectRequest) {
+      if (text === null && media === null && !isConnectAccepted && !isConnectDeclined && !isConnectRequest) {
         showNotification('Dropped a malformed message.', 'error');
         return;
       }
@@ -223,7 +224,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       // 2. VERIFY SIGNATURE (if not already authenticated via unpack_authenticated_message)
       if (!isVerified && typeof payloadObj.signatureHex === 'string' && payloadObj.pubHex) {
         try {
-          const contentToVerify = text ?? media ?? (isConnectAccepted ? 'Connection request accepted.' : (isConnectRequest ? 'Connection request from Hermes peer' : ''));
+          const contentToVerify = text ?? media ?? (isConnectAccepted ? 'Connection request accepted.' : (isConnectDeclined ? 'Connection request was declined.' : (isConnectRequest ? 'Connection request from Hermes peer' : '')));
           const sigOk = await invoke('verify_message', {
             message: textBytes(contentToVerify),
             signature: fromHex(payloadObj.signatureHex),
@@ -263,6 +264,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
             c.id === existingContact.id ? { ...c, lastActive: Date.now() } : c
           );
           localStorage.setItem('hermes_contacts', JSON.stringify(updatedContacts));
+          window.dispatchEvent(new Event('hermes_contacts_updated'));
         } catch (e) {
           console.error('Failed to update passive presence:', e);
         }
@@ -287,6 +289,21 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
           verified: true
         }]);
         showNotification('Peer accepted your connection request! Circuit active.', 'success');
+        return;
+      }
+
+      // 4b. HANDLE 'connect_declined' HANDSHAKE REJECTION
+      if (isConnectDeclined) {
+        setConn(false);
+        setAwaitingApproval(false);
+        setMessages(prev => [...prev, {
+          id: Date.now() + Math.random(),
+          text: 'Peer declined your connection request.',
+          type: 'received',
+          time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          verified: true
+        }]);
+        showNotification('Peer declined your connection request.', 'error');
         return;
       }
 
@@ -544,6 +561,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         };
         const updated = [newContact, ...contacts];
         localStorage.setItem('hermes_contacts', JSON.stringify(updated));
+        window.dispatchEvent(new Event('hermes_contacts_updated'));
       }
     } catch (e) {
       console.error('Failed to auto-save accepted peer to Phone Book:', e);
@@ -607,8 +625,51 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
     }
   };
 
-  const handleDeclineRequest = (req, block = false) => {
+  const handleDeclineRequest = async (req, block = false) => {
     setPendingRequests(prev => prev.filter(r => r.id !== req.id));
+
+    // Send a polite connect_declined frame back to the requester so their UI doesn't hang on 'Waiting for peer to accept'
+    if (req.senderOnion && req.senderPubKey && keys?.priv && keys?.pub) {
+      try {
+        const decContent = 'Connection request was declined.';
+        const sigBytes = await invoke('sign_message', { 
+          message: textBytes(decContent), 
+          privKeyBytes: fromHex(keys.priv), 
+          passphrase 
+        });
+        const decPayload = JSON.stringify({
+          text: decContent,
+          type: 'connect_declined',
+          signatureHex: toHex(sigBytes),
+          pubHex: keys.pub,
+          senderOnion: onionAddress || null,
+          senderHermesId: hermesId || null,
+          timestamp: Date.now()
+        });
+        let encBytes;
+        try {
+          encBytes = await invoke('pack_authenticated_message', {
+            payload: textBytes(decPayload),
+            recipientPubKeyBytes: fromHex(req.senderPubKey, "Peer's public key"),
+            senderPrivKeyBytes: fromHex(keys.priv),
+            senderPassphrase: passphrase,
+          });
+        } catch {
+          encBytes = await invoke('encrypt_message', { 
+            message: textBytes(decPayload), 
+            pubKeyBytes: fromHex(req.senderPubKey, "Peer's public key") 
+          });
+        }
+        await invoke('send_mesh_message_isolated', { 
+          targetOnion: req.senderOnion, 
+          contactId: req.senderOnion,
+          payload: encBytes 
+        });
+      } catch (e) {
+        console.warn('Could not send decline handshake back to peer:', e);
+      }
+    }
+
     if (block) {
       try {
         const rawBlocked = localStorage.getItem('hermes_blocked_peers');
