@@ -19,8 +19,6 @@ Thumbs.db
 .serena/
 *.md
 !/README.md
-!/task.md
-!/THREAT_MODEL.md
 !wiki/*.md
 !wiki/**/*.md
 # Toolchain & local cargo config
@@ -50,6 +48,8 @@ pt_state/
 arti_data/
 
 # Local test suites & documentation scratchpads
+/test/
+test/
 /tests/*
 !/tests/ui-playground/
 tests/ui-playground/node_modules/

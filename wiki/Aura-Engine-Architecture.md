@@ -1,137 +1,197 @@
-# Aura Engine Architecture & Modularity
+# Aura Engine Architecture & Tor Subsystem
 
-The **Aura Privacy Engine** (`aura`) is the foundational core of the Hermes privacy ecosystem. It is implemented as an independent, decoupled Rust crate located in the [`aura/`](file:///c:/Users/yajath%20krushna/pgp-software/aura) directory of the repository.
+The **Aura Privacy Engine** (`aura`) is the foundational core of the Hermes privacy ecosystem. Implemented as an independent, decoupled Rust crate in [`aura/`](file:///c:/Users/yajath%20krushna/pgp-software/aura), it encapsulates all Tor network routing, stealth onion service publication, censorship circumvention, and cryptographic identity primitives.
 
 ---
 
 ## 🏗️ Architectural Philosophy: The Decoupled Core
 
-When designing Hermes, a primary requirement was **modularity**: the user interface should merely be one of many potential consumers of the privacy engine.
+Aura was designed under the principle that the user interface is simply one consumer among many. By completely isolating the engine from Tauri, React, and UI state, `aura` functions as a general-purpose, headless privacy SDK.
 
-```text
-+---------------------------------------------------------------------------------+
-|                                CONSUMER LAYER                                   |
-|   +--------------------+   +-----------------------+   +--------------------+   |
-|   |  Hermes Desktop UI |   |  Headless CLI Client  |   |  Autonomous Agent  |   |
-|   |  (React 19 + Tauri)|   |  (Terminal Daemon)    |   |  (Tor Bot / Peer)  |   |
-|   +---------+----------+   +-----------+-----------+   +---------+----------+   |
-|             |                          |                         |              |
-+-------------|--------------------------|-------------------------|--------------+
-              |                          |                         |
-              +--------------------------v-------------------------+
-                                         |
-+----------------------------------------v----------------------------------------+
-|                               AURA PRIVACY ENGINE                               |
-|                                                                                 |
-|   +------------------------------------+  +---------------------------------+   |
-|   |        aura::mesh_engine           |  |           aura::lib             |   |
-|   |  * Embedded Arti Tor Client 0.47   |  |  * Sequoia OpenPGP Engine       |   |
-|   |  * v3 Onion Service Publication    |  |  * Keypair Management (Curve)   |   |
-|   |  * P2P Rendezvous Connections      |  |  * Streaming Encryption/Signing |   |
-|   |  * Traffic Size Padding (HPAD)     |  |  * Argon2id Key Derivation      |   |
-|   |  * Pluggable Transports (Lyrebird) |  |  * XChaCha20-Poly1305 Vault     |   |
-|   |  * Live Circuit Telemetry          |  |  * MaskedMemory & Anti-Debug    |   |
-|   +------------------------------------+  +---------------------------------+   |
-|                                                                                 |
-|   +------------------------------------+  +---------------------------------+   |
-|   |          aura::hermes_id           |  |           aura::geoip           |   |
-|   |  * Unified Identity Bundling       |  |  * Zero-Leak Local DB Lookup    |   |
-|   |  * Base32 RFC 4648 Encoding        |  |  * Binary Search IP Ranges      |   |
-|   |  * CRC32 Integrity Verification   |  |  * Relay Country Resolution     |   |
-|   +------------------------------------+  +---------------------------------+   |
-+---------------------------------------------------------------------------------+
+```mermaid
+graph TD
+    subgraph ConsumerLayer ["Application Layer"]
+        UI["Hermes Desktop UI<br/>(React 19 + Tauri v2)"]
+        CLI["Headless CLI Daemon"]
+        Agent["Autonomous Tor Agent"]
+    end
+
+    subgraph AuraEngine ["Aura Privacy Engine (Standalone Crate)"]
+        direction TB
+
+        subgraph MeshSubsystem ["aura::mesh_engine"]
+            Node["TorMeshNode Coordinator"]
+            Arti["Embedded Arti Client (v0.47)"]
+            Service["Ephemeral v3 Hidden Service"]
+            StreamHandler["Async Stream Ingress & Egress"]
+        end
+
+        subgraph TransportSubsystem ["Censorship Circumvention"]
+            PTMgr["Pluggable Transport Manager"]
+            Lyrebird["Lyrebird Subprocess (Sidecar)"]
+            WebTunnel["WebTunnel (HTTPS Masking)"]
+            Snowflake["Snowflake (WebRTC Ephemeral Proxies)"]
+            Obfs4["Obfs4 (Scrambled Handshake)"]
+        end
+
+        subgraph TransferSubsystem ["aura::transfer"]
+            CTP["Concurrent Tor Transfer Protocol"]
+            Standard["Standard Engine (Single Circuit)"]
+            Turbo["Turbo Engine (Work-Stealing)"]
+            Fountain["Fountain Engine (Rateless Symbols)"]
+        end
+
+        subgraph GuardManagerSubsystem ["Hardened Guard & Directory Layer"]
+            PatchedGuard["Patched tor-guardmgr<br/>(Deadlock Elimination & Stale Pruning)"]
+            PatchedDir["Patched tor-dirclient<br/>(Extended Timeouts & Recovery)"]
+        end
+    end
+
+    UI --> Node
+    CLI --> Node
+    Agent --> Node
+
+    Node --> Arti
+    Node --> Service
+    Node --> StreamHandler
+    Node --> CTP
+
+    Arti --> PTMgr
+    PTMgr --> Lyrebird
+    Lyrebird --> WebTunnel
+    Lyrebird --> Snowflake
+    Lyrebird --> Obfs4
+
+    Arti --> PatchedGuard
+    Arti --> PatchedDir
 ```
 
 ---
 
-## 🧩 Module Breakdown
+## 🧩 Subsystem Breakdown
 
-### 1. `aura::mesh_engine` — Tor Decentralized Networking
-This module encapsulates all interaction with the Tor network via the **Arti** Rust implementation (`arti-client 0.47`).
+### 1. Embedded Arti Tor Client (`aura::mesh_engine`)
+Instead of relying on an external Tor process or system daemon, Aura embeds the pure-Rust **Arti 0.47** client directly into its process space:
+* **In-Memory Keystores & State Isolation:** Runtime state, consensus directories, and guard samples are isolated in a user-scoped application directory (`arti/state` and `arti/cache`).
+* **Deterministic Event Loop:** The `TorMeshNode` coordinator drives background connection events asynchronously using `tokio`, handling circuit build timers, consensus updates, and peer stream handshakes.
+* **Stream Multiplexing Protection:** Every peer contact is allocated a unique `arti_client::IsolationToken`. When establishing rendezvous circuits to Contact $A$ and Contact $B$, the Tor client builds completely disjoint 3-hop circuits, preventing cross-contact circuit correlation or bridge sharing.
 
-* **`TorMeshNode`**: The primary coordinator struct. It owns the `TorClient` instance, manages persistent filesystem paths, coordinates Pluggable Transport processes, and maintains the incoming rendezvous event loop.
-* **Route Configuration (`Route`)**: Supports direct Tor connections or bridge connections through obfuscated transports (`obfs4`, `Snowflake`, `Webtunnel`). Built-in bridge lines can be queried via `builtin_bridges("obfs4")` or `builtin_bridges("snowflake")`.
-* **Onion Service Listener (`start_hidden_service`)**: Spawns an authenticated v3 Onion Service whose key is stored securely in the Arti directory cache. It listens on port 80 and accepts peer rendezvous streams.
-* **Message Framing & Traffic Padding (`send_direct_message`)**: To defeat packet-size profiling and statistical traffic analysis, messages are framed with the `HPAD` binary protocol and padded to discrete power-of-two buckets (1 KiB, 4 KiB, 16 KiB, 64 KiB, etc.).
-* **Telemetry & Circuit Inspection (`status`)**: Parses the live consensus network directory to extract active 3-hop circuit details (Guard, Middle, Rendezvous Point), relay nicknames, relay flags, round-trip latency (`rtt_ms`), and data transfer counters.
+### 2. Censorship Circumvention & Pluggable Transports
+For users operating within restrictive networks or state-level firewalls with Deep Packet Inspection (DPI), direct connections to Tor entry guards are often blocked. Aura bundles the **Lyrebird** pluggable transport sidecar binary to establish obfuscated transport tunnels:
 
-### 2. `aura::lib` — Sequoia Cryptography & Storage
-This module provides cryptographic primitives using **Sequoia OpenPGP**, **Argon2id**, and **XChaCha20-Poly1305**.
+```mermaid
+sequenceDiagram
+    autonumber
+    participant App as Aura TorMeshNode
+    participant PT as Lyrebird Sidecar
+    participant Bridge as Remote Bridge Relay
+    participant Tor as Tor Consensus Network
 
-* **`create_identity`**: Generates full OpenPGP key certificates with bound user IDs and dedicated subkeys for signing and transport encryption. Supported algorithms:
-  * `Cv25519` (Ed25519 + X25519) — *Recommended default.*
-  * `RSA4k` (RSA-4096).
-  * `P384` (NIST P-384).
-* **Streaming Encryption & Decryption (`encrypt_message`, `decrypt_message`, `encrypt_file`, `decrypt_file`)**: High-performance OpenPGP serialization and deserialization over arbitrary byte slices and file streams.
-* **Signatures & Verification (`sign_message`, `verify_message`)**: Detached OpenPGP signature generation and policy-validated verification.
-* **Authenticated Vault (`save_identity_to_vault`, `load_identity_from_vault`)**:
-  * Derives a 256-bit symmetric key using **Argon2id** with a 16-byte random salt.
-  * Encrypts the payload using **XChaCha20-Poly1305** with a 24-byte random nonce (`XNonce`).
-  * Employs an atomic commit pattern (write to `.vault-tmp`, flush to disk via `fsync`, rename to `.vault`) to prevent file corruption.
-  * Enforces `0o600` file permissions on Unix and macOS.
-* **Master Lock Verification (`create_app_lock_record`, `verify_app_lock_record`)**: Generates a 48-byte record (16B salt + 32B Argon2id hash) to verify user authentication without persisting plaintext passwords.
-* **In-Memory Anti-Forensics (`MaskedMemory`, `protect_process`)**:
-  * `MaskedMemory` XOR-masks plaintext buffers in memory using a random bitmask generated by `thread_rng`. Plaintext only exists in unmasked state during active operations and implements `ZeroizeOnDrop`.
-  * `protect_process` (on Windows) detects attaching debuggers via `IsDebuggerPresent` and `CheckRemoteDebuggerPresent` and immediately terminates execution.
+    App->>PT: Spawn subprocess with ClientTransportPlugin config
+    PT-->>App: Announce CMETHOD (webtunnel / snowflake / obfs4)
+    App->>PT: Establish SOCKS5 / IPC stream to local bridge endpoint
+    alt WebTunnel Transport
+        PT->>Bridge: HTTP/2 TLS Handshake masquerading as standard web traffic
+    else Snowflake Transport
+        PT->>Bridge: WebRTC data channel via ephemeral browser volunteer proxies
+    else Obfs4 Transport
+        PT->>Bridge: Uniform random byte stream defeating protocol identification
+    end
+    Bridge->>Tor: Relay Tor cells into entry guard
+    Tor-->>App: Stream established; consensus download begins
+```
 
-### 3. `aura::hermes_id` — Unified Addressing
-To communicate across Hermes, a peer must provide two pieces of information:
-1. Their 56-character v3 `.onion` address (for network routing).
-2. Their OpenPGP public key (for payload encryption).
-
-The `hermes_id` module collapses these two identifiers into a single unified string handle:
-* **Format:** `hermes:<base32_payload>-<crc32_checksum>`
-* **Validation:** Computes CRC32 over the binary payload to guarantee that typoed or corrupted invites fail immediately before initiating a network connection.
-
-### 4. `aura::geoip` — Offline Relay Geolocation
-To display country flags and geographic locations for Tor relays without leaking DNS requests or IP addresses:
-* Parses local MaxMind CSV databases (`data/geoip` and `data/geoip6`) into a memory-mapped, binary-searchable structure (`Vec<GeoIpEntry>`).
-* Performs constant-time binary search over integer IPv4/IPv6 ranges.
-* Never contacts third-party geolocation APIs.
+* **WebTunnel:** Masquerades Tor bridge connections as standard HTTPS web traffic to legitimate websites via HTTP/2 reverse proxies.
+* **Snowflake:** Circumvents state-level IP blocking by routing connection handshakes through ephemeral WebRTC proxies run by browser volunteers.
+* **Obfs4:** Scrambles TCP packet headers, entropy, and inter-arrival timing to frustrate statistical protocol classifiers.
 
 ---
 
-## 🔒 Dual Cryptography Backends
+## 🛡️ Upstream Tor Hardening: Patched `tor-guardmgr` & Directory Handling
 
-OpenPGP requires an underlying cryptographic implementation for modular arithmetic, curve operations, and hashing. Sequoia OpenPGP allows choosing the backend at compile time.
+During long-running peer sessions over unstable or mobile connections, standard Tor client implementations can encounter guard exhaustion. Aura resolves these failure modes via custom vendor patches in [`patches/`](file:///c:/Users/yajath%20krushna/pgp-software/patches):
 
-In `aura/Cargo.toml`:
-```toml
-# Windows builds against Microsoft CNG (native, zero OpenSSL dependencies)
-[target.'cfg(windows)'.dependencies]
-sequoia-openpgp = { version = "2.3.0", default-features = false, features = ["crypto-cng"] }
-windows-sys = { version = "0.61.2", features = ["Win32_System_Diagnostics_Debug", "Win32_System_Threading"] }
+### 1. Eliminating `AllGuardsDown` Deadlocks
+In default guard management logic, if configured bridges flap or drop temporarily, the guard manager can mark all primary guards as unreachable and enter an unrecoverable `AllGuardsDown` state, failing to retry remaining bridges even when network connectivity returns.
+* **The Fix:** The patched [`tor-guardmgr`](file:///c:/Users/yajath%20krushna/pgp-software/patches/tor-guardmgr) implements exponential retry jitter with automatic sample replenishment. When a bridge fails, the node marks it unviable only temporarily, retrying alternate bridges without stalling the bootstrap state machine.
+* **Borrow-Safe Primary Guard Selection:** Upstream borrow conflicts during dynamic guard updates were resolved by defensively cloning configuration parameters (`inner.params.clone()`) before acquiring mutable borrows over active guard sets.
 
-# macOS & Linux build against OpenSSL (audited, constant-time)
-[target.'cfg(not(windows))'.dependencies]
-sequoia-openpgp = { version = "2.3.0", default-features = false, features = ["crypto-openssl"] }
+### 2. Stale Bridge Pruning
+When users switch bridge types (e.g., from WebTunnel to Snowflake), lingering bridge descriptors in local state files (`guards.json`) could remain marked as primary guards, attempting to connect to dead addresses.
+* **The Fix:** During `create_node()`, Aura inspects configured bridge lines and actively purges any unlisted, obsolete bridge entries from the active guard sample before initiating the bootstrap handshake.
+
+```mermaid
+flowchart TD
+    Start["Initiate Tor Bootstrap"] --> LoadGuards["Load guards.json State"]
+    LoadGuards --> InspectBridges{"Bridges Configured?"}
+
+    InspectBridges -->|Yes| PruneStale["Prune Unlisted / Stale Bridge Entries"]
+    InspectBridges -->|No| DirectGuard["Select Entry Guards from Consensus"]
+
+    PruneStale --> LaunchPT["Spawn Lyrebird Subprocess"]
+    LaunchPT --> ConnectBridge["Connect to Active Bridge"]
+
+    ConnectBridge --> BootstrapSuccess{"Handshake Successful?"}
+    DirectGuard --> BootstrapSuccess
+
+    BootstrapSuccess -->|Yes| ActiveLoop["Enter Running State (100% Bootstrap)"]
+    BootstrapSuccess -->|No - Network Flap| CheckDeadlock{"All Guards Down?"}
+
+    CheckDeadlock -->|Standard Arti| DeadlockStall["Stall: Wait for manual restart"]
+    CheckDeadlock -->|Patched Aura| ResilientReset["Reset unlisted_since timers<br/>Rotate to alternate bridge<br/>Replenish guard sample"]
+    ResilientReset --> ConnectBridge
+
+    style ResilientReset fill:#1b4332,stroke:#2d6a4f,stroke-width:2px,color:#fff
+    style DeadlockStall fill:#491217,stroke:#ba181b,stroke-width:2px,color:#fff
 ```
-
-* **On Windows:** Uses Microsoft's native **CNG** (Cryptography Next Generation). No C compiler or OpenSSL installation is needed.
-* **On macOS & Linux:** Uses **OpenSSL** (linked via `openssl-sys`).
 
 ---
 
-## 🛠️ Upstream Tor Crate Vendor Patches
+## 🔒 Onion Service Lifecycle & Restricted Discovery
 
-Arti is under active development by the Tor Project. During testing on adversarial and high-latency connections, certain default timeouts and retry limits caused connection dropouts.
+Aura hosts decentralized rendezvous endpoints directly on each client device:
 
-Hermes bundles custom patches located in the [`patches/`](file:///c:/Users/yajath%20krushna/pgp-software/patches) directory:
-* `patches/tor-dirclient`: Increases consensus download timeouts so slow or congested bridges have sufficient time to fetch the full consensus document.
-* `patches/tor-guardmgr`: Enhances bridge retry logic to prevent all bridges from being permanently marked as down when temporary network flapping occurs.
-* `patches/tor-dirmgr` & `patches/tor-netdoc`: Provides resilience during partial directory downloads.
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Host as Host Node (Alice)
+    participant HSDir as Tor HSDir Directory Relays
+    participant Peer as Connecting Peer (Bob)
+    participant RP as Rendezvous Point
 
-These patches are wired into Cargo via `[patch.crates-io]` in [`aura/Cargo.toml`](file:///c:/Users/yajath%20krushna/pgp-software/aura/Cargo.toml#L39-L45):
-```toml
-[patch.crates-io]
-tor-dirclient = { path = "../patches/tor-dirclient" }
-tor-guardmgr = { path = "../patches/tor-guardmgr" }
-tor-dirmgr = { path = "../patches/tor-dirmgr" }
-tor-netdoc = { path = "../patches/tor-netdoc" }
+    Note over Host: Generate Ed25519 Onion Keypair & X25519 Client-Auth Key
+    Host->>Host: Encrypt service descriptor with Client-Auth public key
+    Host->>HSDir: Publish Layer-2 Encrypted Descriptor (Restricted Discovery)
+    Note over HSDir: HSDir relays CANNOT read descriptor contents or introduction points
+
+    Note over Peer: Bob holds Alice's 97B Hermes ID (contains client-auth key)
+    Peer->>HSDir: Query Alice's descriptor blob
+    HSDir-->>Peer: Return encrypted descriptor
+    Peer->>Peer: Decrypt descriptor using authorized client key
+    Peer->>RP: Establish 3-hop circuit to Rendezvous Point
+    Peer->>Host: Send INTRODUCE cell via introduction point
+    Host->>RP: Establish 3-hop rendezvous circuit
+    RP-->>Peer: Splice circuits (6-hop end-to-end encrypted rendezvous)
 ```
+
+1. **Ephemeral Key Generation:** Generates a 32-byte Ed25519 onion service keypair and an X25519 client-auth keypair.
+2. **Layer-2 Descriptor Encryption (Restricted Discovery):** Rather than publishing unencrypted service descriptors that allow HSDir relays to harvest onion hostnames, the descriptor is encrypted with the client authentication key. Only peers possessing the client-auth key can decrypt the descriptor to locate Alice's introduction points.
+3. **Virtual Port Mapping:** The onion service listens on virtual port `80`, internally mapped to an asynchronous `tokio` stream queue.
+4. **Ingress Capacity Control:** Incoming connection attempts are regulated by a 32-permit DoS semaphore to prevent socket resource exhaustion.
+
+---
+
+## 🌍 Zero-Leak Local Relay Geolocation (`aura::geoip`)
+
+To provide visual transparency into active Tor circuits (e.g., displaying relay countries and flags) without compromising user anonymity:
+* **Offline Database:** Aura bundles an offline, local MaxMind-compatible IP database in `data/geoip` and `data/geoip6`.
+* **Zero DNS or API Queries:** At no point does the application query external HTTP geolocation APIs or perform reverse DNS lookups.
+* **Constant-Time Binary Search:** IP addresses of active entry guards, middle relays, and rendezvous points are parsed as 32-bit (IPv4) or 128-bit (IPv6) integers and resolved against pre-sorted memory-mapped ranges using $O(\log N)$ binary search.
 
 ---
 
 ## 🎯 Next Steps
 
-Ready to integrate `aura` into your own application? Read the **[Developer Integration Guide](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Developer-Integration-Guide.md)** for complete, runnable code examples.
+* Study the compact identity structure and descriptor encryption in **[Hermes ID Specification](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Hermes-ID-Specification.md)**.
+* Learn about cell-aligned message padding and cover traffic in **[Wire Protocol & Traffic Padding](file:///c:/Users/yajath%20krushna/pgp-software/wiki/Wire-Protocol-&-Traffic-Padding.md)**.
+* Understand the multi-circuit rateless transfer pipeline in **[CTP & Fountain Transfer Architecture](file:///c:/Users/yajath%20krushna/pgp-software/wiki/CTP-Fountain-Transfer-Architecture.md)**.
