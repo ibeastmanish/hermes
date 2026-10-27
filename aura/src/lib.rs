@@ -22,7 +22,7 @@ pub struct PublicKey {
     pub bytes: Vec<u8>,
 }
 
-#[derive(Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct PrivateKey {
     pub bytes: Vec<u8>,
 }
