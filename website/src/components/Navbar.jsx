@@ -1,95 +1,73 @@
 import React, { useState, useEffect } from 'react'
 
-export default function Navbar({ onOpenDeck }) {
-  const [activeSection, setActiveSection] = useState('overview')
+export default function Navbar({ onOpenCommandDeck }) {
+  const [activeSection, setActiveSection] = useState('hero')
 
   useEffect(() => {
     const handleScroll = () => {
-      const sections = ['overview', 'what-is-hermes', 'flaws-and-fixes', 'protocol-lab', 'threat-matrix', 'developer-sdk']
+      const sections = ['flaws-fixes', 'pillars', 'protocol-labs', 'threat-matrix', 'developer-sdk']
       const scrollPos = window.scrollY + 200
 
-      for (const s of sections) {
-        const el = document.getElementById(s)
-        if (el) {
-          const top = el.offsetTop
-          const height = el.offsetHeight
-          if (scrollPos >= top && scrollPos < top + height) {
-            setActiveSection(s)
-            break
-          }
+      for (let i = sections.length - 1; i >= 0; i--) {
+        const el = document.getElementById(sections[i])
+        if (el && el.offsetTop <= scrollPos) {
+          setActiveSection(sections[i])
+          return
         }
       }
+      setActiveSection('hero')
     }
 
-    window.addEventListener('scroll', handleScroll)
+    window.addEventListener('scroll', handleScroll, { passive: true })
     return () => window.removeEventListener('scroll', handleScroll)
   }, [])
 
   return (
     <nav className="nav">
-      {/* Brand */}
-      <a className="brand" href="#overview">
-        <div className="brand-icon-wrap">⬡</div>
-        <div className="brand-title">
-          <span className="brand-name">HERMES</span>
-          <span className="brand-sub">AURA ENGINE v0.47</span>
+      <a className="brand" href="#hero">
+        <div className="brand-logos">
+          <img src="/shield.svg" alt="Hermes Shield" className="brand-shield" />
         </div>
-        <div className="partner-badge">
-          <span>TOR v3 ARTI</span>
+        <div className="brand-title">
+          <span className="brand-name">Hermes</span>
+          <span className="brand-sub">AURA PRIVACY CORE</span>
+        </div>
+        <div className="partner-badge hidden sm:flex">
+          <span className="partner-tag">ARTI TOR v3</span>
+          <span className="partner-tag">SEQUOIA PGP</span>
         </div>
       </a>
 
-      {/* Nav Links */}
       <div className="navlinks">
-        <a 
-          href="#overview" 
-          className={activeSection === 'overview' ? 'active' : ''}
-        >
-          Overview
-        </a>
-        <a 
-          href="#what-is-hermes" 
-          className={activeSection === 'what-is-hermes' ? 'active' : ''}
-        >
-          Capabilities
-        </a>
-        <a 
-          href="#flaws-and-fixes" 
-          className={activeSection === 'flaws-and-fixes' ? 'active' : ''}
-        >
+        <a href="#flaws-fixes" className={activeSection === 'flaws-fixes' ? 'active' : ''}>
           Flaws &amp; Fixes
         </a>
-        <a 
-          href="#protocol-lab" 
-          className={activeSection === 'protocol-lab' ? 'active' : ''}
-        >
-          Protocol Lab
+        <a href="#pillars" className={activeSection === 'pillars' ? 'active' : ''}>
+          3D Pillars
         </a>
-        <a 
-          href="#threat-matrix" 
-          className={activeSection === 'threat-matrix' ? 'active' : ''}
-        >
-          Threat Model
+        <a href="#protocol-labs" className={activeSection === 'protocol-labs' ? 'active' : ''}>
+          Protocol Labs
         </a>
-        <a 
-          href="#developer-sdk" 
-          className={activeSection === 'developer-sdk' ? 'active' : ''}
-        >
-          Dev SDK
+        <a href="#threat-matrix" className={activeSection === 'threat-matrix' ? 'active' : ''}>
+          Threat Matrix
+        </a>
+        <a href="#developer-sdk" className={activeSection === 'developer-sdk' ? 'active' : ''}>
+          Rust SDK
         </a>
       </div>
 
-      {/* Right Actions */}
       <div className="nav-right">
-        <a className="navcta" href="#protocol-lab">
-          LAUNCH LAB ↗
+        <a className="navcta hidden md:inline-flex" href="#protocol-labs">
+          LAUNCH LABS ↗
         </a>
-        <button 
-          onClick={onOpenDeck} 
-          className="menu" 
+        <button
+          type="button"
+          className="menu-btn"
           aria-label="Toggle Command Deck"
+          onClick={() => onOpenCommandDeck(true)}
+          title="Command Deck (Ctrl + K)"
         >
-          ☰ DECK
+          ☰
         </button>
       </div>
     </nav>

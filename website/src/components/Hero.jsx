@@ -1,157 +1,97 @@
-import React, { useState } from 'react'
+import React, { useEffect, useRef } from 'react'
+import { initGhostFibers } from '../shaders/GhostFibers.js'
 
-export default function Hero() {
-  const [copied, setCopied] = useState(false)
-  const canonicalId = "hermes:aljgxtqk-xaxoyczz-qjsje5uv-kve7fbnd-p7gf6yjd-mgtrdzie-lemuqwgm-ibelgpka-oqcupc56-2vda7khg-3ko3we7p-hsx3nxiw-2ejfzkyr-xezpyyff-6dhlx4fm-ud2hpuag-4m2acnoj-u6lcuegq-7sw7opz3-whvq-77bd4eb2"
+export default function Hero({ onNotify }) {
+  const fibersContainerRef = useRef(null)
 
-  const handleCopy = () => {
-    navigator.clipboard.writeText(canonicalId)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
-  }
+  useEffect(() => {
+    if (!fibersContainerRef.current) return
+    let cleanup = () => {}
+
+    try {
+      cleanup = initGhostFibers(fibersContainerRef.current, {
+        glowColor: '#10b981',
+        lineColor: '#e0f2fe',
+        secondaryColor: '#00d2ff',
+        speed: 0.52,
+        threads: 42,
+        density: 0.65,
+        hoverEffect: 'part'
+      }) || (() => {})
+    } catch (err) {
+      console.warn('GhostFibers shader fallback:', err)
+    }
+
+    return () => cleanup()
+  }, [])
 
   return (
-    <section id="overview" className="hero">
-      <div className="hero-copy">
-        
-        {/* Eyebrow Pill */}
+    <section id="hero" className="hero">
+      {/* Hardware-Adaptive Tor OnionFibers 3D Shader */}
+      <div 
+        ref={fibersContainerRef} 
+        className="hero-fibers-bg ghost-fibers-container"
+        id="hero-ghost-fibers"
+      />
+
+      <div className="hero-copy reveal show">
         <div className="eyebrow-pill">
-          <span className="pulse-dot"></span>
-          SOVEREIGN PRIVACY ENGINE • PURE-RUST TOR v3 ARTI CORE
+          <span className="pulse-dot" />
+          ZERO CENTRAL INFRASTRUCTURE • EMBEDDED ARTI TOR • SEQUOIA PGP
         </div>
 
-        {/* Main Title */}
         <h1>
-          SOVEREIGN TOR v3<br />
-          <span className="gradient">PRIVACY ENGINE.</span>
+          SURVEILLANCE-PROOF.<br />
+          <span className="gradient">ZERO METADATA.</span>
         </h1>
 
-        {/* Tagline */}
-        <p className="tagline">Serverless • Zero Metadata • Cell-Aligned P2P Communications</p>
-
-        {/* Description */}
-        <p className="desc">
-          Hermes pairs discrete 514-byte cell-aligned traffic quantization, 4-cell rateless fountain file streaming, and Layer-2 descriptor encryption into an un-harvestable peer-to-peer privacy architecture. Zero centralized servers. Zero accounts. Zero metadata.
+        <p className="tagline">
+          Peer-to-Peer Tor v3 Onion Circuits • Sequoia OpenPGP • Rateless Fountain Streaming
         </p>
 
-        {/* Action Buttons */}
+        <p className="desc">
+          Hermes is an autonomous privacy engine engineered for communication in adversarial networks.
+          By embedding a full-featured Tor client (Arti) and Sequoia OpenPGP, peers establish direct,
+          end-to-end encrypted Tor rendezvous circuits with zero clearnet leaks, zero phone numbers, and zero central telemetry.
+        </p>
+
         <div className="actions">
-          <a className="btn primary" href="#flaws-and-fixes">
-            EXPLORE THE FIXES ↗
+          <a className="btn primary" href="#protocol-labs">
+            LAUNCH PROTOCOL LAB ↗
           </a>
-          <a className="btn ghost" href="#protocol-lab">
-            INTERACTIVE PROTOCOL LAB ↓
+          <a className="btn ghost" href="#flaws-fixes">
+            EXPLORE FLAWS &amp; FIXES ↓
           </a>
+          <button
+            type="button"
+            className="btn ghost font-mono text-xs"
+            onClick={() => {
+              navigator.clipboard?.writeText('cargo add aura-core')
+              onNotify?.('Copied "cargo add aura-core" to clipboard!')
+            }}
+          >
+            $ cargo add aura-core ⎘
+          </button>
         </div>
 
-        {/* Live Node Banner with Copyable Hermes ID */}
-        <div style={{
-          background: 'rgba(6, 12, 29, 0.85)',
-          border: '1px solid rgba(0, 210, 255, 0.28)',
-          borderRadius: '20px',
-          padding: '24px',
-          marginBottom: '36px',
-          backdropFilter: 'blur(16px)',
-          boxShadow: '0 15px 45px rgba(0, 0, 0, 0.6), 0 0 30px rgba(0, 180, 255, 0.12)'
-        }}>
-          <div style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            marginBottom: '14px',
-            flexWrap: 'wrap',
-            gap: '10px'
-          }}>
-            <div style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '10px',
-              fontFamily: "'DM Mono', monospace",
-              fontSize: '11px',
-              color: 'var(--c)',
-              textTransform: 'uppercase',
-              letterSpacing: '0.12em',
-              fontWeight: 700
-            }}>
-              <span style={{
-                width: '8px',
-                height: '8px',
-                borderRadius: '50%',
-                background: 'var(--c)',
-                boxShadow: '0 0 10px var(--c)'
-              }}></span>
-              NODE TELEMETRY: 100% BOOTSTRAPPED • RESTRICTED DISCOVERY ACTIVE
-            </div>
-
-            <button
-              onClick={handleCopy}
-              style={{
-                fontFamily: "'DM Mono', monospace",
-                fontSize: '11px',
-                padding: '6px 14px',
-                borderRadius: '999px',
-                background: copied ? 'rgba(16, 185, 129, 0.2)' : 'rgba(0, 210, 255, 0.1)',
-                border: copied ? '1px solid rgba(16, 185, 129, 0.5)' : '1px solid rgba(0, 210, 255, 0.3)',
-                color: copied ? 'var(--c)' : 'var(--b)',
-                cursor: 'pointer',
-                transition: 'all 0.2s ease'
-              }}
-            >
-              {copied ? 'COPIED TO CLIPBOARD ✓' : 'COPY HERMES ID'}
-            </button>
-          </div>
-
-          <div style={{
-            fontFamily: "'DM Mono', monospace",
-            fontSize: '12px',
-            color: '#e0f2fe',
-            background: 'rgba(3, 6, 17, 0.85)',
-            border: '1px solid rgba(255, 255, 255, 0.08)',
-            padding: '16px',
-            borderRadius: '14px',
-            wordBreak: 'break-all',
-            lineHeight: 1.6,
-            userSelect: 'all'
-          }}>
-            {canonicalId}
-          </div>
-
-          <div style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-            gap: '12px',
-            marginTop: '16px',
-            fontFamily: "'DM Mono', monospace",
-            fontSize: '11px',
-            color: 'var(--muted)'
-          }}>
-            <div>FORMAT VERSION: <strong style={{ color: '#fff' }}>0x02</strong></div>
-            <div>ONION KEY: <strong style={{ color: 'var(--c)' }}>32B Ed25519</strong></div>
-            <div>CLIENT-AUTH: <strong style={{ color: 'var(--b)' }}>32B X25519</strong></div>
-            <div>ANTI-GRIND SAS: <strong style={{ color: '#fff' }}>77bd-4eb2-8c91</strong></div>
-          </div>
-        </div>
-
-        {/* Hero Meta 4-Column Stat Bar */}
         <div className="hero-meta">
           <div className="stat">
-            <strong>0%</strong>
-            <span>HSDir Metadata Leaks</span>
+            <strong>0</strong>
+            <span>Central Servers or Relays</span>
           </div>
           <div className="stat">
-            <strong>514B</strong>
-            <span>Tor Link Cells</span>
+            <strong>97 B</strong>
+            <span>Self-Authenticating Hermes ID</span>
           </div>
           <div className="stat">
-            <strong>T=1960B</strong>
-            <span>Fountain Slices</span>
+            <strong>514 B</strong>
+            <span>Strict Cell Quantization (HPAD)</span>
           </div>
           <div className="stat">
-            <strong>64 MiB</strong>
-            <span>Argon2id Memory Hardness</span>
+            <strong>100%</strong>
+            <span>Fail-Closed Cryptographic Vault</span>
           </div>
         </div>
-
       </div>
     </section>
   )
