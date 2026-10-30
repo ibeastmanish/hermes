@@ -336,6 +336,13 @@ def verify_project_files(project_root, host_triple):
             print_error(f"Missing patched crate manifest: {manifest}")
             print(f"    {colorize('Action:', '1;33')} Verify git submodules or patches directory.")
             sys.exit(1)
+        readme = os.path.join(project_root, "patches", crate, "README.md")
+        if not os.path.exists(readme):
+            try:
+                with open(readme, "w", encoding="utf-8") as rf:
+                    rf.write(f"# {crate}\n\nPatched Tor crate for Hermes privacy engine.\n")
+            except Exception:
+                pass
     print_success(f"All {len(patch_crates)} Tor patch crates verified (tor-dirclient, tor-guardmgr, tor-dirmgr, tor-netdoc).")
 
     # 4. GeoIP data files

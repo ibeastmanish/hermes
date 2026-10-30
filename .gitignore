@@ -15,10 +15,13 @@ Thumbs.db
 *~
 
 # AI & Agent caches
+.agents/
 .gemini/
 .serena/
 *.md
 !/README.md
+!**/README.md
+!patches/**/*.md
 !wiki/*.md
 !wiki/**/*.md
 # Toolchain & local cargo config

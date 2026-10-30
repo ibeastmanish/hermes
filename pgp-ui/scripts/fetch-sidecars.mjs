@@ -171,7 +171,21 @@ function writePlaceholder(triple, err) {
   if (!existsSync(LICENSE_PATH)) writeFileSync(LICENSE_PATH, '');
 }
 
+function ensurePatchDocs() {
+  const patchesDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'patches');
+  const crates = ['tor-dirclient', 'tor-dirmgr', 'tor-guardmgr', 'tor-netdoc'];
+  for (const crate of crates) {
+    const readme = join(patchesDir, crate, 'README.md');
+    if (!existsSync(readme)) {
+      try {
+        writeFileSync(readme, `# ${crate}\n\nPatched Tor crate for Hermes privacy engine.\n`);
+      } catch { /* ignore if read-only */ }
+    }
+  }
+}
+
 async function main() {
+  ensurePatchDocs();
   const args = process.argv.slice(2);
   const allowMissing = args.includes('--allow-missing');
   const targetFlag = args.indexOf('--target');
