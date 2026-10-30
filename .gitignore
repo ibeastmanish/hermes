@@ -15,12 +15,15 @@ Thumbs.db
 *~
 
 # AI & Agent caches
-.agents/
+.agents/*
+!.agents/skills/
 .gemini/
 .serena/
 *.md
 !/README.md
 !**/README.md
+!/AGENTS.md
+!.agents/skills/**/*.md
 !patches/**/*.md
 !wiki/*.md
 !wiki/**/*.md
