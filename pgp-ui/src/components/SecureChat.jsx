@@ -175,8 +175,22 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
             return;
           }
           if (!plainBytes) return;
+        }
+      }
 
+      if (!plainBytes) return;
 
+      // If plainBytes was decrypted from an Aura authenticated envelope (sig_len + sig + 60-byte header),
+      // extract the actual inner payload bytes.
+      if (plainBytes && plainBytes.length >= 64) {
+        const u8 = new Uint8Array(plainBytes);
+        const sigLen = ((u8[0] << 24) >>> 0) | (u8[1] << 16) | (u8[2] << 8) | u8[3];
+        if (sigLen > 0 && 4 + sigLen + 60 <= u8.length) {
+          const envOffset = 4 + sigLen;
+          const payloadLen = ((u8[envOffset + 56] << 24) >>> 0) | (u8[envOffset + 57] << 16) | (u8[envOffset + 58] << 8) | u8[envOffset + 59];
+          if (envOffset + 60 + payloadLen <= u8.length) {
+            plainBytes = Array.from(u8.subarray(envOffset + 60, envOffset + 60 + payloadLen));
+          }
         }
       }
 
@@ -274,13 +288,48 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       if (isConnectAccepted) {
         setConn(true);
         setAwaitingApproval(false);
-        if (senderOnion) setFriendId(senderOnion);
+        if (senderOnion) {
+          setFriendId(senderOnion);
+          latest.current.friendId = senderOnion;
+        }
         if (payloadObj.senderHermesId) {
           setPeerInput(payloadObj.senderHermesId);
         } else if (senderOnion && (!peerInput || peerInput.endsWith('.onion'))) {
           setPeerInput(senderOnion);
         }
-        if (payloadObj.pubHex && !friendPubKey) setFriendPubKey(payloadObj.pubHex);
+        if (payloadObj.pubHex) {
+          setFriendPubKey(payloadObj.pubHex);
+          latest.current.friendPubKey = payloadObj.pubHex;
+
+          try {
+            const rawContacts = localStorage.getItem('hermes_contacts');
+            const contacts = rawContacts ? JSON.parse(rawContacts) : [];
+            const exists = contacts.some(c => 
+              (payloadObj.pubHex && c.pubKeyHex?.toLowerCase() === payloadObj.pubHex.toLowerCase()) ||
+              (senderOnion && c.onion?.toLowerCase() === senderOnion.toLowerCase())
+            );
+            if (!exists) {
+              const aliasName = senderOnion 
+                ? `Peer-${senderOnion.substring(0, 8)}` 
+                : `Key-${payloadObj.pubHex.substring(0, 8)}`;
+              const newContact = {
+                id: Date.now().toString(),
+                alias: aliasName,
+                onion: senderOnion || '',
+                hermesId: payloadObj.senderHermesId || '',
+                pubKeyHex: payloadObj.pubHex,
+                tags: ['contacts'],
+                pinned: false,
+                lastActive: Date.now(),
+                addedAt: Date.now()
+              };
+              localStorage.setItem('hermes_contacts', JSON.stringify([newContact, ...contacts]));
+              window.dispatchEvent(new Event('hermes_contacts_updated'));
+            }
+          } catch (e) {
+            console.error('Failed to auto-save accepted peer to Phone Book:', e);
+          }
+        }
         setMessages(prev => [...prev, {
           id: Date.now() + Math.random(),
           text: 'Peer accepted your connection request. Secure E2EE channel established.',
@@ -473,17 +522,12 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       let payloadBytes;
       if (friendPubKey && friendPubKey.trim()) {
         try {
-          payloadBytes = await invoke('pack_authenticated_message', {
-            payload: textBytes(reqPayload),
-            recipientPubKeyBytes: fromHex(friendPubKey, "Peer's public key"),
-            senderPrivKeyBytes: fromHex(keys.priv),
-            senderPassphrase: passphrase,
-          });
-        } catch {
           payloadBytes = await invoke('encrypt_message', {
             message: textBytes(reqPayload),
             pubKeyBytes: fromHex(friendPubKey, "Peer's public key")
           });
+        } catch {
+          payloadBytes = textBytes(reqPayload);
         }
       } else {
         // Send signed request across the end-to-end encrypted Tor rendezvous circuit
@@ -602,16 +646,16 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         });
         let encBytes;
         try {
+          encBytes = await invoke('encrypt_message', { 
+            message: textBytes(ackPayload), 
+            pubKeyBytes: fromHex(req.senderPubKey, "Peer's public key") 
+          });
+        } catch {
           encBytes = await invoke('pack_authenticated_message', {
             payload: textBytes(ackPayload),
             recipientPubKeyBytes: fromHex(req.senderPubKey, "Peer's public key"),
             senderPrivKeyBytes: fromHex(keys.priv),
             senderPassphrase: passphrase,
-          });
-        } catch {
-          encBytes = await invoke('encrypt_message', { 
-            message: textBytes(ackPayload), 
-            pubKeyBytes: fromHex(req.senderPubKey, "Peer's public key") 
           });
         }
         await invoke('send_mesh_message_isolated', { 
@@ -648,16 +692,16 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         });
         let encBytes;
         try {
+          encBytes = await invoke('encrypt_message', { 
+            message: textBytes(decPayload), 
+            pubKeyBytes: fromHex(req.senderPubKey, "Peer's public key") 
+          });
+        } catch {
           encBytes = await invoke('pack_authenticated_message', {
             payload: textBytes(decPayload),
             recipientPubKeyBytes: fromHex(req.senderPubKey, "Peer's public key"),
             senderPrivKeyBytes: fromHex(keys.priv),
             senderPassphrase: passphrase,
-          });
-        } catch {
-          encBytes = await invoke('encrypt_message', { 
-            message: textBytes(decPayload), 
-            pubKeyBytes: fromHex(req.senderPubKey, "Peer's public key") 
           });
         }
         await invoke('send_mesh_message_isolated', { 
