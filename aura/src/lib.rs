@@ -142,6 +142,15 @@ pub fn create_identity(passphrase: &str, user_id: &str, algo: &str) -> Result<Id
     })
 }
 
+/// Extracts the public key from an OpenPGP private key (TSK).
+pub fn extract_public_key_from_private(privkey: &PrivateKey) -> Result<PublicKey> {
+    use sequoia_openpgp::cert::Cert;
+    use sequoia_openpgp::parse::Parse;
+    let cert = Cert::from_bytes(&privkey.bytes)?;
+    let pub_bytes = cert.to_vec()?;
+    Ok(PublicKey { bytes: pub_bytes })
+}
+
 /// Encrypts a file at `in_path`, writes ciphertext to `out_path` using given recipients' public keys.
 pub fn encrypt_file(in_path: &Path, out_path: &Path, recipients_pubkeys: &[PublicKey]) -> Result<()> {
     use sequoia_openpgp::serialize::stream::{Message, Encryptor, LiteralWriter};

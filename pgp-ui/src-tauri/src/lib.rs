@@ -539,6 +539,12 @@ async fn create_node(lines: &[String], data_dir: &Path, app: &AppHandle) -> Resu
     }
     let dirs = NodeDirs { pt_state: data_dir.join("pt_state"), arti: Some(arti_dir) };
     let node = Arc::new(TorMeshNode::new(lines, dirs).await.map_err(|e| format!("{e:#}"))?);
+    let state = app.state::<AppState>();
+    let default_dl = state.download_dir.lock().await.clone().unwrap_or_else(|| {
+        app.path().home_dir().map(|h| h.join("Downloads")).unwrap_or_else(|_| std::env::temp_dir())
+    });
+    node.set_download_dir(default_dl);
+
     if let Some(mut rx) = node.take_receiver() {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -548,8 +554,85 @@ async fn create_node(lines: &[String], data_dir: &Path, app: &AppHandle) -> Resu
             }
         });
     }
+
+    if let Some(mut rx) = node.take_transfer_receiver() {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let last_emit = Arc::new(std::sync::Mutex::new((std::time::Instant::now(), -1.0f64)));
+            while let Some(evt) = rx.recv().await {
+                match evt {
+                    aura::mesh_engine::IncomingTransferEvent::Progress(p) => {
+                        let tid_hex = p.transfer_id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                        let percent = if p.total_bytes > 0 {
+                            (p.bytes_transferred as f64 / p.total_bytes as f64) * 100.0
+                        } else {
+                            100.0
+                        };
+                        let dto = TransferProgressDto {
+                            transfer_id: tid_hex.clone(),
+                            bytes_transferred: p.bytes_transferred,
+                            total_bytes: p.total_bytes,
+                            current_chunk: p.current_chunk,
+                            total_chunks: p.total_chunks,
+                            mode: p.mode.to_string(),
+                            circuit_count: p.circuit_count,
+                            is_complete: p.is_complete,
+                            percent,
+                        };
+                        {
+                            let state = app.state::<AppState>();
+                            let mut map = state.active_transfers.lock().await;
+                            map.insert(tid_hex.clone(), dto.clone());
+                        }
+                        let mut lock = last_emit.lock().unwrap();
+                        let (ref mut last_time, ref mut last_pct) = *lock;
+                        let now = std::time::Instant::now();
+                        let should_emit = p.is_complete
+                            || (now.duration_since(*last_time) >= Duration::from_millis(100))
+                            || ((percent - *last_pct).abs() >= 1.0);
+                        if should_emit {
+                            *last_time = now;
+                            *last_pct = percent;
+                            let _ = app.emit("transfer-progress", &dto);
+                        }
+                    }
+                    aura::mesh_engine::IncomingTransferEvent::Received { manifest, path, stats } => {
+                        let tid_hex = stats.transfer_id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                        {
+                            let state = app.state::<AppState>();
+                            let mut map = state.active_transfers.lock().await;
+                            map.remove(&tid_hex);
+                        }
+                        let stats_dto = TransferStatsDto {
+                            transfer_id: tid_hex.clone(),
+                            total_bytes: stats.total_bytes,
+                            total_chunks: stats.total_chunks,
+                            chunks_sent: stats.chunks_sent,
+                            chunks_retransmitted: stats.chunks_retransmitted,
+                            elapsed_ms: stats.elapsed.as_millis() as u64,
+                            bytes_per_sec: stats.bytes_per_sec,
+                            mode: stats.mode.to_string(),
+                        };
+                        let received_payload = serde_json::json!({
+                            "transfer_id": tid_hex,
+                            "filename": manifest.filename,
+                            "file_path": path.display().to_string(),
+                            "file_len": manifest.file_len,
+                            "sender_pubkey": aura::hex::encode(&manifest.sender_pubkey),
+                            "stats": stats_dto,
+                        });
+                        let _ = app.emit("transfer-received", &received_payload);
+                        let _ = app.emit("transfer-complete", &stats_dto);
+                    }
+                    aura::mesh_engine::IncomingTransferEvent::Error(err) => {
+                        log::error!(target: "hermes::transfer", "Incoming transfer error: {err}");
+                        let _ = app.emit("transfer-error", &err);
+                    }
+                }
+            }
+        });
+    }
     spawn_health_check(node.clone(), app.clone());
-    let state = app.state::<AppState>();
     *state.tor_node.lock().await = Some(node.clone());
     Ok(node)
 }
@@ -769,7 +852,23 @@ async fn recv_file_transfer(
         .map_err(|e| format!("Failed creating download directory: {e}"))?;
     let mut dir_lock = state.download_dir.lock().await;
     *dir_lock = Some(target.clone());
+    if let Some(node) = state.tor_node.lock().await.as_ref() {
+        node.set_download_dir(target.clone());
+    }
     Ok(target.display().to_string())
+}
+
+#[tauri::command]
+async fn pick_file() -> Result<Option<String>, String> {
+    let file = tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Select File to Transfer")
+            .pick_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(file.map(|p| p.display().to_string()))
 }
 
 #[tauri::command]
@@ -802,6 +901,7 @@ async fn send_file_transfer(
         TransferMode::Fountain => circuits.unwrap_or(3).clamp(2, 4) as usize,
     };
 
+    let last_emit = Arc::new(std::sync::Mutex::new((std::time::Instant::now(), -1.0f64)));
     let app_handle = app.clone();
 
     let progress_cb = move |p: TransferProgress| {
@@ -822,7 +922,19 @@ async fn send_file_transfer(
             is_complete: p.is_complete,
             percent,
         };
-        let _ = app_handle.emit("transfer-progress", &dto);
+
+        let mut lock = last_emit.lock().unwrap();
+        let (ref mut last_time, ref mut last_pct) = *lock;
+        let now = std::time::Instant::now();
+        let should_emit = p.is_complete
+            || (now.duration_since(*last_time) >= Duration::from_millis(100))
+            || ((percent - *last_pct).abs() >= 1.0);
+
+        if should_emit {
+            *last_time = now;
+            *last_pct = percent;
+            let _ = app_handle.emit("transfer-progress", &dto);
+        }
     };
 
     let stats = send_file_over_tor(
@@ -839,6 +951,11 @@ async fn send_file_transfer(
     .map_err(|e| format!("{e:#}"))?;
 
     let tid_hex = stats.transfer_id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    {
+        let state = app.state::<AppState>();
+        let mut map = state.active_transfers.lock().await;
+        map.remove(&tid_hex);
+    }
     let dto = TransferStatsDto {
         transfer_id: tid_hex,
         total_bytes: stats.total_bytes,
@@ -1025,7 +1142,8 @@ pub fn run() {
       get_transfer_modes,
       get_transfer_progress,
       send_file_transfer,
-      recv_file_transfer
+      recv_file_transfer,
+      pick_file
     ])
     .build(tauri::generate_context!())
     .expect("error while running tauri application")

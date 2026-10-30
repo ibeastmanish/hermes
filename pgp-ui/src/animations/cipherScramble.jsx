@@ -7,20 +7,26 @@ const CIPHER_GLYPHS = '0123456789abcdefABCDEF!@#$%&*<>[]{}§±‡¶█▓░';
  * Rapidly cycles through random glyphs before resolving character-by-character
  * into the decrypted plaintext.
  */
-export function ScrambleText({ text, duration = 300, onComplete }) {
+export const ScrambleText = React.memo(function ScrambleText({ text, duration = 300, onComplete, animate = true }) {
   const [displayText, setDisplayText] = useState('');
   const [isDecrypted, setIsDecrypted] = useState(false);
   const animFrameRef = useRef(null);
 
   useEffect(() => {
+    if (!animate) return;
+
     if (!text) {
-      setDisplayText('');
-      return;
+      animFrameRef.current = requestAnimationFrame(() => {
+        setDisplayText('');
+        setIsDecrypted(true);
+      });
+      return () => {
+        if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+      };
     }
 
     const length = text.length;
     const startTime = performance.now();
-    setIsDecrypted(false);
 
     const updateFrame = (now) => {
       const elapsed = now - startTime;
@@ -45,6 +51,7 @@ export function ScrambleText({ text, duration = 300, onComplete }) {
       setDisplayText(scrambled);
 
       if (progress < 1) {
+        setIsDecrypted(false);
         animFrameRef.current = requestAnimationFrame(updateFrame);
       } else {
         setDisplayText(text);
@@ -58,20 +65,23 @@ export function ScrambleText({ text, duration = 300, onComplete }) {
     return () => {
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
     };
-  }, [text, duration]);
+  }, [text, duration, onComplete, animate]);
+
+  const effectiveText = animate ? displayText : text;
+  const effectiveDecrypted = animate ? isDecrypted : true;
 
   return (
     <span
-      className={`scramble-text ${isDecrypted ? 'decrypted' : 'scrambling'}`}
+      className={`scramble-text ${effectiveDecrypted ? 'decrypted' : 'scrambling'}`}
       style={{
-        fontFamily: isDecrypted ? 'inherit' : 'var(--font-mono, monospace)',
+        fontFamily: effectiveDecrypted ? 'inherit' : 'var(--font-mono, monospace)',
         transition: 'color 0.2s ease',
-        color: isDecrypted ? 'inherit' : 'var(--accent, #38d6ac)',
+        color: effectiveDecrypted ? 'inherit' : 'var(--accent, #38d6ac)',
       }}
     >
-      {displayText}
+      {effectiveText}
     </span>
   );
-}
+});
 
 export default ScrambleText;

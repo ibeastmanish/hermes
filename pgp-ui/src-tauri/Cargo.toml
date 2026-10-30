@@ -30,6 +30,7 @@ tokio = { version = "1.53.2", features = ["sync"] }
 reqwest = { version = "0.12", features = ["json", "socks"] }
 anyhow = "1.0"
 tauri-plugin-single-instance = "2"
+rfd = "0.15"
 # Arti logs with `tracing`; the "log" feature forwards those events to the log plugin.
 tracing = { version = "0.1", features = ["log"] }
 

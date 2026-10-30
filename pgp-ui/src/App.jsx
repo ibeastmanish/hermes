@@ -25,11 +25,17 @@ const SecureFramebufferText = ({ text, style = {} }) => {
     canvas.width = metrics.width + 10;
     canvas.height = 20;
 
-    const render = () => {
+    let fillStyle = getComputedStyle(canvas).getPropertyValue('--accent-ink').trim() || '#38d6ac';
+    let lastColorCheck = performance.now();
+
+    const render = (now) => {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       if (flip) {
-        // Canvas can't resolve CSS variables; read the live themed colour.
-        ctx.fillStyle = getComputedStyle(canvas).getPropertyValue('--accent-ink').trim() || '#38d6ac';
+        if (now - lastColorCheck > 3000) {
+          fillStyle = getComputedStyle(canvas).getPropertyValue('--accent-ink').trim() || '#38d6ac';
+          lastColorCheck = now;
+        }
+        ctx.fillStyle = fillStyle;
         ctx.font = '14px monospace';
         ctx.fillText(text, 0, 14);
       }
@@ -117,17 +123,20 @@ function App() {
   secretsRef.current = [passphrase, keys?.priv, keys?.pub];
 
   const addLog = useCallback((level, category, message, details = '') => {
-    setLogs(prev => [
-      ...prev,
-      {
+    setLogs(prev => {
+      const nextLog = {
         id: Date.now() + Math.random(),
         timestamp: new Date().toLocaleTimeString(),
         level,
         category,
         message: redactSecrets(message, secretsRef.current),
         details: redactSecrets(details, secretsRef.current)
+      };
+      if (prev.length >= 500) {
+        return [...prev.slice(prev.length - 450), nextLog];
       }
-    ]);
+      return [...prev, nextLog];
+    });
   }, []);
 
   // Tor node state. `tor` is the live status from the backend (null until the node exists);
@@ -140,12 +149,26 @@ function App() {
   const torStartedAt = useRef(0);
   const torAttempt = useRef(0);
 
+  const torPhaseRef = useRef(torPhase);
+  torPhaseRef.current = torPhase;
+
   // Poll the node: bootstrap progress, consensus size, onion-service state. No network traffic.
   useEffect(() => {
+    let lastTeleStr = '';
     const fetchTelemetry = async () => {
       try {
-        setTor(await invoke('get_telemetry'));
-        setTorElapsed(Math.round((Date.now() - torStartedAt.current) / 1000));
+        const tele = await invoke('get_telemetry');
+        const teleStr = JSON.stringify(tele);
+        if (teleStr !== lastTeleStr) {
+          lastTeleStr = teleStr;
+          setTor(tele);
+        }
+        if (torPhaseRef.current !== 'online') {
+          setTorElapsed(prev => {
+            const next = Math.round((Date.now() - torStartedAt.current) / 1000);
+            return prev !== next ? next : prev;
+          });
+        }
       } catch (err) {
         console.error('Telemetry error:', err);
       }
@@ -248,7 +271,7 @@ function App() {
     startTor();
   }, [startTor]);
 
-  const copyPublicKey = async () => {
+  const copyPublicKey = useCallback(async () => {
     if (!keys?.pub) return;
     try {
       await navigator.clipboard.writeText(keys.pub);
@@ -256,7 +279,7 @@ function App() {
     } catch (e) {
       showNotification('Could not copy: ' + e, 'error');
     }
-  };
+  }, [keys?.pub, showNotification]);
 
   const handleCreateIdentity = async () => {
     try {

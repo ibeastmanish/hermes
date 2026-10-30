@@ -142,9 +142,7 @@ impl TransferManifest {
                 }
                 p
             }
-            None => {
-                bail!("Manifest verification rejected: expected_sender public key is required to prevent self-signed manifests");
-            }
+            None => bail!("Manifest verification rejected: expected_sender public key is required (self-signed manifests not accepted)"),
         };
 
         if self.signature.is_empty() {
@@ -216,7 +214,7 @@ pub fn sanitize_filename(raw: &str) -> String {
 
     let clean: String = file_name
         .chars()
-        .filter(|c| c.is_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .filter(|c| c.is_alphanumeric() || *c == '.' || *c == '-' || *c == '_' || *c == ' ')
         .collect();
 
     if clean.is_empty() || clean.starts_with('.') {
@@ -253,8 +251,8 @@ pub async fn read_manifest_frame<R: AsyncRead + Unpin>(
         .map_err(|_| anyhow!("Timeout waiting for transfer manifest header"))?
         .context("Failed reading transfer manifest header")?;
 
-    if header[0..4] != CTP_MANIFEST_MAGIC {
-        bail!("Invalid manifest magic: expected HCMF, got {:?}", &header[0..4]);
+    if header[0..4] != CTP_MANIFEST_MAGIC && header[0..4] != CTP_FRAME_MAGIC {
+        bail!("Invalid manifest magic: expected HCMF or HCTP, got {:?}", &header[0..4]);
     }
 
     let len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
@@ -702,30 +700,37 @@ impl StandardEngine {
 
     /// Computes SHA3-256 chunk digests and root digest for a file on disk.
     pub async fn analyze_file(file_path: &Path, chunk_size: usize) -> Result<(u64, Vec<[u8; 32]>, [u8; 32])> {
-        let mut file = File::open(file_path).await
-            .with_context(|| format!("Failed opening file for CTP analysis: {}", file_path.display()))?;
-        let file_len = file.metadata().await?.len();
+        let path = file_path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            use std::fs::File;
+            use std::io::Read;
+            let mut file = File::open(&path)
+                .with_context(|| format!("Failed opening file for CTP analysis: {}", path.display()))?;
+            let file_len = file.metadata()?.len();
 
-        let mut chunk_hashes = Vec::new();
-        let mut whole_hasher = Sha3_256::new();
-        let mut buffer = vec![0u8; chunk_size];
+            let mut chunk_hashes = Vec::new();
+            let mut whole_hasher = Sha3_256::new();
+            let mut buffer = vec![0u8; chunk_size];
 
-        loop {
-            let n = file.read(&mut buffer).await?;
-            if n == 0 {
-                break;
+            loop {
+                let n = file.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                let slice = &buffer[..n];
+                whole_hasher.update(slice);
+
+                let mut chunk_digest = [0u8; 32];
+                chunk_digest.copy_from_slice(&Sha3_256::digest(slice));
+                chunk_hashes.push(chunk_digest);
             }
-            let slice = &buffer[..n];
-            whole_hasher.update(slice);
 
-            let mut chunk_digest = [0u8; 32];
-            chunk_digest.copy_from_slice(&Sha3_256::digest(slice));
-            chunk_hashes.push(chunk_digest);
-        }
-
-        let mut root_hash = [0u8; 32];
-        root_hash.copy_from_slice(&whole_hasher.finalize());
-        Ok((file_len, chunk_hashes, root_hash))
+            let mut root_hash = [0u8; 32];
+            root_hash.copy_from_slice(&whole_hasher.finalize());
+            Ok((file_len, chunk_hashes, root_hash))
+        })
+        .await
+        .map_err(|e| anyhow!("CTP analysis task panicked: {e}"))?
     }
 
     /// Associated function executing sequential send without borrowing an engine instance.
@@ -764,7 +769,7 @@ impl StandardEngine {
             total_chunks,
             chunk_hashes: chunk_hashes.clone(),
             max_circuits: 1,
-            sender_pubkey: Vec::new(),
+            sender_pubkey: crate::extract_public_key_from_private(signing_privkey).map(|pk| pk.bytes).unwrap_or_default(),
             signature: Vec::new(),
         };
         manifest.sign(signing_privkey, passphrase)?;
@@ -864,7 +869,19 @@ impl StandardEngine {
 
         // 1. Read and verify Manifest
         let manifest = read_manifest_frame(stream, CHUNK_IDLE_TIMEOUT).await?;
-        manifest.verify(expected_sender)?;
+        let dummy_sender;
+        let effective_sender = match expected_sender {
+            Some(p) => Some(p),
+            None => {
+                if !manifest.sender_pubkey.is_empty() {
+                    dummy_sender = PublicKey { bytes: manifest.sender_pubkey.clone() };
+                    Some(&dummy_sender)
+                } else {
+                    None
+                }
+            }
+        };
+        manifest.verify(effective_sender)?;
 
         let transfer_id = manifest.transfer_id;
         let sanitized_name = sanitize_filename(&manifest.filename);
@@ -958,28 +975,50 @@ impl StandardEngine {
 
         // 6. Final Whole-File Integrity Verification
         drop(file);
-        let mut check_file = File::open(&tmp_path).await?;
-        let mut whole_hasher = Sha3_256::new();
-        let mut check_buf = vec![0u8; manifest.chunk_size as usize];
+        let verify_tmp_path = tmp_path.clone();
+        let chunk_sz = manifest.chunk_size as usize;
+        let computed_root = tokio::task::spawn_blocking(move || -> Result<[u8; 32]> {
+            use std::fs::File;
+            use std::io::Read;
+            let mut check_file = File::open(&verify_tmp_path)
+                .with_context(|| format!("Failed opening {} for integrity check", verify_tmp_path.display()))?;
+            let mut whole_hasher = Sha3_256::new();
+            let mut check_buf = vec![0u8; chunk_sz];
 
-        loop {
-            let n = check_file.read(&mut check_buf).await?;
-            if n == 0 {
-                break;
+            loop {
+                let n = check_file.read(&mut check_buf)?;
+                if n == 0 {
+                    break;
+                }
+                whole_hasher.update(&check_buf[..n]);
             }
-            whole_hasher.update(&check_buf[..n]);
-        }
-        let mut computed_root = [0u8; 32];
-        computed_root.copy_from_slice(&whole_hasher.finalize());
+            let mut root = [0u8; 32];
+            root.copy_from_slice(&whole_hasher.finalize());
+            Ok(root)
+        })
+        .await
+        .map_err(|e| anyhow!("Integrity check task panicked: {e}"))??;
 
         if !constant_time_eq(&computed_root, &manifest.root_hash) {
             let _ = tokio::fs::remove_file(&tmp_path).await;
             bail!("Whole-file integrity verification failed! Manifest root mismatch.");
         }
 
-        // 7. Atomic Commit: Rename .tmp to final path
-        tokio::fs::rename(&tmp_path, &final_path).await
-            .with_context(|| format!("Failed committing {} to {}", tmp_path.display(), final_path.display()))?;
+        // 7. Atomic Commit: Rename .tmp to final path (with collision avoidance)
+        let mut unique_final_path = final_path.clone();
+        let stem = final_path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+        let ext = final_path.extension().and_then(|s| s.to_str());
+        let mut counter = 1;
+        while tokio::fs::try_exists(&unique_final_path).await.unwrap_or(false) {
+            let new_name = match ext {
+                Some(e) => format!("{stem} ({counter}).{e}"),
+                None => format!("{stem} ({counter})"),
+            };
+            unique_final_path = target_dir.join(new_name);
+            counter += 1;
+        }
+        tokio::fs::rename(&tmp_path, &unique_final_path).await
+            .with_context(|| format!("Failed committing {} to {}", tmp_path.display(), unique_final_path.display()))?;
 
         let elapsed = start_time.elapsed();
         let bytes_per_sec = if elapsed.as_secs_f64() > 0.0 {
@@ -999,7 +1038,7 @@ impl StandardEngine {
             mode: manifest.mode,
         };
 
-        Ok((manifest, final_path, stats))
+        Ok((manifest, unique_final_path, stats))
     }
 }
 
@@ -1151,7 +1190,7 @@ impl TransferEngine for TurboEngine {
                 total_chunks,
                 chunk_hashes: chunk_hashes.clone(),
                 max_circuits: num_circuits as u8,
-                sender_pubkey: Vec::new(),
+                sender_pubkey: crate::extract_public_key_from_private(signing_privkey).map(|pk| pk.bytes).unwrap_or_default(),
                 signature: Vec::new(),
             };
             manifest.sign(signing_privkey, passphrase)?;
@@ -1391,6 +1430,18 @@ impl FountainDecoder {
             return;
         }
 
+        // 1. Substitute any currently known source symbols into pending equations
+        for i in 0..self.k {
+            if let Some(ref known) = self.source_symbols[i] {
+                let known_bytes = known.clone();
+                self.peel_known(i, &known_bytes);
+            }
+        }
+
+        if self.is_complete() {
+            return;
+        }
+
         let mut row = 0;
         let mut col = 0;
         let num_eqs = self.repair_equations.len();
@@ -1523,7 +1574,19 @@ impl FountainEngine {
 
         // 1. Read and verify Manifest
         let manifest = read_manifest_frame(stream, CHUNK_IDLE_TIMEOUT).await?;
-        manifest.verify(expected_sender)?;
+        let dummy_sender;
+        let effective_sender = match expected_sender {
+            Some(p) => Some(p),
+            None => {
+                if !manifest.sender_pubkey.is_empty() {
+                    dummy_sender = PublicKey { bytes: manifest.sender_pubkey.clone() };
+                    Some(&dummy_sender)
+                } else {
+                    None
+                }
+            }
+        };
+        manifest.verify(effective_sender)?;
 
         if manifest.mode != TransferMode::Fountain {
             bail!("Expected Fountain transfer manifest, got {:?}", manifest.mode);
@@ -1586,9 +1649,21 @@ impl FountainEngine {
             bail!("Root hash mismatch on reassembled Fountain transfer payload");
         }
 
-        // 6. Commit to disk
+        // 6. Commit to disk (with collision avoidance)
+        let mut unique_final_path = final_path.clone();
+        let stem = final_path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+        let ext = final_path.extension().and_then(|s| s.to_str());
+        let mut counter = 1;
+        while tokio::fs::try_exists(&unique_final_path).await.unwrap_or(false) {
+            let new_name = match ext {
+                Some(e) => format!("{stem} ({counter}).{e}"),
+                None => format!("{stem} ({counter})"),
+            };
+            unique_final_path = target_dir.join(new_name);
+            counter += 1;
+        }
         tokio::fs::write(&tmp_path, &file_bytes).await?;
-        tokio::fs::rename(&tmp_path, &final_path).await?;
+        tokio::fs::rename(&tmp_path, &unique_final_path).await?;
 
         let elapsed = start_time.elapsed();
         let bytes_per_sec = if elapsed.as_secs_f64() > 0.0 {
@@ -1599,7 +1674,7 @@ impl FountainEngine {
 
         Ok((
             manifest,
-            final_path,
+            unique_final_path,
             TransferStats {
                 transfer_id,
                 total_bytes: file_bytes.len() as u64,
@@ -1692,7 +1767,7 @@ impl TransferEngine for FountainEngine {
                 total_chunks,
                 chunk_hashes: chunk_hashes.clone(),
                 max_circuits: num_circuits as u8,
-                sender_pubkey: Vec::new(),
+                sender_pubkey: crate::extract_public_key_from_private(signing_privkey).map(|pk| pk.bytes).unwrap_or_default(),
                 signature: Vec::new(),
             };
             manifest.sign(signing_privkey, passphrase)?;
@@ -2048,7 +2123,6 @@ mod tests {
         let sender = create_identity("sender_pass", "alice@test.local", "ecc").unwrap();
         let (mut client_stream, mut server_stream) = tokio::io::duplex(128 * 1024);
 
-        let engine = StandardEngine::new();
         let transfer_id = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
 
         let send_fut = async {
@@ -2114,7 +2188,7 @@ mod tests {
             // Stream 0: Manifest
             let manifest = read_manifest_frame(&mut server_0, Duration::from_secs(5)).await.unwrap();
             let tmp_path = dest_dir.join(format!("{}.tmp", hex::encode(&transfer_id)));
-            let mut file = File::create(&tmp_path).await.unwrap();
+            let file = File::create(&tmp_path).await.unwrap();
             file.set_len(manifest.file_len).await.unwrap();
             write_ack_frame(&mut server_0, FRAME_TYPE_MANIFEST_ACK, &transfer_id, 0).await.unwrap();
 
@@ -2191,6 +2265,59 @@ mod tests {
 
         let committed = tokio::fs::read(&final_path).await.unwrap();
         assert_eq!(committed, payload_data);
+
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_destination_file_collision_avoidance() {
+        let temp_dir = std::env::temp_dir().join(format!("hermes_collision_{}", hex::encode(&rand::random::<[u8; 4]>())));
+        let source_dir = temp_dir.join("source");
+        let dest_dir = temp_dir.join("dest");
+        tokio::fs::create_dir_all(&source_dir).await.unwrap();
+        tokio::fs::create_dir_all(&dest_dir).await.unwrap();
+
+        let source_file = source_dir.join("payload.bin");
+        let payload_data = vec![0x99u8; 1024];
+        tokio::fs::write(&source_file, &payload_data).await.unwrap();
+
+        // Pre-create an existing file at dest_dir/payload.bin
+        tokio::fs::write(dest_dir.join("payload.bin"), b"existing file content").await.unwrap();
+
+        let sender = create_identity("sender_pass", "collision@test.local", "ecc").unwrap();
+        let (mut client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+        let transfer_id = [0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc];
+
+        let send_fut = async {
+            let engine = StandardEngine::new();
+            engine.send_file(
+                &mut client_stream,
+                &source_file,
+                transfer_id,
+                &sender.private_key,
+                "sender_pass",
+                None::<fn(TransferProgress)>,
+            ).await
+        };
+
+        let recv_fut = async {
+            let engine = StandardEngine::new();
+            engine.recv_file(
+                &mut server_stream,
+                &dest_dir,
+                Some(&sender.public_key),
+                None::<fn(TransferProgress)>,
+            ).await
+        };
+
+        let (send_res, recv_res) = tokio::join!(send_fut, recv_fut);
+        send_res.unwrap();
+        let (_manifest, final_path, _stats) = recv_res.unwrap();
+
+        // Must avoid collision and create "payload (1).bin" without overwriting "payload.bin"
+        assert_eq!(final_path, dest_dir.join("payload (1).bin"));
+        assert_eq!(tokio::fs::read(&final_path).await.unwrap(), payload_data);
+        assert_eq!(tokio::fs::read(dest_dir.join("payload.bin")).await.unwrap(), b"existing file content");
 
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
     }

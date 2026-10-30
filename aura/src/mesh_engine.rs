@@ -17,8 +17,119 @@ use tokio::sync::mpsc;
 use tor_netdir::Timeliness;
 use tor_rtcompat::PreferredRuntime;
 
+use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
+use tokio::io::ReadBuf;
+use crate::transfer::{StandardEngine, TransferProgress, TransferManifest, TransferStats, CTP_MANIFEST_MAGIC, CTP_FRAME_MAGIC};
+
 /// Magic identifier for padded Hermes wire frames ("HPAD").
 pub const PADDING_MAGIC: [u8; 4] = *b"HPAD";
+
+/// A stream wrapper that prepends a fixed byte prefix before delegating to the underlying stream.
+pub struct PrefixedStream<S> {
+    prefix: [u8; 4],
+    offset: usize,
+    inner: S,
+}
+
+impl<S> PrefixedStream<S> {
+    pub fn new(prefix: [u8; 4], inner: S) -> Self {
+        Self {
+            prefix,
+            offset: 0,
+            inner,
+        }
+    }
+
+    pub fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.offset < 4 {
+            let available = 4 - self.offset;
+            let to_copy = available.min(buf.remaining());
+            buf.put_slice(&self.prefix[self.offset..self.offset + to_copy]);
+            self.offset += to_copy;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Incoming transfer event emitted across the multiplexer.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum IncomingTransferEvent {
+    Progress(TransferProgress),
+    Received {
+        manifest: TransferManifest,
+        path: PathBuf,
+        stats: TransferStats,
+    },
+    Error(String),
+}
+
+/// Inspects the first 4 bytes of an incoming stream and routes between chat frames and chunked file transfer.
+pub async fn handle_multiplexed_stream<S>(
+    mut stream: S,
+    tx: &mpsc::Sender<Vec<u8>>,
+    transfer_tx: &mpsc::Sender<IncomingTransferEvent>,
+    download_dir: &Path,
+    bytes_recv: &Arc<AtomicU64>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let mut magic = [0u8; 4];
+    let Ok(Ok(_)) = tokio::time::timeout(HEADER_READ_TIMEOUT, stream.read_exact(&mut magic)).await else {
+        return;
+    };
+    let mut prefixed = PrefixedStream::new(magic, stream);
+
+    if magic == PADDING_MAGIC {
+        if let Ok((payload, wire_bytes)) = read_framed_message(&mut prefixed).await {
+            bytes_recv.fetch_add(wire_bytes as u64, Ordering::Relaxed);
+            let _ = tx.send(payload).await;
+        }
+    } else if magic == CTP_MANIFEST_MAGIC || magic == CTP_FRAME_MAGIC {
+        let progress_tx = transfer_tx.clone();
+        let cb = move |p: TransferProgress| {
+            let _ = progress_tx.try_send(IncomingTransferEvent::Progress(p));
+        };
+        match StandardEngine::execute_recv(&mut prefixed, download_dir, None, Some(cb)).await {
+            Ok((manifest, path, stats)) => {
+                bytes_recv.fetch_add(stats.total_bytes, Ordering::Relaxed);
+                let _ = transfer_tx.send(IncomingTransferEvent::Received { manifest, path, stats }).await;
+            }
+            Err(e) => {
+                let _ = transfer_tx.send(IncomingTransferEvent::Error(e.to_string())).await;
+            }
+        }
+    }
+}
 
 /// Fixed cell payload data capacity in a standard 514-byte Tor wire cell
 /// (14B link header + 500B cell payload, minus 2B RELAY command remainder = 498B relay data per cell).
@@ -537,6 +648,10 @@ pub struct TorMeshNode {
     // Channel for pushing incoming messages to Tauri
     incoming_tx: mpsc::Sender<Vec<u8>>,
     incoming_rx: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
+    // Channel for incoming file transfer events
+    transfer_tx: mpsc::Sender<IncomingTransferEvent>,
+    transfer_rx: Mutex<Option<mpsc::Receiver<IncomingTransferEvent>>>,
+    pub download_dir: Arc<Mutex<PathBuf>>,
     pub stream_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
@@ -551,6 +666,13 @@ impl TorMeshNode {
             .await
             .context("Could not create the Tor client")?;
         let (tx, rx) = mpsc::channel(100);
+        let (t_tx, t_rx) = mpsc::channel(100);
+        let default_dl = dirs
+            .pt_state
+            .parent()
+            .map(|p| p.join("downloads"))
+            .unwrap_or_else(|| std::env::temp_dir().join("hermes_downloads"));
+        let download_dir = Arc::new(Mutex::new(default_dl));
         let bytes_sent = Arc::new(AtomicU64::new(0));
         let bytes_recv = Arc::new(AtomicU64::new(0));
         let stream_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STREAMS));
@@ -570,6 +692,9 @@ impl TorMeshNode {
             contact_isolation_tokens: Mutex::new(std::collections::HashMap::new()),
             incoming_tx: tx,
             incoming_rx: Mutex::new(Some(rx)),
+            transfer_tx: t_tx,
+            transfer_rx: Mutex::new(Some(t_rx)),
+            download_dir,
             stream_semaphore,
         })
     }
@@ -942,13 +1067,17 @@ impl TorMeshNode {
         *self.onion_service.lock().unwrap() = Some(onion_svc);
 
         let tx = self.incoming_tx.clone();
+        let transfer_tx = self.transfer_tx.clone();
+        let download_dir = self.download_dir.clone();
         let bytes_recv = self.bytes_recv.clone();
         let stream_semaphore = self.stream_semaphore.clone();
 
-        // Each rendezvous request carries streams; each stream is one framed message.
+        // Each rendezvous request carries streams; each stream is multiplexed between chat and file transfer.
         tokio::spawn(async move {
             while let Some(rend_request) = rend_requests.next().await {
                 let tx = tx.clone();
+                let transfer_tx = transfer_tx.clone();
+                let download_dir = download_dir.clone();
                 let bytes_recv = bytes_recv.clone();
                 let stream_semaphore = stream_semaphore.clone();
                 tokio::spawn(async move {
@@ -959,15 +1088,15 @@ impl TorMeshNode {
                             continue;
                         };
                         let tx = tx.clone();
+                        let transfer_tx = transfer_tx.clone();
+                        let download_dir = download_dir.clone();
                         let bytes_recv = bytes_recv.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             let connected = tor_cell::relaycell::msg::Connected::new_empty();
-                            let Ok(mut stream) = stream_request.accept(connected).await else { return };
-                            if let Ok((payload, wire_bytes)) = read_framed_message(&mut stream).await {
-                                bytes_recv.fetch_add(wire_bytes as u64, Ordering::Relaxed);
-                                let _ = tx.send(payload).await;
-                            }
+                            let Ok(stream) = stream_request.accept(connected).await else { return };
+                            let target_dir = download_dir.lock().unwrap().clone();
+                            handle_multiplexed_stream(stream, &tx, &transfer_tx, &target_dir, &bytes_recv).await;
                         });
                     }
                 });
@@ -1149,12 +1278,16 @@ impl TorMeshNode {
             .insert(contact_id.to_string(), (addr.clone(), onion_svc));
 
         let tx = self.incoming_tx.clone();
+        let transfer_tx = self.transfer_tx.clone();
+        let download_dir = self.download_dir.clone();
         let bytes_recv = self.bytes_recv.clone();
         let stream_semaphore = self.stream_semaphore.clone();
 
         tokio::spawn(async move {
             while let Some(rend_request) = rend_requests.next().await {
                 let tx = tx.clone();
+                let transfer_tx = transfer_tx.clone();
+                let download_dir = download_dir.clone();
                 let bytes_recv = bytes_recv.clone();
                 let stream_semaphore = stream_semaphore.clone();
                 tokio::spawn(async move {
@@ -1164,15 +1297,15 @@ impl TorMeshNode {
                             continue;
                         };
                         let tx = tx.clone();
+                        let transfer_tx = transfer_tx.clone();
+                        let download_dir = download_dir.clone();
                         let bytes_recv = bytes_recv.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             let connected = tor_cell::relaycell::msg::Connected::new_empty();
-                            let Ok(mut stream) = stream_request.accept(connected).await else { return };
-                            if let Ok((payload, wire_bytes)) = read_framed_message(&mut stream).await {
-                                bytes_recv.fetch_add(wire_bytes as u64, Ordering::Relaxed);
-                                let _ = tx.send(payload).await;
-                            }
+                            let Ok(stream) = stream_request.accept(connected).await else { return };
+                            let target_dir = download_dir.lock().unwrap().clone();
+                            handle_multiplexed_stream(stream, &tx, &transfer_tx, &target_dir, &bytes_recv).await;
                         });
                     }
                 });
@@ -1193,6 +1326,21 @@ impl TorMeshNode {
     /// Take the receiver so it can be passed to Tauri's event loop
     pub fn take_receiver(&self) -> Option<mpsc::Receiver<Vec<u8>>> {
         self.incoming_rx.lock().unwrap().take()
+    }
+
+    /// Take the transfer event receiver for Tauri file transfer event loop
+    pub fn take_transfer_receiver(&self) -> Option<mpsc::Receiver<IncomingTransferEvent>> {
+        self.transfer_rx.lock().unwrap().take()
+    }
+
+    /// Set download directory for incoming file transfers
+    pub fn set_download_dir(&self, dir: PathBuf) {
+        *self.download_dir.lock().unwrap() = dir;
+    }
+
+    /// Get current download directory for incoming file transfers
+    pub fn get_download_dir(&self) -> PathBuf {
+        self.download_dir.lock().unwrap().clone()
     }
 }
 
@@ -1708,5 +1856,87 @@ mod tests {
         drop(permits);
         drop(new_permit);
         assert_eq!(sem.available_permits(), MAX_CONCURRENT_STREAMS);
+    }
+
+    #[tokio::test]
+    async fn test_prefixed_stream_poll_read_and_into_inner() {
+        let (mut client, server) = tokio::io::duplex(64);
+        let prefix = *b"HERM";
+        let mut stream = PrefixedStream::new(prefix, server);
+
+        client.write_all(b"123456").await.unwrap();
+
+        // Read 2 bytes (should get "HE")
+        let mut buf2 = [0u8; 2];
+        stream.read_exact(&mut buf2).await.unwrap();
+        assert_eq!(&buf2, b"HE");
+
+        // Read 4 bytes (should get "RM" from prefix + "12" from inner)
+        let mut buf4 = [0u8; 4];
+        stream.read_exact(&mut buf4).await.unwrap();
+        assert_eq!(&buf4, b"RM12");
+
+        // Read remaining from inner ("3456")
+        let mut buf_rem = [0u8; 4];
+        stream.read_exact(&mut buf_rem).await.unwrap();
+        assert_eq!(&buf_rem, b"3456");
+    }
+
+    #[tokio::test]
+    async fn test_handle_multiplexed_stream_chat_routing() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let (tx, mut rx) = mpsc::channel(10);
+        let (transfer_tx, _transfer_rx) = mpsc::channel(10);
+        let temp_dir = std::env::temp_dir();
+        let bytes_recv = Arc::new(AtomicU64::new(0));
+
+        let chat_payload = b"Hello Hermes Chat!";
+        let client_task = tokio::spawn(async move {
+            let padded_size = calculate_padded_size(chat_payload.len());
+            client.write_all(&PADDING_MAGIC).await.unwrap();
+            client.write_all(&(chat_payload.len() as u32).to_le_bytes()).await.unwrap();
+            client.write_all(&(padded_size as u32).to_le_bytes()).await.unwrap();
+            client.write_all(chat_payload).await.unwrap();
+            let pad_len = padded_size - chat_payload.len();
+            if pad_len > 0 {
+                client.write_all(&vec![0u8; pad_len]).await.unwrap();
+            }
+        });
+
+        handle_multiplexed_stream(server, &tx, &transfer_tx, &temp_dir, &bytes_recv).await;
+        client_task.await.unwrap();
+
+        let received = rx.recv().await.expect("Should route to chat incoming_tx");
+        assert_eq!(received, chat_payload);
+        assert!(bytes_recv.load(Ordering::Relaxed) > 0);
+    }
+
+    #[tokio::test]
+    async fn test_handle_multiplexed_stream_drops_unknown_magic_and_eof() {
+        // Unknown magic
+        let (mut client1, server1) = tokio::io::duplex(1024);
+        let (tx1, mut rx1) = mpsc::channel(10);
+        let (transfer_tx1, mut transfer_rx1) = mpsc::channel(10);
+        let temp_dir = std::env::temp_dir();
+        let bytes_recv1 = Arc::new(AtomicU64::new(0));
+
+        let c1 = tokio::spawn(async move {
+            client1.write_all(b"UNKN123456").await.unwrap();
+        });
+        handle_multiplexed_stream(server1, &tx1, &transfer_tx1, &temp_dir, &bytes_recv1).await;
+        c1.await.unwrap();
+        assert!(rx1.try_recv().is_err());
+        assert!(transfer_rx1.try_recv().is_err());
+
+        // EOF / closed stream before 4 bytes
+        let (client2, server2) = tokio::io::duplex(1024);
+        drop(client2);
+        let (tx2, mut rx2) = mpsc::channel(10);
+        let (transfer_tx2, mut transfer_rx2) = mpsc::channel(10);
+        let bytes_recv2 = Arc::new(AtomicU64::new(0));
+
+        handle_multiplexed_stream(server2, &tx2, &transfer_tx2, &temp_dir, &bytes_recv2).await;
+        assert!(rx2.try_recv().is_err());
+        assert!(transfer_rx2.try_recv().is_err());
     }
 }

@@ -1,7 +1,7 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Globe, RefreshCw, Send, ShieldCheck, ShieldAlert, Check, Copy, Wifi, WifiOff, Link2, Key, Lock, BookUser, Share2, Ban, X, Flame, Timer, Paperclip, Zap, UploadCloud, AlertTriangle, FileText, ChevronDown, Info, Clock } from 'lucide-react';
+import { Globe, RefreshCw, Send, ShieldCheck, ShieldAlert, Check, Copy, Wifi, WifiOff, Link2, Key, Lock, BookUser, Share2, Ban, X, Flame, Timer, Paperclip, Zap, UploadCloud, AlertTriangle, FileText, ChevronDown, Info, Clock, FolderOpen } from 'lucide-react';
 import { getTransferMode, getTransferCircuits } from '../prefs';
 import './SecureChat.css';
 import { toHex, fromHex, textBytes } from '../hex';
@@ -23,15 +23,141 @@ const DISAPPEARING_PRESETS = [
 const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
 const SAFE_IMAGE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
 
-export default function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, torPhase, torError, onRetryTor, onCopyPublicKey }) {
+const ChatMessageItem = React.memo(function ChatMessageItem({ msg, isVaporizing, onBurn }) {
+  const handleBurn = useCallback(() => {
+    if (onBurn) onBurn(msg.id);
+  }, [onBurn, msg.id]);
+
+  if (msg.type === 'system') {
+    return (
+      <div className="system-event-pill">
+        <Flame size={12} color="#ff7b00" />
+        <span>{msg.text}</span>
+      </div>
+    );
+  }
+
+  const isSent = msg.type === 'sent';
+
+  return (
+    <div 
+      className={`msg-container ${isVaporizing ? 'vaporizing' : ''}`}
+      style={{
+        alignSelf: isSent ? 'flex-end' : 'flex-start',
+        maxWidth: '75%',
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: isSent ? 'flex-end' : 'flex-start'
+      }}
+    >
+      <div
+        style={{
+          background: isSent ? 'var(--accent)' : 'var(--tint-strong)',
+          color: isSent ? 'var(--on-accent)' : 'var(--text-primary)',
+          padding: '10px 14px',
+          borderRadius: isSent ? '12px 12px 2px 12px' : '12px 12px 12px 2px',
+          fontSize: '14px',
+          wordBreak: 'break-word',
+          border: isSent ? 'none' : '1px solid var(--panel-border)',
+          width: '100%',
+          boxSizing: 'border-box'
+        }}
+      >
+        {msg.media ? (
+          <img src={msg.media} alt="Secure Media" style={{ maxWidth: '100%', borderRadius: '4px', border: '1px solid var(--line-strong)' }}/>
+        ) : (
+          msg.type === 'received' ? (
+            <ScrambleText text={msg.text} duration={320} animate={msg.animate ?? false} />
+          ) : (
+            msg.text
+          )
+        )}
+        {msg.burnAt && msg.ttl && (
+          <DisappearingTimer 
+            burnAt={msg.burnAt} 
+            ttl={msg.ttl} 
+            onBurn={handleBurn} 
+          />
+        )}
+      </div>
+      <div style={{ fontSize: '10px', color: 'var(--text-secondary)', marginTop: '3px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+        <span>{msg.time}</span>
+        {msg.verified ? (
+          <span className="badge-pgp-verified" style={{ color: 'var(--success)', display: 'flex', alignItems: 'center', gap: '3px' }}>
+            <ShieldCheck size={12} className="shield-icon-anim" /> PGP Verified
+          </span>
+        ) : (
+          <span style={{ opacity: 0.5 }}>Unsigned</span>
+        )}
+      </div>
+    </div>
+  );
+});
+
+const ChatInputBar = React.memo(function ChatInputBar({
+  conn,
+  sending,
+  onSendMessage,
+  onPasteMedia,
+  onOpenTransferModal,
+}) {
+  const [draft, setDraft] = useState('');
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    const text = draft.trim();
+    if (!text || !conn || sending) return;
+    onSendMessage(text);
+    setDraft('');
+  };
+
+  return (
+    <form onSubmit={handleSubmit} style={{ display: 'flex', gap: '8px', padding: '12px 16px', background: 'var(--inset-strong)', borderTop: '1px solid var(--panel-border)', alignItems: 'center' }}>
+      <button 
+        type="button"
+        onClick={onOpenTransferModal}
+        disabled={!conn}
+        title={conn ? "Send verified chunked file (CTP)" : "Connect to a peer to send files"}
+        style={{
+          background: 'transparent',
+          border: '1px solid var(--panel-border)',
+          borderRadius: '8px',
+          padding: '9px 12px',
+          color: conn ? 'var(--accent)' : 'var(--text-secondary)',
+          cursor: conn ? 'pointer' : 'not-allowed',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          transition: 'all 0.2s',
+        }}
+      >
+        <Paperclip size={18} />
+      </button>
+      <input 
+        type="text" 
+        placeholder={conn ? "Type message, paste image (Ctrl+V), or attach file..." : "Connect via Tor Onion Link to chat..."}
+        value={draft}
+        onChange={e => setDraft(e.target.value)}
+        onPaste={onPasteMedia}
+        disabled={!conn || sending}
+        style={{ flex: 1, background: 'var(--surface-2)', border: '1px solid var(--panel-border)', color: 'var(--text-primary)', padding: '10px 14px', borderRadius: '8px', fontSize: '14px' }}
+      />
+      <ClickSpark sparkColor="var(--accent)" sparkCount={10}>
+        <button type="submit" disabled={!conn || sending || !draft.trim()} style={{ padding: '0 20px', background: (conn && draft.trim()) ? 'var(--accent)' : 'var(--tint-strong)', color: (conn && draft.trim()) ? 'var(--on-accent)' : 'var(--text-secondary)', border: 'none', borderRadius: '8px', cursor: (conn && draft.trim()) ? 'pointer' : 'not-allowed', display: 'flex', alignItems: 'center', gap: '6px' }}>
+          {sending ? "Sending..." : <><Send size={15}/> Send</>}
+        </button>
+      </ClickSpark>
+    </form>
+  );
+});
+
+function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, torPhase, torError, onRetryTor, onCopyPublicKey }) {
   const [peerInput, setPeerInput] = useState('');
   const [friendId, setFriendId] = useState('');
   const [friendPubKey, setFriendPubKey] = useState('');
   const [conn, setConn] = useState(false);
   const [connecting, setConnecting] = useState(false);
-  const [friendCommitment, setFriendCommitment] = useState(null);
   const [awaitingApproval, setAwaitingApproval] = useState(false);
-  const [draft, setDraft] = useState('');
   const [messages, setMessages] = useState([]);
   const [copied, setCopied] = useState(false);
   const [hermesId, setHermesId] = useState('');
@@ -67,67 +193,118 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
   const [transferCircuits, setTransferCircuits] = useState(getTransferCircuits);
   const [isTransferring, setIsTransferring] = useState(false);
   const [activeTransfer, setActiveTransfer] = useState(null);
-  const [transferResult, setTransferResult] = useState(null);
 
   const torOnline = torPhase === 'online';
-  const myId = onionAddress || (torPhase === 'error' ? 'Tor is not connected' : 'Connecting to Tor...');
-  const connectionStatus = conn
-    ? 'Tor Circuit Established (E2EE Active)'
-    : awaitingApproval
-      ? 'Connection Request Sent: Waiting for peer to Accept...'
-    : connecting
-      ? 'Building Tor circuit to peer...'
-      : torPhase === 'error'
-        ? 'Tor Connection Error'
-        : torOnline
-          ? `Tor Node Online · onion ${(tor?.onion || 'starting').toLowerCase()}`
-          : tor
-            ? (tor.blocked ? `Tor stuck at ${tor.percent}%: ${tor.blocked}` : `Connecting to Tor ${tor.percent}%`)
-            : 'Starting Tor...';
+  const myId = useMemo(() => {
+    return onionAddress || (torPhase === 'error' ? 'Tor is not connected' : 'Connecting to Tor...');
+  }, [onionAddress, torPhase]);
+
+  const connectionStatus = useMemo(() => {
+    if (conn) return 'Tor Circuit Established (E2EE Active)';
+    if (awaitingApproval) return 'Connection Request Sent: Waiting for peer to Accept...';
+    if (connecting) return 'Building Tor circuit to peer...';
+    if (torPhase === 'error') return 'Tor Connection Error';
+    if (torOnline) return `Tor Node Online · onion ${(tor?.onion || 'starting').toLowerCase()}`;
+    if (tor) return tor.blocked ? `Tor stuck at ${tor.percent}%: ${tor.blocked}` : `Connecting to Tor ${tor.percent}%`;
+    return 'Starting Tor...';
+  }, [conn, awaitingApproval, connecting, torPhase, torOnline, tor]);
 
   const messagesEndRef = useRef(null);
+  const contactsRef = useRef([]);
+  const blockedRef = useRef(blockedPeers);
+
+  useEffect(() => {
+    blockedRef.current = blockedPeers;
+  }, [blockedPeers]);
+
+  const refreshContacts = useCallback(() => {
+    try {
+      contactsRef.current = JSON.parse(localStorage.getItem('hermes_contacts') || '[]');
+    } catch {
+      contactsRef.current = [];
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshContacts();
+    window.addEventListener('hermes_contacts_updated', refreshContacts);
+    return () => window.removeEventListener('hermes_contacts_updated', refreshContacts);
+  }, [refreshContacts]);
+
   // The message listener subscribes once and reads identity and pinned peer key
   // through refs, so typing in a field never re-subscribes it.
   const latest = useRef({});
-  latest.current = { keys, passphrase, friendPubKey, friendId, peerInput, showNotification, onionAddress, blockedPeers };
+  useEffect(() => {
+    latest.current = { keys, passphrase, friendPubKey, friendId, peerInput, showNotification, onionAddress, blockedPeers, conn };
+  });
 
-  // Listen for incoming messages from Tor Circuit
+  // Listen for incoming messages and file transfers from Tor Circuit
   useEffect(() => {
     let unlisten;
     let cancelled = false;
     let unlistenProgress;
     let unlistenComplete;
+    let unlistenReceived;
+    let unlistenError;
+    const notify = (msg, typ) => latest.current.showNotification?.(msg, typ);
+
     listen('transfer-progress', (event) => {
       setActiveTransfer(event.payload);
     }).then(fn => { unlistenProgress = fn; });
 
-    listen('transfer-complete', (event) => {
+    listen('transfer-complete', () => {
       setActiveTransfer(null);
-      setTransferResult(event.payload);
     }).then(fn => { unlistenComplete = fn; });
 
+    listen('transfer-error', (event) => {
+      setActiveTransfer(null);
+      notify(`Transfer error: ${event.payload || 'Transfer failed'}`, 'error');
+    }).then(fn => { unlistenError = fn; });
+
+    listen('transfer-received', (event) => {
+      const data = event.payload;
+      setActiveTransfer(null);
+      if (data) {
+        const stats = data.stats || {};
+        const durationSec = stats.elapsed_ms ? (stats.elapsed_ms / 1000).toFixed(1) : '0';
+        const speedKb = stats.bytes_per_sec ? (stats.bytes_per_sec / 1024).toFixed(0) : '0';
+        const sizeMb = data.file_len ? (data.file_len / (1024 * 1024)).toFixed(2) : '0';
+        const filename = data.filename || 'file';
+
+        const senderKey = data.sender_pubkey?.toLowerCase();
+        const contact = contactsRef.current.find(c => c.pubKeyHex?.toLowerCase() === senderKey);
+        const isCurrentFriend = latest.current.friendPubKey?.toLowerCase() === senderKey;
+        const senderLabel = contact?.alias || (isCurrentFriend ? 'Peer' : (senderKey ? `Key ${senderKey.substring(0, 8)}...` : 'Unknown Peer'));
+        const isVerified = Boolean(contact || isCurrentFriend);
+
+        setMessages(prev => [...prev, {
+          id: Date.now() + Math.random(),
+          text: `📥 File received from ${senderLabel}: ${filename} (${sizeMb} MB in ${durationSec}s · ${speedKb} KB/s)\nSaved to: ${data.file_path}`,
+          type: 'received',
+          time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          verified: isVerified,
+          animate: false,
+        }]);
+        notify(`File received: ${filename} (${sizeMb} MB) from ${senderLabel}`, isVerified ? 'success' : 'info');
+      }
+    }).then(fn => { unlistenReceived = fn; });
+
     listen('mesh-message-received', async (event) => {
-      const { keys, passphrase, friendPubKey, friendId, showNotification, onionAddress } = latest.current;
+      const { keys, passphrase, friendPubKey } = latest.current;
       const rawBytes = event.payload; // encrypted bytes
 
       // Enforce end-to-end encryption: a message can ONLY be read after it
       // decrypts with our private key. Plaintext is never parsed or shown.
       if (!keys?.priv) {
-        showNotification('Encrypted message received, but no identity is loaded to decrypt it.', 'error');
+        notify('Encrypted message received, but no identity is loaded to decrypt it.', 'error');
         return;
       }
 
       let plainBytes = null;
-      let senderPubFromEnvelope = null;
       let isVerified = false;
 
       // 1. Gather all verified contact public keys
-      let rawContactsList = [];
-      try {
-        rawContactsList = JSON.parse(localStorage.getItem('hermes_contacts') || '[]');
-      } catch {
-        rawContactsList = [];
-      }
+      const rawContactsList = contactsRef.current;
       const verifiedPubKeysHex = new Set();
       if (friendPubKey && friendPubKey.trim()) {
         verifiedPubKeysHex.add(friendPubKey.trim().toLowerCase());
@@ -142,17 +319,16 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       if (verifiedPubKeysHex.size > 0) {
         try {
           const verifiedContactKeys = Array.from(verifiedPubKeysHex).map(k => fromHex(k));
-          const [senderPubBytes, unpackedBytes] = await invoke('unpack_authenticated_message', {
+          const [, unpackedBytes] = await invoke('unpack_authenticated_message', {
             ciphertext: rawBytes,
             recipientPubKeyBytes: fromHex(keys.pub),
             recipientPrivKeyBytes: fromHex(keys.priv),
             recipientPassphrase: passphrase,
             verifiedContactPubKeys: verifiedContactKeys,
           });
-          senderPubFromEnvelope = toHex(senderPubBytes).toLowerCase();
           plainBytes = unpackedBytes;
           isVerified = true;
-        } catch (unpackErr) {
+        } catch {
           // If native unpack fails (e.g. handshake request or legacy format), proceed to decrypt fallback
         }
       }
@@ -171,7 +347,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
               throw err;
             }
           } catch {
-            showNotification(`Dropped an incoming message: ${err}`, 'error');
+            notify(`Dropped an incoming message: ${err}`, 'error');
             return;
           }
           if (!plainBytes) return;
@@ -201,7 +377,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         payloadObj = null;
       }
       if (!payloadObj || typeof payloadObj !== 'object') {
-        showNotification('Dropped a malformed message.', 'error');
+        notify('Dropped a malformed message.', 'error');
         return;
       }
 
@@ -209,12 +385,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       const senderOnion = (payloadObj.senderOnion || '').toLowerCase();
 
       // 1. BLOCKED PEERS CHECK: Silently drop if sender public key or onion is blocked
-      let rawBlocked;
-      try {
-        rawBlocked = JSON.parse(localStorage.getItem('hermes_blocked_peers') || '[]');
-      } catch {
-        rawBlocked = [];
-      }
+      const rawBlocked = blockedRef.current;
       const isBlocked = rawBlocked.some(b => 
         (b.pubKeyHex && b.pubKeyHex.toLowerCase() === senderPub) ||
         (b.onion && senderOnion && b.onion.toLowerCase() === senderOnion)
@@ -231,7 +402,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       const isConnectRequest = payloadObj.type === 'connect_request';
 
       if (text === null && media === null && !isConnectAccepted && !isConnectDeclined && !isConnectRequest) {
-        showNotification('Dropped a malformed message.', 'error');
+        notify('Dropped a malformed message.', 'error');
         return;
       }
 
@@ -251,7 +422,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       }
 
       if (!isVerified) {
-        showNotification('Dropped incoming message: signature verification failed.', 'error');
+        notify('Dropped incoming message: signature verification failed.', 'error');
         return;
       }
 
@@ -260,12 +431,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       const pinned = (friendPubKey || '').replace(/\s+/g, '').toLowerCase();
       const isCurrentPeer = !!pinned && senderPub === pinned;
 
-      let rawContacts;
-      try {
-        rawContacts = JSON.parse(localStorage.getItem('hermes_contacts') || '[]');
-      } catch {
-        rawContacts = [];
-      }
+      const rawContacts = contactsRef.current;
       const existingContact = rawContacts.find(c => 
         (c.pubKeyHex && c.pubKeyHex.toLowerCase() === senderPub) ||
         (c.onion && senderOnion && c.onion.toLowerCase() === senderOnion)
@@ -294,7 +460,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         }
         if (payloadObj.senderHermesId) {
           setPeerInput(payloadObj.senderHermesId);
-        } else if (senderOnion && (!peerInput || peerInput.endsWith('.onion'))) {
+        } else if (senderOnion && (!latest.current.peerInput || latest.current.peerInput.endsWith('.onion'))) {
           setPeerInput(senderOnion);
         }
         if (payloadObj.pubHex) {
@@ -337,7 +503,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
           time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           verified: true
         }]);
-        showNotification('Peer accepted your connection request! Circuit active.', 'success');
+        notify('Peer accepted your connection request! Circuit active.', 'success');
         return;
       }
 
@@ -352,14 +518,14 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
           time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           verified: true
         }]);
-        showNotification('Peer declined your connection request.', 'error');
+        notify('Peer declined your connection request.', 'error');
         return;
       }
 
       // 5. IF SENDER IS KNOWN (Active peer or in Phone Book):
       if (!isConnectRequest && (isCurrentPeer || existingContact)) {
         // If not currently chatting with them but they are a saved contact and we are idle:
-        if (!isCurrentPeer && (!friendPubKey || !conn)) {
+        if (!isCurrentPeer && (!friendPubKey || !latest.current.conn)) {
           if (senderOnion) setFriendId(senderOnion);
           if (payloadObj.pubHex) setFriendPubKey(payloadObj.pubHex);
           setConn(true);
@@ -373,10 +539,11 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
           type: 'received',
           time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           verified: true,
+          animate: true,
           ttl: incomingTtl,
           burnAt: incomingTtl ? Date.now() + (incomingTtl * 1000) : undefined,
         }]);
-        showNotification(incomingTtl ? `Received message (self-destructs in ${incomingTtl}s)` : 'Received a verified, encrypted message.', 'success');
+        notify(incomingTtl ? `Received message (self-destructs in ${incomingTtl}s)` : 'Received a verified, encrypted message.', 'success');
         return;
       }
 
@@ -395,7 +562,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
           verified: isVerified
         }];
       });
-      showNotification('New connection request from unknown peer!', 'info');
+      notify('New connection request from unknown peer!', 'info');
     }).then(fn => { if (cancelled) fn(); else unlisten = fn; });
 
     return () => {
@@ -403,6 +570,8 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       if (unlisten) unlisten();
       if (unlistenProgress) unlistenProgress();
       if (unlistenComplete) unlistenComplete();
+      if (unlistenReceived) unlistenReceived();
+      if (unlistenError) unlistenError();
     };
   }, []);
 
@@ -428,6 +597,8 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
     try {
       const hid = await invoke('format_hermes_id', { onion: onionAddress, pubKeyHex: keys.pub });
       await navigator.clipboard.writeText(hid);
+      setCopiedHermes(true);
+      setTimeout(() => setCopiedHermes(false), 2000);
       showNotification('Hermes ID copied! Share this unified ID with your peer.', 'success');
     } catch (e) {
       showNotification(`Failed to format Hermes ID: ${e}`, 'error');
@@ -445,11 +616,10 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
           if (parsed.pub_key_hex) {
             setFriendPubKey(parsed.pub_key_hex);
           }
-          if (parsed.commitment_hex) setFriendCommitment(parsed.commitment_hex);
           showNotification('Hermes ID verified! Click Connect to send a connection request.', 'success');
           return;
         }
-      } catch (err) {
+      } catch {
         // Still typing or invalid formatting
       }
     }
@@ -464,7 +634,6 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         if (parsed.onion) {
           target = parsed.onion.toLowerCase();
           setFriendId(target);
-          if (parsed.commitment_hex) setFriendCommitment(parsed.commitment_hex);
           if (parsed.pub_key_hex) setFriendPubKey(parsed.pub_key_hex);
         }
       } catch (err) {
@@ -752,7 +921,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
     showNotification('Peer unblocked.', 'success');
   };
 
-  const handleBurnMessage = (msgId) => {
+  const handleBurnMessage = useCallback((msgId) => {
     setVaporizingIds(prev => new Set(prev).add(msgId));
     setTimeout(() => {
       setMessages(prev => prev.filter(m => m.id !== msgId));
@@ -762,7 +931,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         return next;
       });
     }, 380);
-  };
+  }, []);
 
   const handleSetTtl = (seconds) => {
     setDisappearingTtl(seconds);
@@ -780,7 +949,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
   };
 
   // Pack `content` with Aura authenticated envelope (recipient binding, timestamp, nonce, signature), encrypt and send via isolated stream.
-  const sendSigned = async (field, content) => {
+  const sendSigned = useCallback(async (field, content) => {
     if (!keys?.priv || !keys?.pub) {
       throw new Error('Create or load an identity first — messages must be signed.');
     }
@@ -801,7 +970,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         senderPrivKeyBytes: fromHex(keys.priv),
         senderPassphrase: passphrase,
       });
-    } catch (packErr) {
+    } catch {
       // Fallback to legacy sign + encrypt if envelope packing encounters older format
       const sigBytes = await invoke('sign_message', { message: textBytes(content), privKeyBytes: fromHex(keys.priv), passphrase });
       const legacyPayload = JSON.stringify({ 
@@ -815,15 +984,26 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       ciphertext = await invoke('encrypt_message', { message: textBytes(legacyPayload), pubKeyBytes: fromHex(friendPubKey, "Peer's public key") });
     }
     await invoke('send_mesh_message_isolated', { targetOnion: friendId, contactId: friendId, payload: ciphertext });
-  };
+  }, [keys?.priv, keys?.pub, friendPubKey, onionAddress, disappearingTtl, passphrase, friendId]);
 
-  const addSent = (fields) => setMessages(prev => [...prev, {
+  const addSent = useCallback((fields) => setMessages(prev => [...prev, {
     id: Date.now() + Math.random(),
     type: 'sent',
     time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     verified: true,
     ...fields,
-  }]);
+  }]), []);
+
+  const handleBrowseFile = async () => {
+    try {
+      const selected = await invoke('pick_file');
+      if (selected) {
+        setTransferPath(selected);
+      }
+    } catch (err) {
+      showNotification(`File selection failed: ${err}`, 'error');
+    }
+  };
 
   const handleSendFileTransfer = async (e) => {
     if (e) e.preventDefault();
@@ -841,7 +1021,6 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
     }
 
     setIsTransferring(true);
-    setTransferResult(null);
     showNotification(`Initiating ${transferMode.toUpperCase()} transfer over ${transferCircuits} circuits...`, 'info');
 
     try {
@@ -854,7 +1033,6 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         privKeyBytes: fromHex(keys.priv),
       });
 
-      setTransferResult(stats);
       setIsTransferring(false);
       setShowTransferModal(false);
 
@@ -879,9 +1057,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
     }
   };
 
-  const handleSend = async (e) => {
-    if (e) e.preventDefault();
-    const textToSend = draft.trim();
+  const handleSendMessage = useCallback(async (textToSend) => {
     if (!textToSend || !conn || sending) return;
     setSending(true);
     try {
@@ -891,15 +1067,14 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
         ttl: disappearingTtl > 0 ? disappearingTtl : undefined,
         burnAt: disappearingTtl > 0 ? Date.now() + (disappearingTtl * 1000) : undefined
       });
-      setDraft('');
     } catch (err) {
       showNotification('Failed to send message: ' + (err?.message ?? err), 'error');
     } finally {
       setSending(false);
     }
-  };
+  }, [conn, sending, sendSigned, addSent, disappearingTtl, showNotification]);
 
-  const handlePaste = (e) => {
+  const handlePaste = useCallback((e) => {
     const item = Array.from(e.clipboardData?.items || []).find(i => i.type.startsWith('image/'));
     if (!item) return;
     e.preventDefault();
@@ -935,7 +1110,7 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
       }
     };
     reader.readAsDataURL(blob);
-  };
+  }, [conn, showNotification, disappearingTtl, sendSigned, addSent]);
 
   return (
     <div className="chat-layout" style={{ minHeight: '560px', display: 'flex', flexDirection: 'column', borderRadius: '12px', overflow: 'hidden', border: '1px solid var(--panel-border)' }}>
@@ -1278,93 +1453,54 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
               <p style={{ fontSize: '11px', opacity: 0.7 }}>Swap onion addresses and public keys with your peer, then Connect.</p>
             </div>
           ) : (
-            messages.map(msg => {
-              if (msg.type === 'system') {
-                return (
-                  <div key={msg.id} className="system-event-pill">
-                    <Flame size={12} color="#ff7b00" />
-                    <span>{msg.text}</span>
-                  </div>
-                );
-              }
-
-              return (
-                <div 
-                  key={msg.id} 
-                  className={`msg-container ${vaporizingIds.has(msg.id) ? 'vaporizing' : ''}`}
-                  style={{ alignSelf: msg.type === 'sent' ? 'flex-end' : 'flex-start', maxWidth: '75%', display: 'flex', flexDirection: 'column', alignItems: msg.type === 'sent' ? 'flex-end' : 'flex-start' }}
-                >
-                  <div style={{ background: msg.type === 'sent' ? 'var(--accent)' : 'var(--tint-strong)', color: msg.type === 'sent' ? 'var(--on-accent)' : 'var(--text-primary)', padding: '10px 14px', borderRadius: msg.type === 'sent' ? '12px 12px 2px 12px' : '12px 12px 12px 2px', fontSize: '14px', wordBreak: 'break-word', border: msg.type === 'sent' ? 'none' : '1px solid var(--panel-border)', width: '100%', boxSizing: 'border-box' }}>
-                    {msg.media ? (
-                      <img src={msg.media} alt="Secure Media" style={{ maxWidth: '100%', borderRadius: '4px', border: '1px solid var(--line-strong)' }}/>
-                    ) : (
-                      msg.type === 'received' ? (
-                        <ScrambleText text={msg.text} duration={320} />
-                      ) : (
-                        msg.text
-                      )
-                    )}
-                    {msg.burnAt && msg.ttl && (
-                      <DisappearingTimer 
-                        burnAt={msg.burnAt} 
-                        ttl={msg.ttl} 
-                        onBurn={() => handleBurnMessage(msg.id)} 
-                      />
-                    )}
-                  </div>
-                  <div style={{ fontSize: '10px', color: 'var(--text-secondary)', marginTop: '3px', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                    <span>{msg.time}</span>
-                    {msg.verified ? (
-                      <span className="badge-pgp-verified" style={{ color: 'var(--success)', display: 'flex', alignItems: 'center', gap: '3px' }}>
-                        <ShieldCheck size={12} className="shield-icon-anim" /> PGP Verified
-                      </span>
-                    ) : (
-                      <span style={{ opacity: 0.5 }}>Unsigned</span>
-                    )}
-                  </div>
-                </div>
-              );
-            })
+            messages.map(msg => (
+              <ChatMessageItem
+                key={msg.id}
+                msg={msg}
+                isVaporizing={vaporizingIds.has(msg.id)}
+                onBurn={handleBurnMessage}
+              />
+            ))
           )}
           <div ref={messagesEndRef} />
         </div>
 
-        <form onSubmit={handleSend} style={{ display: 'flex', padding: '1rem', gap: '0.75rem', background: 'var(--inset-strong)', borderTop: '1px solid var(--panel-border)', alignItems: 'center' }}>
-          <button
-            type="button"
-            onClick={() => setShowTransferModal(true)}
-            disabled={!conn || isTransferring}
-            title={conn ? "Send File via Chunked Transfer Protocol (CTP)" : "Connect to a peer to send files"}
-            style={{
-              background: 'transparent',
-              border: '1px solid var(--panel-border)',
-              borderRadius: '8px',
-              padding: '9px 12px',
-              color: conn ? 'var(--accent)' : 'var(--text-secondary)',
-              cursor: conn ? 'pointer' : 'not-allowed',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              transition: 'all 0.2s',
-            }}
-          >
-            <Paperclip size={18} />
-          </button>
-          <input 
-            type="text" 
-            placeholder={conn ? "Type message, paste image (Ctrl+V), or attach file..." : "Connect via Tor Onion Link to chat..."}
-            value={draft}
-            onChange={e => setDraft(e.target.value)}
-            onPaste={handlePaste}
-            disabled={!conn || sending}
-            style={{ flex: 1, background: 'var(--surface-2)', border: '1px solid var(--panel-border)', color: 'var(--text-primary)', padding: '10px 14px', borderRadius: '8px', fontSize: '14px' }}
-          />
-          <ClickSpark sparkColor="var(--accent)" sparkCount={10}>
-            <button type="submit" disabled={!conn || sending || !draft.trim()} style={{ padding: '0 20px', background: (conn && draft.trim()) ? 'var(--accent)' : 'var(--tint-strong)', color: (conn && draft.trim()) ? 'var(--on-accent)' : 'var(--text-secondary)', border: 'none', borderRadius: '8px', cursor: (conn && draft.trim()) ? 'pointer' : 'not-allowed', display: 'flex', alignItems: 'center', gap: '6px' }}>
-              {sending ? "Sending..." : <><Send size={15}/> Send</>}
-            </button>
-          </ClickSpark>
-        </form>
+        {/* Active Transfer Progress Banner */}
+        {activeTransfer && !showTransferModal && (
+          <div style={{
+            margin: '8px 16px',
+            padding: '10px 14px',
+            background: 'var(--surface-2)',
+            border: '1px solid var(--accent)',
+            borderRadius: '8px',
+            boxShadow: '0 4px 12px rgba(0,0,0,0.15)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '6px'
+          }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px' }}>
+              <span style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600, color: 'var(--accent)' }}>
+                <Zap size={14} /> {activeTransfer.current_chunk === activeTransfer.total_chunks ? 'Finalizing Transfer...' : 'Active File Transfer'} ({activeTransfer.mode?.toUpperCase()})
+              </span>
+              <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{activeTransfer.percent.toFixed(1)}%</span>
+            </div>
+            <div className="ctp-progress-track" style={{ height: '6px', borderRadius: '3px', background: 'var(--tint-strong)', overflow: 'hidden' }}>
+              <div className="ctp-progress-bar-fill animated-stripes" style={{ width: `${activeTransfer.percent}%`, height: '100%', background: 'var(--accent)', transition: 'width 0.15s ease' }} />
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '10px', color: 'var(--text-secondary)' }}>
+              <span>Chunk {activeTransfer.current_chunk} / {activeTransfer.total_chunks}</span>
+              <span>{(activeTransfer.bytes_transferred / (1024 * 1024)).toFixed(2)} MB / {(activeTransfer.total_bytes / (1024 * 1024)).toFixed(2)} MB</span>
+            </div>
+          </div>
+        )}
+
+        <ChatInputBar
+          conn={conn}
+          sending={sending}
+          onSendMessage={handleSendMessage}
+          onPasteMedia={handlePaste}
+          onOpenTransferModal={() => setShowTransferModal(true)}
+        />
 
       </div>
 
@@ -1415,14 +1551,38 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
               {/* File Path */}
               <div className="input-group">
                 <label style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)' }}>File Path (Absolute or relative to Home)</label>
-                <input
-                  type="text"
-                  value={transferPath}
-                  onChange={e => setTransferPath(e.target.value)}
-                  placeholder="e.g. document.pdf or C:\Users\Secret\archive.tar.gz"
-                  disabled={isTransferring}
-                  style={{ background: 'var(--surface-2)', border: '1px solid var(--panel-border)', color: 'var(--text-primary)', padding: '9px 12px', borderRadius: '6px', fontSize: '13px' }}
-                />
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                  <input
+                    type="text"
+                    value={transferPath}
+                    onChange={e => setTransferPath(e.target.value)}
+                    placeholder="e.g. document.pdf or C:\Users\Secret\archive.tar.gz"
+                    disabled={isTransferring}
+                    style={{ flex: 1, background: 'var(--surface-2)', border: '1px solid var(--panel-border)', color: 'var(--text-primary)', padding: '9px 12px', borderRadius: '6px', fontSize: '13px' }}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleBrowseFile}
+                    disabled={isTransferring}
+                    title="Browse native file picker..."
+                    style={{
+                      background: 'var(--tint-strong)',
+                      border: '1px solid var(--panel-border)',
+                      color: 'var(--text-primary)',
+                      padding: '9px 14px',
+                      borderRadius: '6px',
+                      cursor: isTransferring ? 'not-allowed' : 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      fontSize: '12px',
+                      fontWeight: 600,
+                      whiteSpace: 'nowrap'
+                    }}
+                  >
+                    <FolderOpen size={14} /> Browse...
+                  </button>
+                </div>
               </div>
 
               {/* Transfer Mode Radio Selector */}
@@ -1599,3 +1759,5 @@ export default function SecureChat({ keys, passphrase, showNotification, onionAd
     </div>
   );
 }
+
+export default React.memo(SecureChat);

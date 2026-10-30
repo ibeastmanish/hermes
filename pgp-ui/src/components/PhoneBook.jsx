@@ -19,6 +19,13 @@ export default function PhoneBook({ isOpen, onClose, onSelectContact, showNotifi
   const [newPubKey, setNewPubKey] = useState('');
   const [newTags, setNewTags] = useState('');
   const [copiedId, setCopiedId] = useState(null);
+  const [currentTime, setCurrentTime] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const interval = setInterval(() => setCurrentTime(Date.now()), 30000);
+    return () => clearInterval(interval);
+  }, [isOpen]);
 
   const reloadContacts = () => {
     try {
@@ -32,7 +39,8 @@ export default function PhoneBook({ isOpen, onClose, onSelectContact, showNotifi
   // Reload contacts whenever the modal opens
   useEffect(() => {
     if (isOpen) {
-      reloadContacts();
+      const raf = requestAnimationFrame(() => reloadContacts());
+      return () => cancelAnimationFrame(raf);
     }
   }, [isOpen]);
 
@@ -70,7 +78,7 @@ export default function PhoneBook({ isOpen, onClose, onSelectContact, showNotifi
           }
           showNotification('Hermes ID unpacked: Onion link and PGP key detected!', 'success');
         }
-      } catch (err) {
+      } catch {
         // Still typing or invalid
       }
     }
@@ -146,7 +154,7 @@ export default function PhoneBook({ isOpen, onClose, onSelectContact, showNotifi
       setCopiedId(id);
       showNotification('Copied to clipboard!', 'success');
       setTimeout(() => setCopiedId(null), 2000);
-    } catch (e) {
+    } catch {
       showNotification('Copy failed', 'error');
     }
   };
@@ -323,7 +331,7 @@ export default function PhoneBook({ isOpen, onClose, onSelectContact, showNotifi
                     <Clock size={11} />
                     <span>
                       {c.lastActive
-                        ? `Recently active (${Math.round((Date.now() - c.lastActive) / 60000)}m ago)`
+                        ? `Recently active (${Math.round((currentTime - c.lastActive) / 60000)}m ago)`
                         : 'Passive presence: No messages received in current session'}
                     </span>
                   </div>

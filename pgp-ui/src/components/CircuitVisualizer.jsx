@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Shield, ArrowRight, Globe, Copy, Check, Activity, Lock, Cpu, Info, CheckCircle2, Laptop, Server } from 'lucide-react';
 import './Glassmorphism.css';
 
-export default function CircuitVisualizer({ circuitHops, torReady, via }) {
+export default function CircuitVisualizer({ circuitHops, torReady }) {
   const [selectedHop, setSelectedHop] = useState(null);
   const [copiedFp, setCopiedFp] = useState(false);
 
