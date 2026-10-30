@@ -6,5 +6,7 @@
 *.rlib
 /gen/schemas
 
-# Sidecar binaries, fetched and checksum-verified by scripts/fetch-sidecars.mjs
-/binaries/
+# Sidecar binaries (tracked pre-bundled sidecars for offline/firewalled networks)
+/binaries/*
+!/binaries/lyrebird-x86_64-pc-windows-msvc.exe
+!/binaries/lyrebird-LICENSE.txt
