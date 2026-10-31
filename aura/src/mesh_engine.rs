@@ -171,8 +171,8 @@ pub fn calculate_padded_size(payload_len: usize) -> usize {
 
 /// Port peers connect to on each other's onion service.
 const PEER_PORT: u16 = 80;
-/// Largest chat message we accept or send (256 KiB).
-pub const MAX_CHAT_MESSAGE_BYTES: usize = 256 * 1024;
+/// Largest chat message we accept or send (4 MiB, supporting high-density texts, logs, and media payloads).
+pub const MAX_CHAT_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Deprecated alias for `MAX_CHAT_MESSAGE_BYTES`, preserved for backwards compatibility.
 pub const MAX_MESSAGE_BYTES: usize = MAX_CHAT_MESSAGE_BYTES;
 /// Read chunk size (8 KiB) to prevent unbounded memory pre-allocation.

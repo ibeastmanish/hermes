@@ -231,6 +231,86 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
     return () => window.removeEventListener('hermes_contacts_updated', refreshContacts);
   }, [refreshContacts]);
 
+  const lastPeerActivityRef = useRef(Date.now());
+
+  // Send authenticated control message (disconnect, ping, pong)
+  const sendControlMessage = useCallback(async (type, text = '') => {
+    const fId = latest.current.friendId;
+    const fPub = latest.current.friendPubKey;
+    const curKeys = latest.current.keys;
+    const curPass = latest.current.passphrase;
+    const curOnion = latest.current.onionAddress;
+    if (!fId || !fPub || !curKeys?.priv || !curKeys?.pub) return;
+    try {
+      const payloadStr = JSON.stringify({
+        type,
+        text: text || type,
+        pubHex: curKeys.pub,
+        senderOnion: curOnion || null,
+        senderHermesId: hermesId || null,
+        timestamp: Date.now()
+      });
+      let ciphertext;
+      try {
+        ciphertext = await invoke('pack_authenticated_message', {
+          payload: textBytes(payloadStr),
+          recipientPubKeyBytes: fromHex(fPub, "Peer's public key"),
+          senderPrivKeyBytes: fromHex(curKeys.priv),
+          senderPassphrase: curPass,
+        });
+      } catch {
+        ciphertext = await invoke('encrypt_message', {
+          message: textBytes(payloadStr),
+          pubKeyBytes: fromHex(fPub, "Peer's public key")
+        });
+      }
+      await invoke('send_mesh_message_isolated', { targetOnion: fId, contactId: fId, payload: ciphertext });
+    } catch (e) {
+      console.warn(`Control message dispatch failed (${type}):`, e);
+    }
+  }, [hermesId]);
+
+  // Cleanup on unmount (e.g. user leaves SecureChat when Chat Keep-Alive is false)
+  useEffect(() => {
+    return () => {
+      if (latest.current.conn && latest.current.friendId && latest.current.friendPubKey) {
+        sendControlMessage('disconnect', 'Peer left the session');
+      }
+    };
+  }, [sendControlMessage]);
+
+  // Mutual ping-pong heartbeat and silence timeout (every 30s)
+  useEffect(() => {
+    if (!conn) return;
+    lastPeerActivityRef.current = Date.now();
+    const interval = setInterval(async () => {
+      const now = Date.now();
+      const elapsedSinceActivity = now - lastPeerActivityRef.current;
+      // 90 seconds without any packet/heartbeat from peer => dead circuit or peer offline
+      if (elapsedSinceActivity > 90000) {
+        setConn(false);
+        setAwaitingApproval(false);
+        setMessages(prev => [...prev, {
+          id: Date.now() + Math.random(),
+          text: 'Peer connection timed out (90s inactivity). Circuit closed.',
+          type: 'received',
+          time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          verified: true
+        }]);
+        showNotification('Peer connection timed out (90s inactivity).', 'warn');
+        return;
+      }
+      // Send a lightweight ping to keep circuit warm and elicit pong
+      try {
+        await sendControlMessage('ping');
+      } catch (err) {
+        console.debug('Heartbeat ping error:', err);
+      }
+    }, 30000);
+
+    return () => clearInterval(interval);
+  }, [conn, sendControlMessage, showNotification]);
+
   // The message listener subscribes once and reads identity and pinned peer key
   // through refs, so typing in a field never re-subscribes it.
   const latest = useRef({});
@@ -400,8 +480,11 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
       const isConnectAccepted = payloadObj.type === 'connect_accepted';
       const isConnectDeclined = payloadObj.type === 'connect_declined';
       const isConnectRequest = payloadObj.type === 'connect_request';
+      const isDisconnect = payloadObj.type === 'disconnect';
+      const isPing = payloadObj.type === 'ping';
+      const isPong = payloadObj.type === 'pong';
 
-      if (text === null && media === null && !isConnectAccepted && !isConnectDeclined && !isConnectRequest) {
+      if (text === null && media === null && !isConnectAccepted && !isConnectDeclined && !isConnectRequest && !isDisconnect && !isPing && !isPong) {
         notify('Dropped a malformed message.', 'error');
         return;
       }
@@ -409,7 +492,14 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
       // 2. VERIFY SIGNATURE (if not already authenticated via unpack_authenticated_message)
       if (!isVerified && typeof payloadObj.signatureHex === 'string' && payloadObj.pubHex) {
         try {
-          const contentToVerify = text ?? media ?? (isConnectAccepted ? 'Connection request accepted.' : (isConnectDeclined ? 'Connection request was declined.' : (isConnectRequest ? 'Connection request from Hermes peer' : '')));
+          const contentToVerify = text ?? media ?? (
+            isConnectAccepted ? 'Connection request accepted.' :
+            isConnectDeclined ? 'Connection request was declined.' :
+            isConnectRequest ? 'Connection request from Hermes peer' :
+            isDisconnect ? (payloadObj.text || 'disconnect') :
+            isPing ? (payloadObj.text || 'ping') :
+            isPong ? (payloadObj.text || 'pong') : ''
+          );
           const sigOk = await invoke('verify_message', {
             message: textBytes(contentToVerify),
             signature: fromHex(payloadObj.signatureHex),
@@ -454,6 +544,7 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
       if (isConnectAccepted) {
         setConn(true);
         setAwaitingApproval(false);
+        lastPeerActivityRef.current = Date.now();
         if (senderOnion) {
           setFriendId(senderOnion);
           latest.current.friendId = senderOnion;
@@ -522,8 +613,43 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
         return;
       }
 
+      // 4c. HANDLE 'disconnect' CONTROL MESSAGE
+      if (isDisconnect) {
+        if (isCurrentPeer || (existingContact && latest.current.conn)) {
+          setConn(false);
+          setAwaitingApproval(false);
+          setMessages(prev => [...prev, {
+            id: Date.now() + Math.random(),
+            text: payloadObj.text || 'Peer disconnected the session.',
+            type: 'received',
+            time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            verified: true
+          }]);
+          notify('Peer has disconnected the session.', 'info');
+        }
+        return;
+      }
+
+      // 4d. HANDLE 'ping' HEARTBEAT
+      if (isPing) {
+        if (isCurrentPeer || (existingContact && latest.current.conn)) {
+          lastPeerActivityRef.current = Date.now();
+          sendControlMessage('pong').catch(() => {});
+        }
+        return;
+      }
+
+      // 4e. HANDLE 'pong' HEARTBEAT REPLY
+      if (isPong) {
+        if (isCurrentPeer || (existingContact && latest.current.conn)) {
+          lastPeerActivityRef.current = Date.now();
+        }
+        return;
+      }
+
       // 5. IF SENDER IS KNOWN (Active peer or in Phone Book):
-      if (!isConnectRequest && (isCurrentPeer || existingContact)) {
+      if (!isConnectRequest && !isDisconnect && !isPing && !isPong && (isCurrentPeer || existingContact)) {
+        lastPeerActivityRef.current = Date.now();
         // If not currently chatting with them but they are a saved contact and we are idle:
         if (!isCurrentPeer && (!friendPubKey || !latest.current.conn)) {
           if (senderOnion) setFriendId(senderOnion);
@@ -548,6 +674,21 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
       }
 
       // 6. IF SENDER IS UNKNOWN -> CONNECTION REQUEST WORKFLOW
+      if (isConnectRequest) {
+        if (payloadObj.timestamp) {
+          const age = Math.abs(Date.now() - payloadObj.timestamp);
+          if (age > 5 * 60 * 1000) {
+            console.warn(`Dropped stale connect_request (${Math.round(age / 1000)}s old)`);
+            return;
+          }
+        }
+        if (isCurrentPeer && latest.current.conn) {
+          console.info('Already connected to peer; re-acknowledging handshake');
+          sendControlMessage('connect_accepted', 'Connection request accepted.').catch(() => {});
+          return;
+        }
+      }
+
       // Queue into pendingRequests for user acceptance/declination
       setPendingRequests(prev => {
         if (prev.some(r => r.id === (payloadObj.signatureHex || payloadObj.pubHex))) return prev;
@@ -726,7 +867,14 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
     }
   };
 
-  const handleDisconnect = () => {
+  const handleDisconnect = async () => {
+    if (conn && friendId) {
+      try {
+        await sendControlMessage('disconnect', 'Session ended by peer');
+      } catch (e) {
+        console.warn('Disconnect notification failed:', e);
+      }
+    }
     setConn(false);
     setAwaitingApproval(false);
     showNotification('Disconnected Tor circuit.', 'success');
@@ -748,6 +896,7 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
     setFriendPubKey(req.senderPubKey);
     setConn(true);
     setAwaitingApproval(false);
+    lastPeerActivityRef.current = Date.now();
 
     // 3. Auto-save to Phone Book (hermes_contacts)
     try {

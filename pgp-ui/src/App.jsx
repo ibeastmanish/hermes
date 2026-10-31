@@ -9,7 +9,7 @@ import TextCryptography from './components/TextCryptography';
 import NodeStatusDrawer from './components/NodeStatusDrawer';
 import AppLockModal from './components/AppLockModal';
 import { applyTheme, loadTheme } from './themes';
-import { PREF_KEYS, readPref, torStartOptions } from './prefs';
+import { PREF_KEYS, readPref, writePref, torStartOptions } from './prefs';
 import { toHex, fromHex } from './hex';
 
 const SecureFramebufferText = ({ text, style = {} }) => {
@@ -65,7 +65,11 @@ const redactSecrets = (text, secrets) => {
 function App() {
   const [activeTab, setActiveTab] = useState('identity');
   const [notification, setNotification] = useState(null);
-  const [keepAlive, setKeepAlive] = useState(true); // Preserve chat state & active message listeners across tabs
+  const [keepAlive, setKeepAlive] = useState(() => readPref(PREF_KEYS.keepAlive, 'true') === 'true');
+  const handleSetKeepAlive = useCallback((val) => {
+    setKeepAlive(val);
+    writePref(PREF_KEYS.keepAlive, String(val));
+  }, []);
   const [theme, setTheme] = useState(loadTheme);
 
   useEffect(() => { applyTheme(theme); }, [theme]);
@@ -208,7 +212,9 @@ function App() {
   const showNotification = useCallback((msg, type = 'success') => {
     setNotification({ msg, type });
     setTimeout(() => setNotification(null), 3500);
-  }, []);
+    invoke('log_terminal', { level: type, tag: 'hermes::ui', message: msg }).catch(() => {});
+    addLog(type === 'error' ? 'ERROR' : type === 'warn' ? 'WARN' : 'INFO', 'UI', msg);
+  }, [addLog]);
 
   // Check if master lock is configured on startup and engage lock screen
   useEffect(() => {
@@ -703,7 +709,7 @@ function App() {
           </div>
 
           <div style={{ display: activeTab === 'settings' ? 'block' : 'none' }}>
-            <Settings keepAlive={keepAlive} setKeepAlive={setKeepAlive} theme={theme} setTheme={setTheme} onReconnectTor={reconnectTor} torPhase={torPhase} />
+            <Settings keepAlive={keepAlive} setKeepAlive={handleSetKeepAlive} theme={theme} setTheme={setTheme} onReconnectTor={reconnectTor} torPhase={torPhase} />
           </div>
 
           <div style={{ textAlign: 'center', color: 'var(--text-secondary)', fontSize: '0.8rem', marginTop: 'auto', paddingBottom: '1rem' }}>

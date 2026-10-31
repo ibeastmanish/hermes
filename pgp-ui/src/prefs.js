@@ -15,6 +15,7 @@ export const PREF_KEYS = {
   transferMode: 'hermes_transfer_mode',         // 'standard' | 'turbo' | 'fountain'
   transferCircuits: 'hermes_transfer_circuits', // '1' | '2' | '3' | '4'
   downloadDir: 'hermes_download_dir',           // custom save directory
+  keepAlive: 'hermes_keep_alive',               // 'true' | 'false' (chat background persistence)
 };
 
 export const BUILTIN_BRIDGE_TYPES = ['obfs4', 'snowflake'];

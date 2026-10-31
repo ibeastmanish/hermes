@@ -1058,6 +1058,17 @@ fn moat_lines(json: &serde_json::Value, transport: Option<&str>, source: Option<
     lines
 }
 
+#[tauri::command]
+fn log_terminal(level: String, tag: String, message: String) {
+    let target = if tag.is_empty() { "hermes::ui" } else { &tag };
+    match level.to_lowercase().as_str() {
+        "error" => log::error!(target: target, "{}", message),
+        "warn" | "warning" => log::warn!(target: target, "{}", message),
+        "debug" => log::debug!(target: target, "{}", message),
+        _ => log::info!(target: target, "{}", message),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   // Exits when a debugger is attached (Windows); skipped in dev builds so they can be debugged.
@@ -1093,7 +1104,32 @@ pub fn run() {
         .max_file_size(5_000_000)
         .rotation_strategy(RotationStrategy::KeepSome(3))
         .targets([
-            Target::new(TargetKind::Stdout),
+            Target::new(TargetKind::Stdout).format(|out, message, record| {
+                let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+                let level = record.level();
+                let target = record.target();
+                let (lvl_color, reset) = match level {
+                    log::Level::Error => ("\x1b[1;31m", "\x1b[0m"),
+                    log::Level::Warn  => ("\x1b[1;33m", "\x1b[0m"),
+                    log::Level::Info  => ("\x1b[1;32m", "\x1b[0m"),
+                    log::Level::Debug => ("\x1b[36m", "\x1b[0m"),
+                    log::Level::Trace => ("\x1b[90m", "\x1b[0m"),
+                };
+                let target_styled = if target.starts_with("hermes") || target.starts_with("aura") || target.starts_with("app") {
+                    format!("\x1b[1;35m[{}]\x1b[0m", target)
+                } else {
+                    format!("[{}]", target)
+                };
+                out.finish(format_args!(
+                    "\x1b[90m[{}]\x1b[0m{}[{}{:<5}{}] {}",
+                    now,
+                    target_styled,
+                    lvl_color,
+                    level,
+                    reset,
+                    message
+                ))
+            }),
             Target::new(TargetKind::LogDir { file_name: None }),
             Target::new(TargetKind::Webview).filter(|meta| {
                 meta.level() <= log::Level::Warn && (meta.target().starts_with("tor_") || meta.target().starts_with("arti"))
@@ -1146,7 +1182,8 @@ pub fn run() {
       get_transfer_progress,
       send_file_transfer,
       recv_file_transfer,
-      pick_file
+      pick_file,
+      log_terminal
     ])
     .build(tauri::generate_context!())
     .expect("error while running tauri application")
