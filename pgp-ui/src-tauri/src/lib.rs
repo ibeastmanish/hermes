@@ -879,6 +879,7 @@ async fn send_file_transfer(
     circuits: Option<u8>,
     passphrase: String,
     priv_key_bytes: Vec<u8>,
+    pub_key_bytes: Option<Vec<u8>>,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<TransferStatsDto, String> {
@@ -889,6 +890,7 @@ async fn send_file_transfer(
     }
 
     let privkey = aura::PrivateKey { bytes: priv_key_bytes };
+    let sender_pubkey = pub_key_bytes.map(|b| aura::PublicKey { bytes: b });
     let parsed_mode = match mode.to_uppercase().as_str() {
         "TURBO" => TransferMode::Turbo,
         "FOUNTAIN" => TransferMode::Fountain,
@@ -944,6 +946,7 @@ async fn send_file_transfer(
         parsed_mode,
         circuit_count,
         &privkey,
+        sender_pubkey.as_ref(),
         &passphrase,
         Some(progress_cb),
     )

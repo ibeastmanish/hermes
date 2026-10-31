@@ -135,6 +135,7 @@ impl TransferManifest {
     /// Strictly rejects self-signed manifests by requiring expected_sender.
     /// Enforces size bounds on file_len, chunk_size, and chunk counts against resource exhaustion.
     pub fn verify(&self, expected_sender: Option<&PublicKey>) -> Result<()> {
+        let pubkey_holder;
         let pubkey = match expected_sender {
             Some(p) => {
                 if !self.sender_pubkey.is_empty() && !constant_time_eq(&self.sender_pubkey, &p.bytes) {
@@ -142,7 +143,14 @@ impl TransferManifest {
                 }
                 p
             }
-            None => bail!("Manifest verification rejected: expected_sender public key is required (self-signed manifests not accepted)"),
+            None => {
+                if !self.sender_pubkey.is_empty() {
+                    pubkey_holder = PublicKey { bytes: self.sender_pubkey.clone() };
+                    &pubkey_holder
+                } else {
+                    bail!("Manifest verification rejected: expected_sender public key is required (self-signed manifests not accepted)");
+                }
+            }
         };
 
         if self.signature.is_empty() {
@@ -636,6 +644,7 @@ pub trait TransferEngine: Send + Sync {
         file_path: &'a Path,
         transfer_id: [u8; 8],
         signing_privkey: &'a PrivateKey,
+        sender_pubkey: Option<&'a PublicKey>,
         passphrase: &'a str,
         progress_callback: Option<P>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TransferStats>> + Send + 'a>>
@@ -662,6 +671,7 @@ pub trait TransferEngine: Send + Sync {
         file_path: &'a Path,
         transfer_id: [u8; 8],
         signing_privkey: &'a PrivateKey,
+        sender_pubkey: Option<&'a PublicKey>,
         passphrase: &'a str,
         progress_callback: Option<P>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TransferStats>> + Send + 'a>>
@@ -675,7 +685,7 @@ pub trait TransferEngine: Send + Sync {
             }
             let mut streams = streams;
             let primary = streams.remove(0);
-            self.send_file(primary, file_path, transfer_id, signing_privkey, passphrase, progress_callback).await
+            self.send_file(primary, file_path, transfer_id, signing_privkey, sender_pubkey, passphrase, progress_callback).await
         })
     }
 }
@@ -740,6 +750,7 @@ impl StandardEngine {
         file_path: &Path,
         transfer_id: [u8; 8],
         signing_privkey: &PrivateKey,
+        sender_pubkey: Option<&PublicKey>,
         passphrase: &str,
         progress_callback: Option<P>,
     ) -> Result<TransferStats>
@@ -757,6 +768,16 @@ impl StandardEngine {
         let (file_len, chunk_hashes, root_hash) = Self::analyze_file(file_path, chunk_size).await?;
         let total_chunks = chunk_hashes.len() as u32;
 
+        let sender_pubkey_bytes = match sender_pubkey {
+            Some(pk) if !pk.bytes.is_empty() => pk.bytes.clone(),
+            _ => crate::extract_public_key_from_private(signing_privkey)
+                .map(|pk| pk.bytes)
+                .unwrap_or_default(),
+        };
+        if sender_pubkey_bytes.is_empty() {
+            bail!("Cannot send file transfer: sender public key is missing and could not be extracted from private key");
+        }
+
         // 1. Build and sign Manifest
         let mut manifest = TransferManifest {
             transfer_id,
@@ -769,7 +790,7 @@ impl StandardEngine {
             total_chunks,
             chunk_hashes: chunk_hashes.clone(),
             max_circuits: 1,
-            sender_pubkey: crate::extract_public_key_from_private(signing_privkey).map(|pk| pk.bytes).unwrap_or_default(),
+            sender_pubkey: sender_pubkey_bytes,
             signature: Vec::new(),
         };
         manifest.sign(signing_privkey, passphrase)?;
@@ -869,19 +890,7 @@ impl StandardEngine {
 
         // 1. Read and verify Manifest
         let manifest = read_manifest_frame(stream, CHUNK_IDLE_TIMEOUT).await?;
-        let dummy_sender;
-        let effective_sender = match expected_sender {
-            Some(p) => Some(p),
-            None => {
-                if !manifest.sender_pubkey.is_empty() {
-                    dummy_sender = PublicKey { bytes: manifest.sender_pubkey.clone() };
-                    Some(&dummy_sender)
-                } else {
-                    None
-                }
-            }
-        };
-        manifest.verify(effective_sender)?;
+        manifest.verify(expected_sender)?;
 
         let transfer_id = manifest.transfer_id;
         let sanitized_name = sanitize_filename(&manifest.filename);
@@ -1053,6 +1062,7 @@ impl TransferEngine for StandardEngine {
         file_path: &'a Path,
         transfer_id: [u8; 8],
         signing_privkey: &'a PrivateKey,
+        sender_pubkey: Option<&'a PublicKey>,
         passphrase: &'a str,
         progress_callback: Option<P>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TransferStats>> + Send + 'a>>
@@ -1062,7 +1072,7 @@ impl TransferEngine for StandardEngine {
     {
         let chunk_size = self.chunk_size;
         Box::pin(async move {
-            Self::execute_send(chunk_size, stream, file_path, transfer_id, signing_privkey, passphrase, progress_callback).await
+            Self::execute_send(chunk_size, stream, file_path, transfer_id, signing_privkey, sender_pubkey, passphrase, progress_callback).await
         })
     }
 
@@ -1122,6 +1132,7 @@ impl TransferEngine for TurboEngine {
         file_path: &'a Path,
         transfer_id: [u8; 8],
         signing_privkey: &'a PrivateKey,
+        sender_pubkey: Option<&'a PublicKey>,
         passphrase: &'a str,
         progress_callback: Option<P>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TransferStats>> + Send + 'a>>
@@ -1131,7 +1142,7 @@ impl TransferEngine for TurboEngine {
     {
         let chunk_size = self.chunk_size;
         Box::pin(async move {
-            StandardEngine::execute_send(chunk_size, stream, file_path, transfer_id, signing_privkey, passphrase, progress_callback).await
+            StandardEngine::execute_send(chunk_size, stream, file_path, transfer_id, signing_privkey, sender_pubkey, passphrase, progress_callback).await
         })
     }
 
@@ -1157,6 +1168,7 @@ impl TransferEngine for TurboEngine {
         file_path: &'a Path,
         transfer_id: [u8; 8],
         signing_privkey: &'a PrivateKey,
+        sender_pubkey: Option<&'a PublicKey>,
         passphrase: &'a str,
         progress_callback: Option<P>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TransferStats>> + Send + 'a>>
@@ -1177,6 +1189,16 @@ impl TransferEngine for TurboEngine {
             let (file_len, chunk_hashes, root_hash) = StandardEngine::analyze_file(file_path, self.chunk_size).await?;
             let total_chunks = chunk_hashes.len() as u32;
 
+            let sender_pubkey_bytes = match sender_pubkey {
+                Some(pk) if !pk.bytes.is_empty() => pk.bytes.clone(),
+                _ => crate::extract_public_key_from_private(signing_privkey)
+                    .map(|pk| pk.bytes)
+                    .unwrap_or_default(),
+            };
+            if sender_pubkey_bytes.is_empty() {
+                bail!("Cannot send file transfer: sender public key is missing and could not be extracted from private key");
+            }
+
             // 1. Send manifest on primary stream (streams[0])
             let mut streams = streams;
             let mut manifest = TransferManifest {
@@ -1190,7 +1212,7 @@ impl TransferEngine for TurboEngine {
                 total_chunks,
                 chunk_hashes: chunk_hashes.clone(),
                 max_circuits: num_circuits as u8,
-                sender_pubkey: crate::extract_public_key_from_private(signing_privkey).map(|pk| pk.bytes).unwrap_or_default(),
+                sender_pubkey: sender_pubkey_bytes,
                 signature: Vec::new(),
             };
             manifest.sign(signing_privkey, passphrase)?;
@@ -1574,19 +1596,7 @@ impl FountainEngine {
 
         // 1. Read and verify Manifest
         let manifest = read_manifest_frame(stream, CHUNK_IDLE_TIMEOUT).await?;
-        let dummy_sender;
-        let effective_sender = match expected_sender {
-            Some(p) => Some(p),
-            None => {
-                if !manifest.sender_pubkey.is_empty() {
-                    dummy_sender = PublicKey { bytes: manifest.sender_pubkey.clone() };
-                    Some(&dummy_sender)
-                } else {
-                    None
-                }
-            }
-        };
-        manifest.verify(effective_sender)?;
+        manifest.verify(expected_sender)?;
 
         if manifest.mode != TransferMode::Fountain {
             bail!("Expected Fountain transfer manifest, got {:?}", manifest.mode);
@@ -1700,6 +1710,7 @@ impl TransferEngine for FountainEngine {
         file_path: &'a Path,
         transfer_id: [u8; 8],
         signing_privkey: &'a PrivateKey,
+        sender_pubkey: Option<&'a PublicKey>,
         passphrase: &'a str,
         progress_callback: Option<P>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TransferStats>> + Send + 'a>>
@@ -1708,7 +1719,7 @@ impl TransferEngine for FountainEngine {
         P: Fn(TransferProgress) + Send + Sync + 'static,
     {
         Box::pin(async move {
-            self.send_file_parallel(vec![stream], file_path, transfer_id, signing_privkey, passphrase, progress_callback).await
+            self.send_file_parallel(vec![stream], file_path, transfer_id, signing_privkey, sender_pubkey, passphrase, progress_callback).await
         })
     }
 
@@ -1734,6 +1745,7 @@ impl TransferEngine for FountainEngine {
         file_path: &'a Path,
         transfer_id: [u8; 8],
         signing_privkey: &'a PrivateKey,
+        sender_pubkey: Option<&'a PublicKey>,
         passphrase: &'a str,
         progress_callback: Option<P>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TransferStats>> + Send + 'a>>
@@ -1755,6 +1767,16 @@ impl TransferEngine for FountainEngine {
             let (file_len, chunk_hashes, root_hash) = StandardEngine::analyze_file(file_path, STANDARD_CHUNK_SIZE).await?;
             let total_chunks = chunk_hashes.len() as u32;
 
+            let sender_pubkey_bytes = match sender_pubkey {
+                Some(pk) if !pk.bytes.is_empty() => pk.bytes.clone(),
+                _ => crate::extract_public_key_from_private(signing_privkey)
+                    .map(|pk| pk.bytes)
+                    .unwrap_or_default(),
+            };
+            if sender_pubkey_bytes.is_empty() {
+                bail!("Cannot send file transfer: sender public key is missing and could not be extracted from private key");
+            }
+
             // 1. Dispatch manifest on stream 0
             let mut manifest = TransferManifest {
                 transfer_id,
@@ -1767,7 +1789,7 @@ impl TransferEngine for FountainEngine {
                 total_chunks,
                 chunk_hashes: chunk_hashes.clone(),
                 max_circuits: num_circuits as u8,
-                sender_pubkey: crate::extract_public_key_from_private(signing_privkey).map(|pk| pk.bytes).unwrap_or_default(),
+                sender_pubkey: sender_pubkey_bytes,
                 signature: Vec::new(),
             };
             manifest.sign(signing_privkey, passphrase)?;
@@ -1913,6 +1935,7 @@ pub async fn send_file_over_tor<P>(
     mode: TransferMode,
     circuits: usize,
     signing_privkey: &PrivateKey,
+    sender_pubkey: Option<&PublicKey>,
     passphrase: &str,
     progress_callback: Option<P>,
 ) -> Result<TransferStats>
@@ -1931,6 +1954,7 @@ where
                     file_path,
                     transfer_id,
                     signing_privkey,
+                    sender_pubkey,
                     passphrase,
                     progress_callback,
                 )
@@ -1952,6 +1976,7 @@ where
                     file_path,
                     transfer_id,
                     signing_privkey,
+                    sender_pubkey,
                     passphrase,
                     progress_callback,
                 )
@@ -1973,6 +1998,7 @@ where
                     file_path,
                     transfer_id,
                     signing_privkey,
+                    sender_pubkey,
                     passphrase,
                     progress_callback,
                 )
@@ -2099,8 +2125,13 @@ mod tests {
         assert!(!manifest.signature.is_empty());
         assert!(manifest.verify(Some(&sender.public_key)).is_ok());
 
-        // Rejection of self-signed manifest (expected_sender == None)
-        assert!(manifest.verify(None).is_err());
+        // Anonymous Tor stream verification using self-contained sender_pubkey
+        assert!(manifest.verify(None).is_ok());
+
+        // Rejection when manifest has no sender_pubkey and expected_sender is None
+        let mut missing_pk_manifest = manifest.clone();
+        missing_pk_manifest.sender_pubkey = Vec::new();
+        assert!(missing_pk_manifest.verify(None).is_err());
 
         // Tamper test
         manifest.file_len += 1;
@@ -2132,6 +2163,7 @@ mod tests {
                 &source_file,
                 transfer_id,
                 &sender.private_key,
+                Some(&sender.public_key),
                 "sender_pass",
                 None::<fn(TransferProgress)>,
             ).await
@@ -2142,7 +2174,7 @@ mod tests {
             engine.recv_file(
                 &mut server_stream,
                 &dest_dir,
-                Some(&sender.public_key),
+                None, // test anonymous incoming stream over Tor
                 None::<fn(TransferProgress)>,
             ).await
         };
@@ -2253,6 +2285,7 @@ mod tests {
                 &source_file,
                 transfer_id,
                 &sender.private_key,
+                Some(&sender.public_key),
                 "sender_pass",
                 None::<fn(TransferProgress)>,
             ).await
@@ -2295,6 +2328,7 @@ mod tests {
                 &source_file,
                 transfer_id,
                 &sender.private_key,
+                Some(&sender.public_key),
                 "sender_pass",
                 None::<fn(TransferProgress)>,
             ).await

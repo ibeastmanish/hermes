@@ -1031,6 +1031,7 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
         circuits: parseInt(transferCircuits, 10),
         passphrase,
         privKeyBytes: fromHex(keys.priv),
+        pubKeyBytes: keys?.pub ? fromHex(keys.pub) : null,
       });
 
       setIsTransferring(false);
