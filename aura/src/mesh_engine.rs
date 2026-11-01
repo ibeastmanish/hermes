@@ -226,9 +226,16 @@ pub fn builtin_bridges(transport: &str) -> Option<Vec<String>> {
 fn pt_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) {
-        dirs.push(exe_dir);
+        dirs.push(exe_dir.clone());
+        dirs.push(exe_dir.join("../../../pgp-ui/src-tauri/binaries"));
+        dirs.push(exe_dir.join("../../pgp-ui/src-tauri/binaries"));
+        dirs.push(exe_dir.join("../src-tauri/binaries"));
     }
     if cfg!(debug_assertions) {
+        dirs.push(PathBuf::from("src-tauri/binaries"));
+        dirs.push(PathBuf::from("pgp-ui/src-tauri/binaries"));
+        dirs.push(PathBuf::from("../src-tauri/binaries"));
+        dirs.push(PathBuf::from("../../pgp-ui/src-tauri/binaries"));
         const TOR_BROWSER_PT: &str = "Tor Browser.app/Contents/MacOS/Tor/PluggableTransports";
         dirs.push(PathBuf::from("/Applications").join(TOR_BROWSER_PT));
         if let Some(home) = std::env::var_os("HOME") {
@@ -244,25 +251,45 @@ fn pt_search_dirs() -> Vec<PathBuf> {
 }
 
 fn find_lyrebird() -> Result<PathBuf> {
-    let name = format!("lyrebird{}", std::env::consts::EXE_SUFFIX);
-    pt_search_dirs()
-        .into_iter()
-        .map(|dir| dir.join(&name))
-        // fetch-sidecars.mjs leaves an empty placeholder when it could not download lyrebird.
-        .find(|p| p.metadata().map(|m| m.is_file() && m.len() > 0).unwrap_or(false))
-        .ok_or_else(|| {
-            if cfg!(debug_assertions) {
-                anyhow!(
-                    "Bridges need the lyrebird transport, which is missing. Run `npm run sidecars` \
-                     in pgp-ui (it needs to reach dist.torproject.org), then restart `npm run tauri dev`."
-                )
-            } else {
-                anyhow!(
-                    "Bridges need the lyrebird transport that ships with Hermes, \
-                     but it is missing from the install. Reinstall Hermes."
-                )
+    let base_name = format!("lyrebird{}", std::env::consts::EXE_SUFFIX);
+    let mut names = vec![base_name];
+    #[cfg(target_os = "macos")]
+    {
+        names.push("lyrebird-aarch64-apple-darwin".to_string());
+        names.push("lyrebird-x86_64-apple-darwin".to_string());
+        names.push("lyrebird-universal-apple-darwin".to_string());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        names.push("lyrebird-x86_64-unknown-linux-gnu".to_string());
+        names.push("lyrebird-i686-unknown-linux-gnu".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        names.push("lyrebird-x86_64-pc-windows-msvc.exe".to_string());
+        names.push("lyrebird-aarch64-pc-windows-msvc.exe".to_string());
+    }
+
+    for dir in pt_search_dirs() {
+        for n in &names {
+            let p = dir.join(n);
+            if p.metadata().map(|m| m.is_file() && m.len() > 0).unwrap_or(false) {
+                return Ok(p);
             }
-        })
+        }
+    }
+
+    if cfg!(debug_assertions) {
+        anyhow::bail!(
+            "Bridges need the lyrebird transport, which is missing. Run `npm run sidecars` \
+             in pgp-ui (it needs to reach dist.torproject.org), then restart `npm run tauri dev`."
+        )
+    } else {
+        anyhow::bail!(
+            "Bridges need the lyrebird transport that ships with Hermes, \
+             but it is missing from the install. Reinstall Hermes."
+        )
+    }
 }
 
 /// The transport named by a bridge line, or `None` for a plain (direct) bridge.

@@ -509,7 +509,10 @@ def configure_openssl_mac():
                    "/opt/homebrew/opt/openssl", "/usr/local/opt/openssl"]
     for c in candidates:
         if os.path.isdir(c):
+            os.environ["OPENSSL_DIR"] = c
             os.environ["OPENSSL_ROOT_DIR"] = c
+            os.environ["OPENSSL_INCLUDE_DIR"] = os.path.join(c, "include")
+            os.environ["OPENSSL_LIB_DIR"] = os.path.join(c, "lib")
             pc = os.path.join(c, "lib", "pkgconfig")
             if os.path.isdir(pc):
                 prev = os.environ.get("PKG_CONFIG_PATH", "")
@@ -570,7 +573,29 @@ def project_missing(root):
 
 
 def ensure_project(root, check_only):
+    (root / "data").mkdir(exist_ok=True)
     heal_patch_crates(root)
+    # Self-heal GeoIP from system or Homebrew tor if available
+    for gf_name in ("geoip", "geoip6"):
+        target = root / "data" / gf_name
+        if not target.exists():
+            candidates = [
+                Path("/opt/homebrew/opt/tor/share/tor") / gf_name,
+                Path("/usr/local/opt/tor/share/tor") / gf_name,
+                Path("/usr/share/tor") / gf_name,
+            ]
+            brew = shutil.which("brew")
+            if brew:
+                rc, out, _ = query([brew, "--prefix", "tor"])
+                if rc == 0 and out.strip():
+                    candidates.insert(0, Path(out.strip()) / "share" / "tor" / gf_name)
+            for c in candidates:
+                if c.exists():
+                    try:
+                        shutil.copy2(c, target)
+                        break
+                    except Exception:
+                        pass
     missing = project_missing(root)
     if missing and (root / ".gitmodules").exists() and not check_only:
         if shutil.which("git"):

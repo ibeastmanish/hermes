@@ -28,45 +28,45 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 
-const TOR_VERSION = '15.0.24';
+const TOR_VERSION = '15.0.26';
 
 // Rust target triple -> Tor Expert Bundle platform, the bundle's SHA-256, and the SHA-256 of the
 // lyrebird binary inside it (used to skip work when the sidecar is already in place).
 const TARGETS = {
   'aarch64-apple-darwin': {
     platform: 'macos-aarch64',
-    bundle: 'd47afd04b6c751129978390ad003d74ac8b88adfbb939350f0f89999e6570644',
+    bundle: 'a3febb6179152b0b4f56a0f5cc57bf5cc8ecef7db35e7c3e9d5a044c8158c26c',
     lyrebird: '94f64abef19dc481f32e41f87ec5f999ad64f04e37ac779121533f1c5b42c9a1',
   },
   'x86_64-apple-darwin': {
     platform: 'macos-x86_64',
-    bundle: '8acb0b590f6be34084dcb6d84009ac0c61cc7c5261b7a19d2ab94845aa9bd5b6',
+    bundle: 'e1ae4d4a734d28bb590839188511deb3cebc26fcbce9df66d01b2c452060fe95',
     lyrebird: '14b953cb65813857b1492d64ce48a4e981d7d5bff9bc67fa3a899c33daa20fcf',
   },
   'x86_64-pc-windows-msvc': {
     platform: 'windows-x86_64',
-    bundle: 'e9dc6ccc93cd6afa507193f4de284d6424233ff5102155cd2c94b259e8a22b65',
+    bundle: 'c1988c701de2f24f7d098d1d6d7f507b58f27740d097f29c246e0524d639b252',
     lyrebird: '6e218e85f9a7ae2481f5402ded822471a9a9d0c7e66b05db3842b93fa5c1f02e',
   },
   // ARM64 Windows has no native build; the x86_64 one runs under Windows' built-in emulation.
   'aarch64-pc-windows-msvc': {
     platform: 'windows-x86_64',
-    bundle: 'e9dc6ccc93cd6afa507193f4de284d6424233ff5102155cd2c94b259e8a22b65',
+    bundle: 'c1988c701de2f24f7d098d1d6d7f507b58f27740d097f29c246e0524d639b252',
     lyrebird: '6e218e85f9a7ae2481f5402ded822471a9a9d0c7e66b05db3842b93fa5c1f02e',
   },
   'i686-pc-windows-msvc': {
     platform: 'windows-i686',
-    bundle: '7c2755b09876ebc6c2e2d2d1d3279b2be3e9beec35ff0ca2e7df4c1abcad1ae4',
+    bundle: '55a1e4c9b6df47c6e5fde1b3d755c858374d6cc0809c1dd1533a8622bb52de96',
     lyrebird: 'cf0e1263caf37064ee6f8f0f5f77094e048f80ac97fe512a24365e69e7623480',
   },
   'x86_64-unknown-linux-gnu': {
     platform: 'linux-x86_64',
-    bundle: '8e012ec6815d7899cb64011582e2dade88e74119c6661068a2a3252de0ccd7f2',
+    bundle: '19cf18726eecb362e0f21d27afa9ea9efe5da928bfdfbb1ceb5fe54519e87f4a',
     lyrebird: 'ee13ec155cf9b131a3e1b87bd6d697a10c42d04f2eaaeab6b1590c9971d41421',
   },
   'i686-unknown-linux-gnu': {
     platform: 'linux-i686',
-    bundle: '7537fea3478d05b8af25d7f8199c031b281f7015c32bb4177bef71f8e5100d9b',
+    bundle: 'e3195aa30946de60b1a31ef584f2e8bc2623a99815f4a102a89257a01bef9a77',
     lyrebird: '28d2217cce7cc351250ccca6000e9616da6d61ee37e9cd1224ef3a40d1dd0d5c',
   },
 };
