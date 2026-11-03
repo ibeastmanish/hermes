@@ -8,6 +8,7 @@ import Settings from './components/Settings';
 import TextCryptography from './components/TextCryptography';
 import NodeStatusDrawer from './components/NodeStatusDrawer';
 import AppLockModal from './components/AppLockModal';
+import ActivationModal from './components/ActivationModal';
 import { applyTheme, loadTheme } from './themes';
 import { PREF_KEYS, readPref, writePref, torStartOptions } from './prefs';
 import { toHex, fromHex } from './hex';
@@ -85,6 +86,10 @@ function App() {
   const [isEphemeral, setIsEphemeral] = useState(false);
   const [isAppLocked, setIsAppLocked] = useState(false);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+  const [licenseStatus, setLicenseStatus] = useState(null);
+  const [isLicenseModalOpen, setIsLicenseModalOpen] = useState(false);
+  const [otaOffer, setOtaOffer] = useState(null);
+  const [otaDownloading, setOtaDownloading] = useState(false);
 
   // System Audit Logs State
   const [logs, setLogs] = useState([
@@ -203,6 +208,13 @@ function App() {
       lastShown.set(message, now);
       addLog(level >= 5 ? 'ERROR' : 'WARN', 'NETWORK', `Tor: ${message}`);
     });
+    subscribe('ota-offer-available', (event) => {
+      const offer = event.payload;
+      if (offer && offer.build_id) {
+        setOtaOffer(offer);
+        addLog('INFO', 'SECURITY', `Targeted OTA Build offered: ${offer.label} (v${offer.version})`);
+      }
+    });
     return () => { cancelled = true; unlistens.forEach(fn => fn()); };
   }, [addLog]);
 
@@ -269,13 +281,63 @@ function App() {
   // For Retry / Reconnect / Apply buttons: if Tor is still stuck, move on to another way in.
   const reconnectTor = useCallback(() => startTor(true), [startTor]);
 
-  // Connect as soon as the app opens, so the node is online before the chat tab is visited.
+  // Verify license on launch before booting Tor network.
   const torStarted = useRef(false);
+  const beaconTimer = useRef(null);
+
   useEffect(() => {
-    if (torStarted.current) return;
-    torStarted.current = true;
-    startTor();
+    // Immediately send presence beacon so node registers in Creator Command Center (even before activation)
+    invoke('send_presence_beacon').catch(() => {});
+    if (!beaconTimer.current) {
+      beaconTimer.current = setInterval(() => {
+        invoke('send_presence_beacon').catch(() => {});
+      }, 60000);
+    }
+
+    invoke('get_license_status')
+      .then(status => {
+        setLicenseStatus(status);
+        if (!status?.is_licensed) {
+          setIsLicenseModalOpen(true);
+          setTorPhase('error');
+          setTorError(status?.error || 'Creator License required to start Tor node.');
+        } else {
+          setIsLicenseModalOpen(false);
+          if (!torStarted.current) {
+            torStarted.current = true;
+            startTor();
+          }
+        }
+      })
+      .catch(err => {
+        console.error('License check error:', err);
+        setIsLicenseModalOpen(true);
+      });
+
+    return () => {
+      if (beaconTimer.current) clearInterval(beaconTimer.current);
+    };
   }, [startTor]);
+
+  const handleApplyOta = async () => {
+    if (!otaOffer) return;
+    setOtaDownloading(true);
+    try {
+      showNotification('Downloading & verifying signed OTA binary over Tor...', 'info');
+      const res = await invoke('download_and_stage_ota', {
+        streamUrl: otaOffer.stream_url,
+        sha256: otaOffer.sha256
+      });
+      showNotification(res, 'success');
+      addLog('SUCCESS', 'SECURITY', 'OTA Update verified and staged for launcher', res);
+      setOtaOffer(null);
+    } catch (e) {
+      showNotification(`OTA Update failed: ${e}`, 'error');
+      addLog('ERROR', 'SECURITY', 'OTA Update failed verification', e.toString());
+    } finally {
+      setOtaDownloading(false);
+    }
+  };
 
   const copyPublicKey = useCallback(async () => {
     if (!keys?.pub) return;
@@ -518,6 +580,40 @@ function App() {
           </div>
         </div>
 
+        {otaOffer && (
+          <div style={{
+            background: 'linear-gradient(90deg, rgba(45, 226, 182, 0.15), rgba(0, 255, 163, 0.05))',
+            border: '1px solid var(--accent)',
+            borderRadius: '8px',
+            padding: '12px 16px',
+            marginBottom: '1rem',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            fontSize: '0.85rem'
+          }}>
+            <div>
+              <strong style={{ color: 'var(--accent-ink)' }}>🚀 Targeted Update Available: {otaOffer.label} (v{otaOffer.version})</strong>
+              <div style={{ color: 'var(--text-secondary)', fontSize: '0.75rem', marginTop: '2px' }}>{otaOffer.release_notes}</div>
+            </div>
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+              <button
+                disabled={otaDownloading}
+                onClick={handleApplyOta}
+                style={{ padding: '6px 14px', fontSize: '0.8rem', background: 'var(--accent)', color: '#04110d', border: 'none', borderRadius: '4px', cursor: 'pointer', fontWeight: 600 }}
+              >
+                {otaDownloading ? 'Downloading & Verifying...' : 'Download & Stage Update'}
+              </button>
+              <button
+                onClick={() => setOtaOffer(null)}
+                style={{ background: 'transparent', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer', fontSize: '0.8rem', padding: '4px 8px' }}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Dynamic Panels */}
         <div className="glass-panel content-panel" key={activeTab}
           style={{ display: (activeTab === 'identity' || activeTab === 'files') ? 'block' : 'none' }}>
@@ -697,6 +793,7 @@ function App() {
                 torError={torError}
                 onRetryTor={reconnectTor}
                 onCopyPublicKey={copyPublicKey}
+                licenseStatus={licenseStatus}
               />
             </div>
           )}
@@ -730,6 +827,22 @@ function App() {
         isLocked={isAppLocked}
         onUnlock={() => setIsAppLocked(false)}
         showNotification={showNotification}
+      />
+
+      <ActivationModal
+        isOpen={isLicenseModalOpen}
+        licenseStatus={licenseStatus}
+        showNotification={showNotification}
+        onActivated={(status) => {
+          setLicenseStatus(status);
+          setIsLicenseModalOpen(false);
+          if (!torStarted.current) {
+            torStarted.current = true;
+            startTor();
+            invoke('send_presence_beacon').catch(() => {});
+            setInterval(() => { invoke('send_presence_beacon').catch(() => {}); }, 60000);
+          }
+        }}
       />
 
       {notification && (

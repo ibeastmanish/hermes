@@ -48,6 +48,12 @@ target/
 *.tar.gz
 *.zip
 
+# Master Secrets & Keys (Never commit!)
+*.secret
+*.key
+*.pem
+.creator_*
+
 # Local data & state directories
 data/
 pt_state/

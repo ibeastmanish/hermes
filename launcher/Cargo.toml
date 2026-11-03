@@ -1,0 +1,9 @@
+[package]
+name = "hermes-launcher"
+version = "0.1.2"
+edition = "2021"
+authors = ["Futuretonight"]
+description = "Hermes Sovereign Supervisor & Crash-Loop Rollback Launcher"
+
+[dependencies]
+# Pure standard library for instant compilation and zero attack surface

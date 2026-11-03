@@ -151,7 +151,7 @@ const ChatInputBar = React.memo(function ChatInputBar({
   );
 });
 
-function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, torPhase, torError, onRetryTor, onCopyPublicKey }) {
+function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, torPhase, torError, onRetryTor, onCopyPublicKey, licenseStatus }) {
   const [peerInput, setPeerInput] = useState('');
   const [friendId, setFriendId] = useState('');
   const [friendPubKey, setFriendPubKey] = useState('');
@@ -542,6 +542,15 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
 
       // 4. HANDLE 'connect_accepted' HANDSHAKE CONFIRMATION
       if (isConnectAccepted) {
+        if (payloadObj.creatorPass) {
+          try {
+            await invoke('verify_peer_access_pass', { token: payloadObj.creatorPass });
+          } catch (e) {
+            console.warn('[SECURITY] Peer connect_accepted rejected: Invalid Creator Access Pass:', e);
+            notify(`Connection severed: Peer license invalid (${e})`, 'error');
+            return;
+          }
+        }
         setConn(true);
         setAwaitingApproval(false);
         lastPeerActivityRef.current = Date.now();
@@ -689,6 +698,22 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
         }
       }
 
+      // Cryptographically verify peer Creator Access Pass before displaying request
+      if (isConnectRequest) {
+        if (!payloadObj.creatorPass) {
+          console.warn('[SECURITY] Peer rejected: No Creator Access Pass attached to connect_request.');
+          notify('Connection blocked: Peer has no Creator Access Pass.', 'warn');
+          return;
+        }
+        try {
+          await invoke('verify_peer_access_pass', { token: payloadObj.creatorPass });
+        } catch (e) {
+          console.warn('[SECURITY] Peer rejected: Creator Access Pass verification failed:', e);
+          notify(`Connection blocked: Peer license invalid (${e})`, 'warn');
+          return;
+        }
+      }
+
       // Queue into pendingRequests for user acceptance/declination
       setPendingRequests(prev => {
         if (prev.some(r => r.id === (payloadObj.signatureHex || payloadObj.pubHex))) return prev;
@@ -826,6 +851,7 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
         pubHex: keys?.pub || null,
         senderOnion: onionAddress || null,
         senderHermesId: hermesId || null,
+        creatorPass: licenseStatus?.token || null,
         timestamp: Date.now()
       });
 
@@ -960,6 +986,7 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
           pubHex: keys.pub,
           senderOnion: onionAddress || null,
           senderHermesId: hermesId || null,
+          creatorPass: licenseStatus?.token || null,
           timestamp: Date.now()
         });
         let encBytes;

@@ -13,6 +13,7 @@ pub mod hermes_id;
 pub mod session;
 pub mod offline_queue;
 pub mod transfer;
+pub mod licensing;
 
 pub use hex;
 pub use rand;

@@ -334,6 +334,13 @@ async fn start_tor_node_inner(
     state: &AppState,
     app: &AppHandle,
 ) -> Result<String, String> {
+    let license = check_license_internal(app);
+    if !license.is_licensed {
+        let err = license.error.unwrap_or_else(|| "Valid Creator License required".into());
+        log::error!(target: "hermes::licensing", "Blocked start_tor_node: {err}");
+        return Err(format!("Access Denied: {err}"));
+    }
+
     log::info!(target: "hermes::tor", "start_tor_node: bridges={use_bridges} builtin={builtin:?} lines={} assist={assist} next={next_method}", bridge_lines.len());
     let generation = state.start_generation.fetch_add(1, Ordering::SeqCst) + 1;
     let _starting = state.tor_start.lock().await;
@@ -802,6 +809,256 @@ async fn verify_master_lock(password: String, app: AppHandle) -> Result<bool, St
     }).await
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LicenseStatusDto {
+    pub is_licensed: bool,
+    pub hwid: String,
+    pub lic_id: Option<String>,
+    pub tier: Option<String>,
+    pub expires_at: Option<u64>,
+    pub remaining_seconds: Option<u64>,
+    pub metadata: Option<String>,
+    pub token: Option<String>,
+    pub error: Option<String>,
+}
+
+fn check_license_internal(app: &AppHandle) -> LicenseStatusDto {
+    let hwid = aura::licensing::NodeHwid::current();
+    let app_dir = match app.path().app_data_dir() {
+        Ok(d) => d,
+        Err(e) => return LicenseStatusDto {
+            is_licensed: false,
+            hwid: hwid.formatted,
+            lic_id: None,
+            tier: None,
+            expires_at: None,
+            remaining_seconds: None,
+            metadata: None,
+            token: None,
+            error: Some(format!("Failed to resolve app data directory: {e}")),
+        },
+    };
+
+    let license_path = app_dir.join("hermes_license.key");
+    let clock_path = app_dir.join("hermes_clock.state");
+
+    if !license_path.exists() {
+        return LicenseStatusDto {
+            is_licensed: false,
+            hwid: hwid.formatted,
+            lic_id: None,
+            tier: None,
+            expires_at: None,
+            remaining_seconds: None,
+            metadata: None,
+            token: None,
+            error: Some("No license found. Please enter a valid Creator License key.".into()),
+        };
+    }
+
+    let token = match std::fs::read_to_string(&license_path) {
+        Ok(t) => t.trim().to_string(),
+        Err(e) => return LicenseStatusDto {
+            is_licensed: false,
+            hwid: hwid.formatted,
+            lic_id: None,
+            tier: None,
+            expires_at: None,
+            remaining_seconds: None,
+            metadata: None,
+            token: None,
+            error: Some(format!("Failed to read license file: {e}")),
+        },
+    };
+
+    let mut clock_state = aura::licensing::cert::ClockState::load_or_init(&clock_path);
+    match aura::licensing::cert::LicenseVerifier::verify(&token, &hwid.formatted, &mut clock_state) {
+        Ok(aura::licensing::cert::VerificationResult::Valid { cert, remaining_seconds, tier }) => {
+            let _ = clock_state.save(&clock_path);
+            LicenseStatusDto {
+                is_licensed: true,
+                hwid: hwid.formatted,
+                lic_id: Some(cert.lic_id),
+                tier: Some(tier.as_str().to_string()),
+                expires_at: Some(cert.expires_at),
+                remaining_seconds: Some(remaining_seconds),
+                metadata: Some(cert.metadata),
+                token: Some(token),
+                error: None,
+            }
+        }
+        Err(e) => LicenseStatusDto {
+            is_licensed: false,
+            hwid: hwid.formatted,
+            lic_id: None,
+            tier: None,
+            expires_at: None,
+            remaining_seconds: None,
+            metadata: None,
+            token: None,
+            error: Some(e.to_string()),
+        },
+    }
+}
+
+#[tauri::command]
+fn get_node_hwid() -> String {
+    aura::licensing::NodeHwid::current().formatted
+}
+
+#[tauri::command]
+fn get_license_status(app: AppHandle) -> LicenseStatusDto {
+    check_license_internal(&app)
+}
+
+#[tauri::command]
+fn activate_license(token: String, app: AppHandle) -> Result<LicenseStatusDto, String> {
+    let hwid = aura::licensing::NodeHwid::current();
+    let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let _ = std::fs::create_dir_all(&app_dir);
+    let license_path = app_dir.join("hermes_license.key");
+    let clock_path = app_dir.join("hermes_clock.state");
+
+    let mut clock_state = aura::licensing::cert::ClockState::load_or_init(&clock_path);
+    let result = aura::licensing::cert::LicenseVerifier::verify(&token, &hwid.formatted, &mut clock_state)
+        .map_err(|e| e.to_string())?;
+
+    match result {
+        aura::licensing::cert::VerificationResult::Valid { cert, remaining_seconds, tier } => {
+            let clean_token = token.trim().to_string();
+            std::fs::write(&license_path, &clean_token).map_err(|e| e.to_string())?;
+            let _ = clock_state.save(&clock_path);
+            Ok(LicenseStatusDto {
+                is_licensed: true,
+                hwid: hwid.formatted,
+                lic_id: Some(cert.lic_id),
+                tier: Some(tier.as_str().to_string()),
+                expires_at: Some(cert.expires_at),
+                remaining_seconds: Some(remaining_seconds),
+                metadata: Some(cert.metadata),
+                token: Some(clean_token),
+                error: None,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+async fn process_admin_command(token: String, app: AppHandle) -> Result<String, String> {
+    let hwid = aura::licensing::NodeHwid::current();
+    let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+
+    let cmd = aura::licensing::verify_admin_command(&token, &hwid.formatted)
+        .map_err(|e| format!("Command rejected: {e}"))?;
+
+    match cmd.action {
+        aura::licensing::AdminAction::SelfDestruct => {
+            log::warn!(target: "hermes::admin", "EXECUTING REMOTE SELF-DESTRUCT COMMAND: {}", cmd.command_id);
+            aura::licensing::execute_self_destruct(&app_dir, None);
+        }
+        aura::licensing::AdminAction::Lock => {
+            let license_path = app_dir.join("hermes_license.key");
+            let _ = std::fs::remove_file(license_path);
+            Ok(format!("Node locked: {}", cmd.reason))
+        }
+        aura::licensing::AdminAction::BroadcastMessage(msg) => {
+            Ok(format!("BROADCAST: {msg}"))
+        }
+    }
+}
+
+pub const HERMES_VERSION: &str = "0.1.2";
+pub const HERMES_VERSION_CODE: u32 = 1;
+
+#[tauri::command]
+async fn send_presence_beacon(admin_url: Option<String>, app: AppHandle) -> Result<serde_json::Value, String> {
+    let hwid = aura::licensing::NodeHwid::current();
+    let lic = check_license_internal(&app);
+    let target = admin_url.unwrap_or_else(|| "http://127.0.0.1:9090/api/presence/ping".to_string());
+
+    let app_dir = app.path().app_data_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let health_status = if aura::licensing::check_recent_rollback(&app_dir).is_some() {
+        "CRASH_REVERTED"
+    } else {
+        "HEALTHY"
+    };
+
+    let payload = serde_json::json!({
+        "hwid": hwid.formatted,
+        "lic_id": lic.lic_id,
+        "tier": lic.tier.as_deref().unwrap_or("UNACTIVATED"),
+        "version": HERMES_VERSION,
+        "version_code": HERMES_VERSION_CODE,
+        "health_status": health_status,
+        "timestamp": aura::licensing::cert::current_unix_timestamp()
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    match client.post(&target).json(&payload).send().await {
+        Ok(res) => {
+            if let Ok(json_res) = res.json::<serde_json::Value>().await {
+                if let Some(cmd_token) = json_res.get("admin_command").and_then(|v| v.as_str()) {
+                    let _ = process_admin_command(cmd_token.to_string(), app.clone()).await;
+                }
+                if let Some(ota_val) = json_res.get("ota_offer") {
+                    if !ota_val.is_null() {
+                        if let Ok(offer) = serde_json::from_value::<aura::licensing::OtaOffer>(ota_val.clone()) {
+                            if aura::licensing::verify_ota_offer(&offer, HERMES_VERSION_CODE).is_ok() {
+                                let _ = app.emit("ota-offer-available", offer);
+                            }
+                        }
+                    }
+                }
+                return Ok(json_res);
+            }
+            Ok(serde_json::json!({ "status": "sent" }))
+        }
+        Err(e) => {
+            Ok(serde_json::json!({ "status": "offline", "error": e.to_string() }))
+        }
+    }
+}
+
+#[tauri::command]
+async fn download_and_stage_ota(stream_url: String, sha256: String, admin_base: Option<String>) -> Result<String, String> {
+    let base = admin_base.unwrap_or_else(|| "http://127.0.0.1:9090".to_string());
+    let full_url = if stream_url.starts_with("http") {
+        stream_url
+    } else {
+        format!("{}{}", base.trim_end_matches('/'), stream_url)
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let resp = client.get(&full_url).send().await.map_err(|e| format!("Download failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Server returned HTTP {}", resp.status()));
+    }
+
+    let bytes = resp.bytes().await.map_err(|e| format!("Failed reading stream bytes: {e}"))?;
+
+    let exe_path = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let exe_dir = exe_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+
+    let staged_path = aura::licensing::verify_and_stage_binary(&bytes, &sha256, exe_dir)?;
+    Ok(format!("Update verified and staged to {}. Please restart Hermes to apply.", staged_path.display()))
+}
+
+#[tauri::command]
+fn verify_peer_access_pass(token: String) -> Result<bool, String> {
+    match aura::licensing::LicenseVerifier::verify_peer_pass(&token) {
+        Ok(_) => Ok(true),
+        Err(e) => Err(format!("Peer Creator Access Pass rejected: {e}")),
+    }
+}
+
 #[tauri::command]
 async fn fresh_start_tor(state: tauri::State<'_, AppState>, app: AppHandle) -> Result<String, String> {
     {
@@ -1183,7 +1440,14 @@ pub fn run() {
       send_file_transfer,
       recv_file_transfer,
       pick_file,
-      log_terminal
+      log_terminal,
+      get_node_hwid,
+      get_license_status,
+      activate_license,
+      process_admin_command,
+      send_presence_beacon,
+      download_and_stage_ota,
+      verify_peer_access_pass
     ])
     .build(tauri::generate_context!())
     .expect("error while running tauri application")
