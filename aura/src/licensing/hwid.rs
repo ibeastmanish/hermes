@@ -77,6 +77,7 @@ fn get_raw_hardware_telemetry() -> String {
 }
 
 /// Extracts CPU model and feature bits using x86_64 __cpuid intrinsic.
+#[allow(unused_unsafe)]
 fn get_cpu_telemetry() -> String {
     #[cfg(target_arch = "x86_64")]
     unsafe {

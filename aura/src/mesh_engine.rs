@@ -1163,7 +1163,7 @@ impl TorMeshNode {
             use futures::StreamExt;
             while let Some(rend_request) = rend_requests.next().await {
                 tokio::spawn(async move {
-                    let mut stream_requests = rend_request.into_stream_requests();
+                    let Ok(mut stream_requests) = rend_request.accept().await else { return };
                     while let Some(stream_request) = stream_requests.next().await {
                         tokio::spawn(async move {
                             let connected = tor_cell::relaycell::msg::Connected::new_empty();
