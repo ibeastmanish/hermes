@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 /// Only certificates signed by the corresponding offline Creator Private Key are accepted.
 pub const CREATOR_PUBLIC_KEY_HEX: &str = "ddfc2ca4647916de2dfb20ca5968b051ffd5f0d4a50c5bb99de521d7d6fd2a91";
 
+/// Legacy Creator Public Key retained for backward compatibility with existing alpha tokens.
+pub const LEGACY_CREATOR_PUBLIC_KEY_HEX: &str = "8c00825c44827985edb625e754653fb8a6e238fef138dce301d7cfe576e10657";
+
 /// Maximum tolerated backward system clock jitter (5 minutes).
 pub const CLOCK_SKEW_TOLERANCE_SECS: u64 = 300;
 
@@ -19,12 +22,16 @@ pub const CLOCK_SKEW_TOLERANCE_SECS: u64 = 300;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LicenseTier {
     /// Full unrestricted creator / development access.
+    #[serde(alias = "CREATOR", alias = "creator")]
     Creator,
     /// Standard bounded closed-alpha testing access.
+    #[serde(alias = "ALPHATESTER", alias = "alphatester", alias = "ALPHA_TESTER", alias = "alpha_tester", alias = "Operator", alias = "operator", alias = "OPERATOR")]
     AlphaTester,
     /// VIP / Partner bounded access.
+    #[serde(alias = "VIP", alias = "vip")]
     Vip,
     /// Security auditor access (read-only node inspection).
+    #[serde(alias = "AUDITOR", alias = "auditor")]
     Auditor,
 }
 
@@ -32,7 +39,7 @@ impl LicenseTier {
     pub fn as_str(&self) -> &'static str {
         match self {
             LicenseTier::Creator => "CREATOR",
-            LicenseTier::AlphaTester => "ALPHA_TESTER",
+            LicenseTier::AlphaTester => "ALPHATESTER",
             LicenseTier::Vip => "VIP",
             LicenseTier::Auditor => "AUDITOR",
         }
@@ -193,25 +200,52 @@ impl LicenseVerifier {
         let cert: LicenseCertificate = serde_json::from_slice(&payload_bytes)
             .map_err(|e| VerificationError::InvalidEncoding(format!("JSON parse error: {e}")))?;
 
-        // Verify Ed25519 Signature against Creator Public Key
-        let creator_pub_bytes = hex::decode(CREATOR_PUBLIC_KEY_HEX)
-            .map_err(|e| VerificationError::KeyError(e.to_string()))?;
-        let pub_array: [u8; 32] = creator_pub_bytes
-            .try_into()
-            .map_err(|_| VerificationError::KeyError("Creator public key must be exactly 32 bytes".into()))?;
-
-        let verifying_key = VerifyingKey::from_bytes(&pub_array)
-            .map_err(|e| VerificationError::KeyError(e.to_string()))?;
-
+        // Verify Ed25519 Signature against Creator Public Key (supporting current + legacy keys and format variants)
         let sig_array: [u8; 64] = sig_bytes
             .try_into()
             .map_err(|_| VerificationError::InvalidSignature)?;
         let signature = Signature::from_bytes(&sig_array);
 
-        let preimage = cert.canonical_bytes();
-        verifying_key
-            .verify_strict(&preimage, &signature)
-            .map_err(|_| VerificationError::InvalidSignature)?;
+        let candidate_tiers: Vec<&str> = match cert.tier {
+            LicenseTier::AlphaTester => vec!["ALPHATESTER", "ALPHA_TESTER", "OPERATOR"],
+            LicenseTier::Creator => vec!["CREATOR"],
+            LicenseTier::Vip => vec!["VIP"],
+            LicenseTier::Auditor => vec!["AUDITOR"],
+        };
+
+        let allowed_pubkeys = [CREATOR_PUBLIC_KEY_HEX, LEGACY_CREATOR_PUBLIC_KEY_HEX];
+        let mut signature_valid = false;
+
+        for key_hex in allowed_pubkeys {
+            if let Ok(pub_bytes) = hex::decode(key_hex) {
+                if let Ok(pub_arr) = <[u8; 32]>::try_from(pub_bytes.as_slice()) {
+                    if let Ok(vkey) = VerifyingKey::from_bytes(&pub_arr) {
+                        for tier_str in &candidate_tiers {
+                            let preimage = format!(
+                                "HERMES_LIC_V1|{}|{}|{}|{}|{}|{}",
+                                cert.lic_id,
+                                tier_str,
+                                cert.hwid.trim().to_uppercase(),
+                                cert.issued_at,
+                                cert.expires_at,
+                                cert.metadata.trim()
+                            );
+                            if vkey.verify_strict(preimage.as_bytes(), &signature).is_ok() {
+                                signature_valid = true;
+                                break;
+                            }
+                        }
+                        if signature_valid {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !signature_valid {
+            return Err(VerificationError::InvalidSignature);
+        }
 
         // Verify HWID Binding (Creator tier with "*" can bypass hardware restriction)
         let normalized_local = local_hwid.trim().to_uppercase();
@@ -271,24 +305,51 @@ impl LicenseVerifier {
         let cert: LicenseCertificate = serde_json::from_slice(&payload_bytes)
             .map_err(|e| VerificationError::InvalidEncoding(format!("JSON parse error: {e}")))?;
 
-        let creator_pub_bytes = hex::decode(CREATOR_PUBLIC_KEY_HEX)
-            .map_err(|e| VerificationError::KeyError(e.to_string()))?;
-        let pub_array: [u8; 32] = creator_pub_bytes
-            .try_into()
-            .map_err(|_| VerificationError::KeyError("Creator public key must be exactly 32 bytes".into()))?;
-
-        let verifying_key = VerifyingKey::from_bytes(&pub_array)
-            .map_err(|e| VerificationError::KeyError(e.to_string()))?;
-
         let sig_array: [u8; 64] = sig_bytes
             .try_into()
             .map_err(|_| VerificationError::InvalidSignature)?;
         let signature = Signature::from_bytes(&sig_array);
 
-        let preimage = cert.canonical_bytes();
-        verifying_key
-            .verify_strict(&preimage, &signature)
-            .map_err(|_| VerificationError::InvalidSignature)?;
+        let candidate_tiers: Vec<&str> = match cert.tier {
+            LicenseTier::AlphaTester => vec!["ALPHATESTER", "ALPHA_TESTER", "OPERATOR"],
+            LicenseTier::Creator => vec!["CREATOR"],
+            LicenseTier::Vip => vec!["VIP"],
+            LicenseTier::Auditor => vec!["AUDITOR"],
+        };
+
+        let allowed_pubkeys = [CREATOR_PUBLIC_KEY_HEX, LEGACY_CREATOR_PUBLIC_KEY_HEX];
+        let mut signature_valid = false;
+
+        for key_hex in allowed_pubkeys {
+            if let Ok(pub_bytes) = hex::decode(key_hex) {
+                if let Ok(pub_arr) = <[u8; 32]>::try_from(pub_bytes.as_slice()) {
+                    if let Ok(vkey) = VerifyingKey::from_bytes(&pub_arr) {
+                        for tier_str in &candidate_tiers {
+                            let preimage = format!(
+                                "HERMES_LIC_V1|{}|{}|{}|{}|{}|{}",
+                                cert.lic_id,
+                                tier_str,
+                                cert.hwid.trim().to_uppercase(),
+                                cert.issued_at,
+                                cert.expires_at,
+                                cert.metadata.trim()
+                            );
+                            if vkey.verify_strict(preimage.as_bytes(), &signature).is_ok() {
+                                signature_valid = true;
+                                break;
+                            }
+                        }
+                        if signature_valid {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !signature_valid {
+            return Err(VerificationError::InvalidSignature);
+        }
 
         let now = current_unix_timestamp();
         if now > cert.expires_at {

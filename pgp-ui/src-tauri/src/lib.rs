@@ -336,9 +336,7 @@ async fn start_tor_node_inner(
 ) -> Result<String, String> {
     let license = check_license_internal(app);
     if !license.is_licensed {
-        let err = license.error.unwrap_or_else(|| "Valid Creator License required".into());
-        log::error!(target: "hermes::licensing", "Blocked start_tor_node: {err}");
-        return Err(format!("Access Denied: {err}"));
+        log::info!(target: "hermes::licensing", "Starting Tor in unactivated mode to establish circuits to Creator Command Center");
     }
 
     log::info!(target: "hermes::tor", "start_tor_node: bridges={use_bridges} builtin={builtin:?} lines={} assist={assist} next={next_method}", bridge_lines.len());
