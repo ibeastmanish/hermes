@@ -50,6 +50,12 @@ impl NodeHwid {
     }
 }
 
+/// Generates a randomized cryptographic test salt for hardware identity simulation.
+pub fn generate_test_salt() -> String {
+    let random_bytes = rand::random::<[u8; 8]>();
+    hex::encode(random_bytes)
+}
+
 /// Formats a 32-byte digest into a human-readable "HM-XXXX-XXXX-XXXX-XXXX" string.
 fn format_hwid(digest: &[u8; 32]) -> String {
     // Base32-like Crockford uppercase alphanumeric characters (excluding ambiguous I, L, O)

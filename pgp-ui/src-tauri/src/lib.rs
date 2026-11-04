@@ -925,7 +925,7 @@ fn regenerate_node_hwid(app: AppHandle) -> Result<LicenseStatusDto, String> {
     let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let _ = std::fs::create_dir_all(&app_dir);
 
-    let new_salt = hex::encode(rand::random::<[u8; 8]>());
+    let new_salt = aura::licensing::generate_test_salt();
     let salt_path = app_dir.join("hermes_hwid_salt.txt");
     std::fs::write(&salt_path, &new_salt).map_err(|e| e.to_string())?;
 
