@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 /// Master Creator Ed25519 Public Key (Hex Encoded).
 /// Only certificates signed by the corresponding offline Creator Private Key are accepted.
-pub const CREATOR_PUBLIC_KEY_HEX: &str = "8c00825c44827985edb625e754653fb8a6e238fef138dce301d7cfe576e10657";
+pub const CREATOR_PUBLIC_KEY_HEX: &str = "ddfc2ca4647916de2dfb20ca5968b051ffd5f0d4a50c5bb99de521d7d6fd2a91";
 
 /// Maximum tolerated backward system clock jitter (5 minutes).
 pub const CLOCK_SKEW_TOLERANCE_SECS: u64 = 300;
@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn test_license_lifecycle_and_rollback() {
-        let priv_hex = "37fa11d5a8417395975b517a6961feab9c42a10ec39be4935718078039138efa";
+        let priv_hex = "14b55e98115729e20af36068bffe4fce65315ecb49c95ffbc074a2f2f54612ca";
         let priv_bytes: [u8; 32] = hex::decode(priv_hex).unwrap().try_into().unwrap();
 
         let cert = LicenseCertificate {

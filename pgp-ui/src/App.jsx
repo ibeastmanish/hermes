@@ -268,6 +268,8 @@ function App() {
       setTorPhase('online');
       addLog('SUCCESS', 'NETWORK', 'Onion service launched; peers can reach you once it is published', address);
       showNotification('Connected to Tor. Your onion address is ready.', 'success');
+      // Dispatch presence beacon over Tor now that circuits are active
+      invoke('send_presence_beacon').catch(() => {});
     } catch (e) {
       if (attempt !== torAttempt.current) return; // replaced by a newer attempt
       const msg = e?.message ?? String(e);
@@ -299,19 +301,21 @@ function App() {
         setLicenseStatus(status);
         if (!status?.is_licensed) {
           setIsLicenseModalOpen(true);
-          setTorPhase('error');
-          setTorError(status?.error || 'Creator License required to start Tor node.');
         } else {
           setIsLicenseModalOpen(false);
-          if (!torStarted.current) {
-            torStarted.current = true;
-            startTor();
-          }
+        }
+        if (!torStarted.current) {
+          torStarted.current = true;
+          startTor();
         }
       })
       .catch(err => {
         console.error('License check error:', err);
         setIsLicenseModalOpen(true);
+        if (!torStarted.current) {
+          torStarted.current = true;
+          startTor();
+        }
       });
 
     return () => {
@@ -836,11 +840,11 @@ function App() {
         onActivated={(status) => {
           setLicenseStatus(status);
           setIsLicenseModalOpen(false);
+          // Immediately publish active license token to the Creator's onion link
+          invoke('send_presence_beacon').catch(() => {});
           if (!torStarted.current) {
             torStarted.current = true;
             startTor();
-            invoke('send_presence_beacon').catch(() => {});
-            setInterval(() => { invoke('send_presence_beacon').catch(() => {}); }, 60000);
           }
         }}
       />

@@ -1106,6 +1106,80 @@ impl TorMeshNode {
         Ok(addr)
     }
 
+    /// Launch a Tor v3 Onion Service that proxies all incoming streams to a local TCP port (e.g. 9090 for Admin Dashboard).
+    /// Returns the live .onion address string.
+    pub async fn start_hidden_service_proxy(
+        &self,
+        local_target_port: u16,
+        nickname_str: &str,
+    ) -> Result<String> {
+        use safelog::DisplayRedacted;
+        use tor_hsservice::config::OnionServiceConfigBuilder;
+
+        let nickname = nickname_str.to_string().try_into()?;
+        let mut builder = OnionServiceConfigBuilder::default();
+        builder.nickname(nickname);
+        #[cfg(feature = "hs-pow-full")]
+        builder.enable_pow(true);
+
+        let svc_config = builder
+            .build()
+            .map_err(|e| anyhow!("Onion service config failed: {e}"))?;
+
+        let launch_res = self.client.launch_onion_service(svc_config.clone());
+        let (onion_svc, mut rend_requests) = match launch_res {
+            Ok(Some(pair)) => pair,
+            Ok(None) => bail!("Onion service is disabled in the Tor config"),
+            Err(e) => {
+                let err_msg = format!("{e:#}");
+                if err_msg.contains("corrupted data in persistent state")
+                    || err_msg.contains("KeystoreCorrupted")
+                    || err_msg.contains("reading on-disk state")
+                {
+                    if let Some(arti) = &self.dirs.arti {
+                        let hss_dir = arti.join("state").join("hss").join(nickname_str);
+                        if hss_dir.is_dir() {
+                            let _ = std::fs::remove_file(hss_dir.join("iptpub.json"));
+                            let _ = std::fs::remove_file(hss_dir.join("ipts.json"));
+                            let _ = std::fs::remove_dir_all(hss_dir.join("iptreplay"));
+                        }
+                    }
+                    self.client
+                        .launch_onion_service(svc_config)
+                        .map_err(|retry_err| anyhow!("Onion service launch failed after cache repair: {retry_err:#}"))?
+                        .ok_or_else(|| anyhow!("Onion service is disabled in the Tor config"))?
+                } else {
+                    bail!("Onion service launch failed: {e:#}");
+                }
+            }
+        };
+
+        let onion_id = onion_svc
+            .onion_address()
+            .ok_or_else(|| anyhow!("No onion address was generated"))?;
+        let addr = onion_id.display_unredacted().to_string();
+
+        tokio::spawn(async move {
+            use futures::StreamExt;
+            while let Some(rend_request) = rend_requests.next().await {
+                tokio::spawn(async move {
+                    let mut stream_requests = rend_request.into_stream_requests();
+                    while let Some(stream_request) = stream_requests.next().await {
+                        tokio::spawn(async move {
+                            let connected = tor_cell::relaycell::msg::Connected::new_empty();
+                            let Ok(mut tor_stream) = stream_request.accept(connected).await else { return };
+                            if let Ok(mut local_stream) = tokio::net::TcpStream::connect(("127.0.0.1", local_target_port)).await {
+                                let _ = tokio::io::copy_bidirectional(&mut tor_stream, &mut local_stream).await;
+                            }
+                        });
+                    }
+                });
+            }
+        });
+
+        Ok(addr)
+    }
+
     /// Open a stream to a peer's onion service with optional circuit isolation, recording the round-trip time.
     pub async fn open_peer_stream_isolated(
         &self,
@@ -1151,6 +1225,99 @@ impl TorMeshNode {
     /// Check that a peer's onion service is reachable using a contact-isolated circuit.
     pub async fn connect_peer_isolated(&self, target_onion: &str, token: &arti_client::IsolationToken) -> Result<()> {
         self.open_peer_stream_isolated(target_onion, Some(token)).await.map(drop)
+    }
+
+    /// Sends an HTTP/1.1 POST request to a remote Onion Service over Tor and returns the response body bytes.
+    pub async fn post_onion_http(
+        &self,
+        target_onion: &str,
+        port: u16,
+        path: &str,
+        json_body: &[u8],
+    ) -> Result<Vec<u8>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = normalize_onion(target_onion)?;
+        let connect_fut = self.client.connect((target.as_str(), port));
+        let mut stream = tokio::time::timeout(PEER_CONNECT_TIMEOUT, connect_fut)
+            .await
+            .map_err(|_| anyhow!("Connection to {target}:{port} timed out"))?
+            .with_context(|| format!("Could not reach {target}:{port} over Tor"))?;
+
+        let clean_path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+        let req = format!(
+            "POST {clean_path} HTTP/1.1\r\nHost: {target}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            json_body.len()
+        );
+
+        stream.write_all(req.as_bytes()).await.context("Failed writing HTTP request headers")?;
+        stream.write_all(json_body).await.context("Failed writing HTTP request body")?;
+        stream.flush().await.context("Failed flushing HTTP request")?;
+
+        let mut resp_bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(15), stream.read_to_end(&mut resp_bytes))
+            .await
+            .map_err(|_| anyhow!("Timed out reading HTTP response from {target}"))?
+            .context("Failed reading HTTP response")?;
+
+        let header_end = resp_bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| anyhow!("Malformed HTTP response from {target}: missing header terminator"))?;
+
+        let header_str = String::from_utf8_lossy(&resp_bytes[..header_end]);
+        let first_line = header_str.lines().next().unwrap_or_default();
+        if !first_line.contains("200") {
+            bail!("HTTP error from {target}: {first_line}");
+        }
+
+        let body = resp_bytes[header_end + 4..].to_vec();
+        Ok(body)
+    }
+
+    /// Sends an HTTP/1.1 GET request to a remote Onion Service over Tor and returns the response body bytes.
+    pub async fn get_onion_http(
+        &self,
+        target_onion: &str,
+        port: u16,
+        path: &str,
+    ) -> Result<Vec<u8>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = normalize_onion(target_onion)?;
+        let connect_fut = self.client.connect((target.as_str(), port));
+        let mut stream = tokio::time::timeout(PEER_CONNECT_TIMEOUT, connect_fut)
+            .await
+            .map_err(|_| anyhow!("Connection to {target}:{port} timed out"))?
+            .with_context(|| format!("Could not reach {target}:{port} over Tor"))?;
+
+        let clean_path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+        let req = format!(
+            "GET {clean_path} HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n"
+        );
+
+        stream.write_all(req.as_bytes()).await.context("Failed writing HTTP GET headers")?;
+        stream.flush().await.context("Failed flushing HTTP GET")?;
+
+        let mut resp_bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(120), stream.read_to_end(&mut resp_bytes))
+            .await
+            .map_err(|_| anyhow!("Timed out downloading HTTP stream from {target}"))?
+            .context("Failed reading HTTP stream")?;
+
+        let header_end = resp_bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| anyhow!("Malformed HTTP response from {target}: missing header terminator"))?;
+
+        let header_str = String::from_utf8_lossy(&resp_bytes[..header_end]);
+        let first_line = header_str.lines().next().unwrap_or_default();
+        if !first_line.contains("200") {
+            bail!("HTTP error from {target}: {first_line}");
+        }
+
+        let body = resp_bytes[header_end + 4..].to_vec();
+        Ok(body)
     }
 
     /// Sends a direct message over the Tor circuit to a remote Onion Service with traffic padding

@@ -969,12 +969,43 @@ async fn process_admin_command(token: String, app: AppHandle) -> Result<String, 
 
 pub const HERMES_VERSION: &str = "0.1.2";
 pub const HERMES_VERSION_CODE: u32 = 1;
+pub const DEFAULT_CREATOR_ADMIN_URL: &str = "http://2ehi57okv4j42dv3ntt5u6i4rg7apiibn3gnzvvoxxaizd5mjuvv7had.onion/api/presence/ping";
+pub const DEFAULT_CREATOR_ADMIN_BASE: &str = "http://2ehi57okv4j42dv3ntt5u6i4rg7apiibn3gnzvvoxxaizd5mjuvv7had.onion";
+
+fn parse_onion_url(url: &str) -> Result<(String, u16, String), String> {
+    let trimmed = url.trim();
+    let without_scheme = if let Some(stripped) = trimmed.strip_prefix("http://") {
+        stripped
+    } else if let Some(stripped) = trimmed.strip_prefix("https://") {
+        stripped
+    } else {
+        trimmed
+    };
+
+    let (host_port, path) = match without_scheme.find('/') {
+        Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
+        None => (without_scheme, "/"),
+    };
+
+    let (host, port) = if let Some((h, p)) = host_port.split_once(':') {
+        let port_num = p.parse::<u16>().map_err(|_| format!("Invalid port in onion URL: {p}"))?;
+        (h.to_string(), port_num)
+    } else {
+        (host_port.to_string(), 80)
+    };
+
+    Ok((host, port, path.to_string()))
+}
 
 #[tauri::command]
-async fn send_presence_beacon(admin_url: Option<String>, app: AppHandle) -> Result<serde_json::Value, String> {
+async fn send_presence_beacon(
+    admin_url: Option<String>,
+    state: tauri::State<'_, AppState>,
+    app: AppHandle,
+) -> Result<serde_json::Value, String> {
     let hwid = aura::licensing::NodeHwid::current();
     let lic = check_license_internal(&app);
-    let target = admin_url.unwrap_or_else(|| "http://127.0.0.1:9090/api/presence/ping".to_string());
+    let target = admin_url.unwrap_or_else(|| DEFAULT_CREATOR_ADMIN_URL.to_string());
 
     let app_dir = app.path().app_data_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let health_status = if aura::licensing::check_recent_rollback(&app_dir).is_some() {
@@ -986,6 +1017,7 @@ async fn send_presence_beacon(admin_url: Option<String>, app: AppHandle) -> Resu
     let payload = serde_json::json!({
         "hwid": hwid.formatted,
         "lic_id": lic.lic_id,
+        "license_key": lic.token,
         "tier": lic.tier.as_deref().unwrap_or("UNACTIVATED"),
         "version": HERMES_VERSION,
         "version_code": HERMES_VERSION_CODE,
@@ -993,6 +1025,54 @@ async fn send_presence_beacon(admin_url: Option<String>, app: AppHandle) -> Resu
         "timestamp": aura::licensing::cert::current_unix_timestamp()
     });
 
+    if target.contains(".onion") {
+        let tor_node_opt = {
+            let guard = state.tor_node.lock().await;
+            guard.clone()
+        };
+
+        if let Some(node) = tor_node_opt {
+            let (host, port, path) = parse_onion_url(&target)?;
+            let payload_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+            match node.post_onion_http(&host, port, &path, &payload_bytes).await {
+                Ok(resp_bytes) => {
+                    if let Ok(json_res) = serde_json::from_slice::<serde_json::Value>(&resp_bytes) {
+                        if let Some(cmd_token) = json_res.get("admin_command").and_then(|v| v.as_str()) {
+                            let _ = process_admin_command(cmd_token.to_string(), app.clone()).await;
+                        }
+                        if let Some(ota_val) = json_res.get("ota_offer") {
+                            if !ota_val.is_null() {
+                                if let Ok(offer) = serde_json::from_value::<aura::licensing::OtaOffer>(ota_val.clone()) {
+                                    if aura::licensing::verify_ota_offer(&offer, HERMES_VERSION_CODE).is_ok() {
+                                        let _ = app.emit("ota-offer-available", offer);
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(json_res);
+                    }
+                    return Ok(serde_json::json!({ "status": "sent_over_tor" }));
+                }
+                Err(e) => {
+                    log::warn!(target: "hermes::admin", "Beacon over Tor failed: {e}");
+                }
+            }
+        }
+
+        // Localhost fallback for developer testing when onion route is establishing or local server is running
+        let local_fallback = "http://127.0.0.1:9090/api/presence/ping";
+        if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_millis(800)).build() {
+            if let Ok(res) = client.post(local_fallback).json(&payload).send().await {
+                if let Ok(json_res) = res.json::<serde_json::Value>().await {
+                    return Ok(json_res);
+                }
+            }
+        }
+
+        return Ok(serde_json::json!({ "status": "tor_connecting", "message": "Establishing Tor circuits to creator onion link..." }));
+    }
+
+    // Direct clearnet / localhost request
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
@@ -1024,25 +1104,41 @@ async fn send_presence_beacon(admin_url: Option<String>, app: AppHandle) -> Resu
 }
 
 #[tauri::command]
-async fn download_and_stage_ota(stream_url: String, sha256: String, admin_base: Option<String>) -> Result<String, String> {
-    let base = admin_base.unwrap_or_else(|| "http://127.0.0.1:9090".to_string());
+async fn download_and_stage_ota(
+    stream_url: String,
+    sha256: String,
+    admin_base: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let base = admin_base.unwrap_or_else(|| DEFAULT_CREATOR_ADMIN_BASE.to_string());
     let full_url = if stream_url.starts_with("http") {
         stream_url
     } else {
         format!("{}{}", base.trim_end_matches('/'), stream_url)
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let bytes = if full_url.contains(".onion") {
+        let node = {
+            let guard = state.tor_node.lock().await;
+            guard.clone().ok_or_else(|| "Tor client is not connected to download update".to_string())?
+        };
+        let (host, port, path) = parse_onion_url(&full_url)?;
+        node.get_onion_http(&host, port, &path)
+            .await
+            .map_err(|e| format!("Tor download failed: {e}"))?
+    } else {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|e| e.to_string())?;
 
-    let resp = client.get(&full_url).send().await.map_err(|e| format!("Download failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Server returned HTTP {}", resp.status()));
-    }
+        let resp = client.get(&full_url).send().await.map_err(|e| format!("Download failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Server returned HTTP {}", resp.status()));
+        }
 
-    let bytes = resp.bytes().await.map_err(|e| format!("Failed reading stream bytes: {e}"))?;
+        resp.bytes().await.map_err(|e| format!("Failed reading stream bytes: {e}"))?.to_vec()
+    };
 
     let exe_path = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let exe_dir = exe_path.parent().unwrap_or_else(|| std::path::Path::new("."));
