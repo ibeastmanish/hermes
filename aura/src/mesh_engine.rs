@@ -1239,7 +1239,7 @@ impl TorMeshNode {
 
         let target = normalize_onion(target_onion)?;
         let connect_fut = self.client.connect((target.as_str(), port));
-        let mut stream = tokio::time::timeout(PEER_CONNECT_TIMEOUT, connect_fut)
+        let mut stream = tokio::time::timeout(Duration::from_secs(35), connect_fut)
             .await
             .map_err(|_| anyhow!("Connection to {target}:{port} timed out"))?
             .with_context(|| format!("Could not reach {target}:{port} over Tor"))?;
@@ -1286,7 +1286,7 @@ impl TorMeshNode {
 
         let target = normalize_onion(target_onion)?;
         let connect_fut = self.client.connect((target.as_str(), port));
-        let mut stream = tokio::time::timeout(PEER_CONNECT_TIMEOUT, connect_fut)
+        let mut stream = tokio::time::timeout(Duration::from_secs(35), connect_fut)
             .await
             .map_err(|_| anyhow!("Connection to {target}:{port} timed out"))?
             .with_context(|| format!("Could not reach {target}:{port} over Tor"))?;

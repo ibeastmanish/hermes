@@ -810,7 +810,19 @@ function App() {
           </div>
 
           <div style={{ display: activeTab === 'settings' ? 'block' : 'none' }}>
-            <Settings keepAlive={keepAlive} setKeepAlive={handleSetKeepAlive} theme={theme} setTheme={setTheme} onReconnectTor={reconnectTor} torPhase={torPhase} />
+            <Settings 
+              keepAlive={keepAlive} 
+              setKeepAlive={handleSetKeepAlive} 
+              theme={theme} 
+              setTheme={setTheme} 
+              onReconnectTor={reconnectTor} 
+              torPhase={torPhase}
+              licenseStatus={licenseStatus}
+              setLicenseStatus={setLicenseStatus}
+              onOpenActivation={() => setIsLicenseModalOpen(true)}
+              showNotification={showNotification}
+              onionAddress={onionAddress}
+            />
           </div>
 
           <div style={{ textAlign: 'center', color: 'var(--text-secondary)', fontSize: '0.8rem', marginTop: 'auto', paddingBottom: '1rem' }}>

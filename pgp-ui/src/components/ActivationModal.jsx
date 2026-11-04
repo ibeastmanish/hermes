@@ -36,6 +36,19 @@ export default function ActivationModal({ isOpen, licenseStatus, onActivated, sh
     }
   };
 
+  const handleRegenerateHwid = async () => {
+    try {
+      const newStatus = await invoke('regenerate_node_hwid');
+      setHwid(newStatus.hwid);
+      setError('');
+      setTokenInput('');
+      invoke('send_presence_beacon').catch(() => {});
+      if (showNotification) showNotification(`Generated new Node HWID: ${newStatus.hwid}`, 'success');
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
   const handleActivate = async (e) => {
     if (e) e.preventDefault();
     const cleanToken = tokenInput.trim();
@@ -129,25 +142,47 @@ export default function ActivationModal({ isOpen, licenseStatus, onActivated, sh
             <span style={{ fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--text-faint, #5a6a64)', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
               <Cpu size={14} /> Your Node Hardware ID (HWID)
             </span>
-            <button
-              type="button"
-              onClick={handleCopyHwid}
-              style={{
-                background: 'transparent',
-                border: '1px solid var(--panel-border, #243230)',
-                color: copied ? 'var(--accent-ink, #38d6ac)' : 'var(--text-secondary, #94a39c)',
-                padding: '4px 10px',
-                borderRadius: '6px',
-                fontSize: '0.75rem',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '0.4rem'
-              }}
-            >
-              {copied ? <Check size={13} /> : <Copy size={13} />}
-              {copied ? 'Copied' : 'Copy HWID'}
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <button
+                type="button"
+                onClick={handleRegenerateHwid}
+                title="Generate new HWID to test activation pipeline"
+                style={{
+                  background: 'transparent',
+                  border: '1px solid var(--panel-border, #243230)',
+                  color: 'var(--text-secondary, #94a39c)',
+                  padding: '4px 8px',
+                  borderRadius: '6px',
+                  fontSize: '0.75rem',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '0.3rem'
+                }}
+              >
+                <RefreshCw size={12} />
+                <span>New ID</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleCopyHwid}
+                style={{
+                  background: 'transparent',
+                  border: '1px solid var(--panel-border, #243230)',
+                  color: copied ? 'var(--accent-ink, #38d6ac)' : 'var(--text-secondary, #94a39c)',
+                  padding: '4px 10px',
+                  borderRadius: '6px',
+                  fontSize: '0.75rem',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '0.4rem'
+                }}
+              >
+                {copied ? <Check size={13} /> : <Copy size={13} />}
+                {copied ? 'Copied' : 'Copy HWID'}
+              </button>
+            </div>
           </div>
 
           <div style={{

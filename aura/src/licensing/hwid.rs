@@ -18,10 +18,22 @@ pub struct NodeHwid {
 impl NodeHwid {
     /// Generates the node hardware identity for the current host machine.
     pub fn current() -> Self {
+        Self::current_with_salt(None)
+    }
+
+    /// Generates the node hardware identity with an optional test salt.
+    pub fn current_with_salt(salt: Option<&str>) -> Self {
         let raw = get_raw_hardware_telemetry();
         let mut hasher = Sha3_256::new();
         hasher.update(b"HERMES_HWID_V1:");
         hasher.update(raw.as_bytes());
+        if let Some(s) = salt {
+            let clean = s.trim();
+            if !clean.is_empty() {
+                hasher.update(b":SALT:");
+                hasher.update(clean.as_bytes());
+            }
+        }
         let digest_slice = hasher.finalize();
         
         let mut digest = [0u8; 32];
