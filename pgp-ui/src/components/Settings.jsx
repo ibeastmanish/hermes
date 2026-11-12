@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Settings as SettingsIcon, Cpu, Key, Server, Palette, Check, Globe, RefreshCw, Zap, AlertTriangle, Shield, Copy, RotateCcw, Radio, Sparkles, ExternalLink, Lock } from 'lucide-react';
 import { THEMES } from '../themes';
 import { PREF_KEYS, readPref, writePref, builtinBridgeType } from '../prefs';
+import LicenseErrorBanner from './LicenseErrorBanner';
 
 const boxStyle = { background: 'var(--inset)', padding: '1.25rem', borderRadius: '8px', border: '1px solid var(--panel-border)' };
 const fieldStyle = { background: 'var(--surface-2)', border: '1px solid var(--panel-border)', color: 'var(--text-primary)', padding: '10px', borderRadius: '6px' };
@@ -27,14 +28,19 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
   const [copiedKey, setCopiedKey] = useState(false);
   const [adminUrl, setAdminUrl] = useState(() => {
     try {
-      return localStorage.getItem('hermes_admin_url') || 'http://2ehi57okv4j42dv3ntt5u6i4rg7apiibn3gnzvvoxxaizd5mjuvv7had.onion/api/presence/ping';
+      const stored = localStorage.getItem('hermes_admin_url');
+      if (stored && !stored.includes('2ehi57ok')) {
+        return stored;
+      }
+      return 'http://3x6czjdepeln4lp3edffs2fqkh75l4guuugfxom54uq5pvx5fkitiuqd.onion/api/presence/ping';
     } catch {
-      return 'http://2ehi57okv4j42dv3ntt5u6i4rg7apiibn3gnzvvoxxaizd5mjuvv7had.onion/api/presence/ping';
+      return 'http://3x6czjdepeln4lp3edffs2fqkh75l4guuugfxom54uq5pvx5fkitiuqd.onion/api/presence/ping';
     }
   });
   const [pinging, setPinging] = useState(false);
   const [pingResult, setPingResult] = useState(null);
   const [regenerating, setRegenerating] = useState(false);
+  const [strictTor, setStrictTor] = useState(() => readPref(PREF_KEYS.strictTor, 'true') === 'true');
 
   const handleCopyHwid = async () => {
     if (!licenseStatus?.hwid) return;
@@ -66,7 +72,7 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
       const newStatus = await invoke('regenerate_node_hwid');
       if (setLicenseStatus) setLicenseStatus(newStatus);
       if (showNotification) showNotification(`Generated new test Node HWID: ${newStatus.hwid}`, 'success');
-      invoke('send_presence_beacon', { adminUrl: adminUrl.trim() }).catch(() => {});
+      invoke('send_presence_beacon', { adminUrl: adminUrl.trim(), strictTor }).catch(() => {});
       if (onOpenActivation) onOpenActivation();
     } catch (e) {
       if (showNotification) showNotification(`Failed to regenerate HWID: ${e}`, 'error');
@@ -81,7 +87,7 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
       const resetStatus = await invoke('reset_node_hwid');
       if (setLicenseStatus) setLicenseStatus(resetStatus);
       if (showNotification) showNotification(`Reset to native hardware HWID: ${resetStatus.hwid}`, 'success');
-      invoke('send_presence_beacon', { adminUrl: adminUrl.trim() }).catch(() => {});
+      invoke('send_presence_beacon', { adminUrl: adminUrl.trim(), strictTor }).catch(() => {});
       if (onOpenActivation) onOpenActivation();
     } catch (e) {
       if (showNotification) showNotification(`Failed to reset HWID: ${e}`, 'error');
@@ -94,9 +100,17 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
     setPinging(true);
     setPingResult(null);
     try {
-      const res = await invoke('send_presence_beacon', { adminUrl: adminUrl.trim() });
-      setPingResult({ success: true, message: `Beacon delivered! Status: ${res.status || 'acknowledged'}` });
-      if (showNotification) showNotification('Presence beacon successfully delivered to Creator Admin!', 'success');
+      const res = await invoke('send_presence_beacon', { adminUrl: adminUrl.trim(), strictTor });
+      if (res.status === 'tor_failed' || res.status === 'tor_initializing') {
+        setPingResult({ success: false, message: res.message || res.error || 'Tor connection failed' });
+        if (showNotification) showNotification(res.message || 'Tor connection failed', 'warn');
+      } else {
+        const msg = res.status === 'tor_connecting'
+          ? 'Tor circuits establishing to onion service...'
+          : `Beacon delivered! Status: ${res.status || 'acknowledged'}`;
+        setPingResult({ success: true, message: msg });
+        if (showNotification) showNotification('Presence beacon dispatched to Creator Admin!', 'success');
+      }
     } catch (e) {
       setPingResult({ success: false, message: `Ping failed: ${e}` });
       if (showNotification) showNotification(`Beacon failed: ${e}`, 'error');
@@ -170,7 +184,7 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
                     padding: '4px 12px',
                     borderRadius: '6px'
                   }}>
-                    {licenseStatus?.tier || 'UNACTIVATED'}
+                    {licenseStatus?.tier || (licenseStatus?.error?.includes('expired') ? 'EXPIRED' : 'UNACTIVATED')}
                   </span>
                   <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
                     {licenseStatus?.is_licensed ? '• Asymmetrically Verified by Creator Master Key' : '• Valid Creator license required'}
@@ -200,6 +214,11 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
                 </button>
               </div>
             </div>
+
+            {/* Error Banner when unlicensed */}
+            {!licenseStatus?.is_licensed && licenseStatus?.error && (
+              <LicenseErrorBanner error={licenseStatus.error} />
+            )}
 
             {/* HWID Card */}
             <div style={{ background: 'var(--surface-2)', padding: '12px', borderRadius: '8px', border: '1px solid var(--panel-border)' }}>
@@ -331,7 +350,7 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
                 <button
                   type="button"
                   onClick={() => {
-                    const url = 'http://2ehi57okv4j42dv3ntt5u6i4rg7apiibn3gnzvvoxxaizd5mjuvv7had.onion/api/presence/ping';
+                    const url = 'http://3x6czjdepeln4lp3edffs2fqkh75l4guuugfxom54uq5pvx5fkitiuqd.onion/api/presence/ping';
                     setAdminUrl(url);
                     try { localStorage.setItem('hermes_admin_url', url); } catch {}
                   }}
@@ -357,6 +376,31 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
                   {pingResult.message}
                 </div>
               )}
+
+              {/* Strict Tor Routing Toggle */}
+              <div style={{ marginTop: '0.85rem', paddingTop: '0.75rem', borderTop: '1px solid var(--panel-border)' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', userSelect: 'none' }}>
+                  <input
+                    type="checkbox"
+                    checked={strictTor}
+                    onChange={e => {
+                      const val = e.target.checked;
+                      setStrictTor(val);
+                      writePref(PREF_KEYS.strictTor, val);
+                      if (showNotification) {
+                        showNotification(val ? 'Strict Tor routing active: localhost fallback disabled.' : 'Local dev bridge fallback enabled (127.0.0.1:9090).', 'info');
+                      }
+                    }}
+                    style={toggleStyle}
+                  />
+                  <span style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-primary)' }}>
+                    Strict Tor Routing (Disable 127.0.0.1:9090 Localhost Fallback)
+                  </span>
+                </label>
+                <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', display: 'block', marginTop: '3px', marginLeft: '26px', lineHeight: 1.4 }}>
+                  When enabled, presence beacons strictly route through Tor hidden services. If Tor circuits are not yet established, it will not fall back to 127.0.0.1:9090.
+                </span>
+              </div>
             </div>
 
           </div>

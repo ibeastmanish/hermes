@@ -8,7 +8,7 @@
 use std::path::Path;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use crate::licensing::cert::{CREATOR_PUBLIC_KEY_HEX, LEGACY_CREATOR_PUBLIC_KEY_HEX};
+use crate::licensing::cert::CREATOR_PUBLIC_KEY_HEX;
 
 /// Administrative actions that can be commanded by the Creator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,30 +83,22 @@ pub fn verify_admin_command(
     let payload: AdminCommandPayload = serde_json::from_slice(&payload_bytes)
         .map_err(|e| format!("Invalid admin command JSON: {e}"))?;
 
-    // Verify Ed25519 Signature against Creator Public Key (supporting current & legacy keys)
+    // Verify Ed25519 Signature strictly against Creator Master Public Key
     let sig_array: [u8; 64] = sig_bytes
         .try_into()
         .map_err(|_| "Signature must be 64 bytes")?;
     let signature = Signature::from_bytes(&sig_array);
     let preimage = payload.canonical_bytes();
 
-    let allowed_pubkeys = [CREATOR_PUBLIC_KEY_HEX, LEGACY_CREATOR_PUBLIC_KEY_HEX];
-    let mut signature_valid = false;
+    let pub_bytes = hex::decode(CREATOR_PUBLIC_KEY_HEX)
+        .map_err(|e| format!("Failed to decode Creator public key: {e}"))?;
+    let pub_arr: [u8; 32] = pub_bytes
+        .try_into()
+        .map_err(|_| "Creator public key must be 32 bytes".to_string())?;
+    let vkey = VerifyingKey::from_bytes(&pub_arr)
+        .map_err(|e| format!("Invalid Creator verifying key: {e}"))?;
 
-    for key_hex in allowed_pubkeys {
-        if let Ok(pub_bytes) = hex::decode(key_hex) {
-            if let Ok(pub_arr) = <[u8; 32]>::try_from(pub_bytes.as_slice()) {
-                if let Ok(vkey) = VerifyingKey::from_bytes(&pub_arr) {
-                    if vkey.verify_strict(&preimage, &signature).is_ok() {
-                        signature_valid = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if !signature_valid {
+    if vkey.verify_strict(&preimage, &signature).is_err() {
         return Err("Signature verification failed: command not signed by Creator master key".into());
     }
 

@@ -187,6 +187,16 @@ function App() {
     return () => { clearInterval(pinger); };
   }, []);
 
+  // Memoized so its identity is stable: otherwise every render produces a new
+  // showNotification, which cascades into initializeTorNode changing and the
+  // mount effect re-calling start_tor_node in a loop (repeated Tor bootstraps).
+  const showNotification = useCallback((msg, type = 'success') => {
+    setNotification({ msg, type });
+    setTimeout(() => setNotification(null), 3500);
+    invoke('log_terminal', { level: type, tag: 'hermes::ui', message: msg }).catch(() => {});
+    addLog(type === 'error' ? 'ERROR' : type === 'warn' ? 'WARN' : 'INFO', 'UI', msg);
+  }, [addLog]);
+
   // Connection milestones and problems reported by the Tor engine go to the System Logs.
   useEffect(() => {
     let cancelled = false;
@@ -215,18 +225,26 @@ function App() {
         addLog('INFO', 'SECURITY', `Targeted OTA Build offered: ${offer.label} (v${offer.version})`);
       }
     });
+    subscribe('license-revoked', (event) => {
+      const payload = event.payload;
+      setLicenseStatus(payload || { is_licensed: false });
+      setIsLicenseModalOpen(true);
+      showNotification('License has been revoked by Creator. Node locked into Activation Gate.', 'warn');
+      addLog('WARN', 'SECURITY', 'License revoked by Creator. Node locked into Activation Gate.');
+    });
+    subscribe('license-status-changed', (event) => {
+      const payload = event.payload;
+      if (payload) {
+        setLicenseStatus(payload);
+        if (!payload.is_licensed) {
+          setIsLicenseModalOpen(true);
+        } else {
+          setIsLicenseModalOpen(false);
+        }
+      }
+    });
     return () => { cancelled = true; unlistens.forEach(fn => fn()); };
-  }, [addLog]);
-
-  // Memoized so its identity is stable: otherwise every render produces a new
-  // showNotification, which cascades into initializeTorNode changing and the
-  // mount effect re-calling start_tor_node in a loop (repeated Tor bootstraps).
-  const showNotification = useCallback((msg, type = 'success') => {
-    setNotification({ msg, type });
-    setTimeout(() => setNotification(null), 3500);
-    invoke('log_terminal', { level: type, tag: 'hermes::ui', message: msg }).catch(() => {});
-    addLog(type === 'error' ? 'ERROR' : type === 'warn' ? 'WARN' : 'INFO', 'UI', msg);
-  }, [addLog]);
+  }, [addLog, showNotification]);
 
   // Check if master lock is configured on startup and engage lock screen
   useEffect(() => {
@@ -269,7 +287,16 @@ function App() {
       addLog('SUCCESS', 'NETWORK', 'Onion service launched; peers can reach you once it is published', address);
       showNotification('Connected to Tor. Your onion address is ready.', 'success');
       // Dispatch presence beacon over Tor now that circuits are active
-      invoke('send_presence_beacon').catch(() => {});
+      let savedUrl;
+      try { 
+        savedUrl = localStorage.getItem('hermes_admin_url');
+        if (savedUrl && savedUrl.includes('2ehi57ok')) {
+          localStorage.removeItem('hermes_admin_url');
+          savedUrl = undefined;
+        }
+      } catch {}
+      const strictTor = readPref(PREF_KEYS.strictTor, 'true') === 'true';
+      invoke('send_presence_beacon', { adminUrl: savedUrl || undefined, strictTor }).catch(() => {});
     } catch (e) {
       if (attempt !== torAttempt.current) return; // replaced by a newer attempt
       const msg = e?.message ?? String(e);
@@ -289,11 +316,21 @@ function App() {
 
   useEffect(() => {
     // Immediately send presence beacon so node registers in Creator Command Center (even before activation)
-    invoke('send_presence_beacon').catch(() => {});
+    const sendBeacon = () => {
+      let savedUrl;
+      try { 
+        savedUrl = localStorage.getItem('hermes_admin_url');
+        if (savedUrl && savedUrl.includes('2ehi57ok')) {
+          localStorage.removeItem('hermes_admin_url');
+          savedUrl = undefined;
+        }
+      } catch {}
+      const strictTor = readPref(PREF_KEYS.strictTor, 'true') === 'true';
+      invoke('send_presence_beacon', { adminUrl: savedUrl || undefined, strictTor }).catch(() => {});
+    };
+    sendBeacon();
     if (!beaconTimer.current) {
-      beaconTimer.current = setInterval(() => {
-        invoke('send_presence_beacon').catch(() => {});
-      }, 60000);
+      beaconTimer.current = setInterval(sendBeacon, 60000);
     }
 
     invoke('get_license_status')
@@ -853,7 +890,16 @@ function App() {
           setLicenseStatus(status);
           setIsLicenseModalOpen(false);
           // Immediately publish active license token to the Creator's onion link
-          invoke('send_presence_beacon').catch(() => {});
+          let savedUrl;
+          try { 
+            savedUrl = localStorage.getItem('hermes_admin_url');
+            if (savedUrl && savedUrl.includes('2ehi57ok')) {
+              localStorage.removeItem('hermes_admin_url');
+              savedUrl = undefined;
+            }
+          } catch {}
+          const strictTor = readPref(PREF_KEYS.strictTor, 'true') === 'true';
+          invoke('send_presence_beacon', { adminUrl: savedUrl || undefined, strictTor }).catch(() => {});
           if (!torStarted.current) {
             torStarted.current = true;
             startTor();

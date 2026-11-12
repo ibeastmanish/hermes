@@ -18,6 +18,7 @@ Thumbs.db
 .agents/*
 !.agents/skills/
 .gemini/
+.codegraph/
 .serena/
 *.md
 !/README.md

@@ -822,13 +822,65 @@ pub struct LicenseStatusDto {
 }
 
 fn get_node_hwid_internal(app: &AppHandle) -> aura::licensing::NodeHwid {
-    let salt = if let Ok(app_dir) = app.path().app_data_dir() {
-        let salt_file = app_dir.join("hermes_hwid_salt.txt");
-        std::fs::read_to_string(salt_file).ok().map(|s| s.trim().to_string())
-    } else {
-        None
+    let read_salt = |p: PathBuf| -> Option<String> {
+        std::fs::read_to_string(p.join("hermes_hwid_salt.txt"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     };
+
+    let salt = app.path().app_data_dir().ok().and_then(&read_salt)
+        .or_else(|| app.path().app_local_data_dir().ok().and_then(&read_salt))
+        .or_else(|| std::env::current_dir().ok().and_then(&read_salt));
+
     aura::licensing::NodeHwid::current_with_salt(salt.as_deref())
+}
+
+fn load_local_crl(app: &AppHandle) -> std::collections::HashSet<String> {
+    let mut crl = std::collections::HashSet::new();
+    let read_crl = |dir: PathBuf| -> Option<String> {
+        std::fs::read_to_string(dir.join("hermes_revoked.crl")).ok()
+    };
+    let content = app.path().app_data_dir().ok().and_then(&read_crl)
+        .or_else(|| app.path().app_local_data_dir().ok().and_then(&read_crl))
+        .or_else(|| std::env::current_dir().ok().and_then(&read_crl));
+
+    if let Some(text) = content {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                crl.insert(trimmed.to_string());
+            }
+        }
+    }
+    crl
+}
+
+fn append_to_local_crl(app: &AppHandle, entries: &[String]) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut current = load_local_crl(app);
+    let mut added = false;
+    for entry in entries {
+        let clean = entry.trim();
+        if !clean.is_empty() && current.insert(clean.to_string()) {
+            added = true;
+        }
+    }
+    if !added {
+        return;
+    }
+
+    let serialized = current.into_iter().collect::<Vec<_>>().join("\n");
+    if let Ok(app_dir) = app.path().app_data_dir() {
+        let _ = std::fs::create_dir_all(&app_dir);
+        let _ = std::fs::write(app_dir.join("hermes_revoked.crl"), &serialized);
+    }
+    if let Ok(local_dir) = app.path().app_local_data_dir() {
+        let _ = std::fs::create_dir_all(&local_dir);
+        let _ = std::fs::write(local_dir.join("hermes_revoked.crl"), &serialized);
+    }
 }
 
 fn check_license_internal(app: &AppHandle) -> LicenseStatusDto {
@@ -849,8 +901,23 @@ fn check_license_internal(app: &AppHandle) -> LicenseStatusDto {
         },
     };
 
-    let license_path = app_dir.join("hermes_license.key");
-    let clock_path = app_dir.join("hermes_clock.state");
+    let (license_path, clock_path) = {
+        let app_lic = app_dir.join("hermes_license.key");
+        let app_clock = app_dir.join("hermes_clock.state");
+        if app_lic.exists() {
+            (app_lic, app_clock)
+        } else if let Ok(local_dir) = app.path().app_local_data_dir() {
+            let local_lic = local_dir.join("hermes_license.key");
+            let local_clock = local_dir.join("hermes_clock.state");
+            if local_lic.exists() {
+                (local_lic, local_clock)
+            } else {
+                (app_lic, app_clock)
+            }
+        } else {
+            (app_lic, app_clock)
+        }
+    };
 
     if !license_path.exists() {
         return LicenseStatusDto {
@@ -882,6 +949,31 @@ fn check_license_internal(app: &AppHandle) -> LicenseStatusDto {
             error: Some(format!("Failed to read license file: {e}")),
         },
     };
+
+    // Check Certificate Revocation List (CRL)
+    let crl = load_local_crl(app);
+    let lic_id_opt = aura::licensing::cert::LicenseVerifier::parse_lic_id(&token);
+    let is_revoked = crl.contains(&token)
+        || lic_id_opt.as_ref().map_or(false, |lid| crl.contains(lid));
+
+    if is_revoked {
+        let _ = std::fs::remove_file(&license_path);
+        if let Ok(local_dir) = app.path().app_local_data_dir() {
+            let _ = std::fs::remove_file(local_dir.join("hermes_license.key"));
+        }
+        return LicenseStatusDto {
+            is_licensed: false,
+            hwid: hwid.formatted,
+            lic_id: lic_id_opt,
+            tier: None,
+            expires_at: None,
+            remaining_seconds: None,
+            issued_at: None,
+            metadata: None,
+            token: None,
+            error: Some("This license certificate has been revoked by the Creator. Access permanently denied.".into()),
+        };
+    }
 
     let mut clock_state = aura::licensing::cert::ClockState::load_or_init(&clock_path);
     match aura::licensing::cert::LicenseVerifier::verify(&token, &hwid.formatted, &mut clock_state) {
@@ -922,21 +1014,26 @@ fn get_node_hwid(app: AppHandle) -> String {
 
 #[tauri::command]
 fn regenerate_node_hwid(app: AppHandle) -> Result<LicenseStatusDto, String> {
-    let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let _ = std::fs::create_dir_all(&app_dir);
-
     let new_salt = aura::licensing::generate_test_salt();
-    let salt_path = app_dir.join("hermes_hwid_salt.txt");
-    std::fs::write(&salt_path, &new_salt).map_err(|e| e.to_string())?;
 
-    let license_path = app_dir.join("hermes_license.key");
-    let clock_path = app_dir.join("hermes_clock.state");
-    let _ = std::fs::remove_file(license_path);
-    let _ = std::fs::remove_file(clock_path);
+    // Persist salt to app_data_dir
+    if let Ok(app_dir) = app.path().app_data_dir() {
+        let _ = std::fs::create_dir_all(&app_dir);
+        let _ = std::fs::write(app_dir.join("hermes_hwid_salt.txt"), &new_salt);
+        let _ = std::fs::remove_file(app_dir.join("hermes_license.key"));
+        let _ = std::fs::remove_file(app_dir.join("hermes_clock.state"));
+    }
+    // Also mirror to app_local_data_dir for environment parity
+    if let Ok(local_dir) = app.path().app_local_data_dir() {
+        let _ = std::fs::create_dir_all(&local_dir);
+        let _ = std::fs::write(local_dir.join("hermes_hwid_salt.txt"), &new_salt);
+        let _ = std::fs::remove_file(local_dir.join("hermes_license.key"));
+        let _ = std::fs::remove_file(local_dir.join("hermes_clock.state"));
+    }
 
     let hwid = aura::licensing::NodeHwid::current_with_salt(Some(&new_salt));
     log::info!(target: "hermes::licensing", "Regenerated new testing Node HWID: {}", hwid.formatted);
-    Ok(LicenseStatusDto {
+    let dto = LicenseStatusDto {
         is_licensed: false,
         hwid: hwid.formatted,
         lic_id: None,
@@ -947,22 +1044,27 @@ fn regenerate_node_hwid(app: AppHandle) -> Result<LicenseStatusDto, String> {
         metadata: None,
         token: None,
         error: Some("New Hardware ID generated. Please activate with a Creator License key for this HWID.".into()),
-    })
+    };
+    let _ = app.emit("license-status-changed", dto.clone());
+    Ok(dto)
 }
 
 #[tauri::command]
 fn reset_node_hwid(app: AppHandle) -> Result<LicenseStatusDto, String> {
-    let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let salt_path = app_dir.join("hermes_hwid_salt.txt");
-    let license_path = app_dir.join("hermes_license.key");
-    let clock_path = app_dir.join("hermes_clock.state");
-    let _ = std::fs::remove_file(salt_path);
-    let _ = std::fs::remove_file(license_path);
-    let _ = std::fs::remove_file(clock_path);
+    if let Ok(app_dir) = app.path().app_data_dir() {
+        let _ = std::fs::remove_file(app_dir.join("hermes_hwid_salt.txt"));
+        let _ = std::fs::remove_file(app_dir.join("hermes_license.key"));
+        let _ = std::fs::remove_file(app_dir.join("hermes_clock.state"));
+    }
+    if let Ok(local_dir) = app.path().app_local_data_dir() {
+        let _ = std::fs::remove_file(local_dir.join("hermes_hwid_salt.txt"));
+        let _ = std::fs::remove_file(local_dir.join("hermes_license.key"));
+        let _ = std::fs::remove_file(local_dir.join("hermes_clock.state"));
+    }
 
     let hwid = aura::licensing::NodeHwid::current();
     log::info!(target: "hermes::licensing", "Reset to native hardware HWID: {}", hwid.formatted);
-    Ok(LicenseStatusDto {
+    let dto = LicenseStatusDto {
         is_licensed: false,
         hwid: hwid.formatted,
         lic_id: None,
@@ -973,7 +1075,9 @@ fn reset_node_hwid(app: AppHandle) -> Result<LicenseStatusDto, String> {
         metadata: None,
         token: None,
         error: Some("Reverted to native Hardware ID. Please activate with a Creator License key.".into()),
-    })
+    };
+    let _ = app.emit("license-status-changed", dto.clone());
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -982,7 +1086,39 @@ fn get_license_status(app: AppHandle) -> LicenseStatusDto {
 }
 
 #[tauri::command]
-fn activate_license(token: String, app: AppHandle) -> Result<LicenseStatusDto, String> {
+async fn activate_license(token: String, app: AppHandle) -> Result<LicenseStatusDto, String> {
+    let clean_token = token.trim().trim_matches('"').trim_matches('\'').trim().to_string();
+    let crl = load_local_crl(&app);
+    let lic_id_opt = aura::licensing::cert::LicenseVerifier::parse_lic_id(&clean_token);
+
+    if crl.contains(&clean_token) {
+        return Err("This license certificate has been revoked by the Creator. Access permanently denied.".into());
+    }
+    if let Some(ref lid) = lic_id_opt {
+        if crl.contains(lid) {
+            return Err(format!("License certificate {lid} has been revoked by the Creator. Access permanently denied."));
+        }
+    }
+
+    // Rapid online CRL sync with Creator admin server if reachable
+    if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_millis(600)).build() {
+        if let Ok(res) = client.get("http://127.0.0.1:9090/api/licenses/revoked").send().await {
+            if let Ok(revoked_list) = res.json::<Vec<String>>().await {
+                if !revoked_list.is_empty() {
+                    append_to_local_crl(&app, &revoked_list);
+                    if revoked_list.contains(&clean_token) {
+                        return Err("This license certificate has been revoked by the Creator. Access permanently denied.".into());
+                    }
+                    if let Some(ref lid) = lic_id_opt {
+                        if revoked_list.contains(lid) {
+                            return Err(format!("License certificate {lid} has been revoked by the Creator. Access permanently denied."));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let hwid = get_node_hwid_internal(&app);
     let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let _ = std::fs::create_dir_all(&app_dir);
@@ -990,15 +1126,23 @@ fn activate_license(token: String, app: AppHandle) -> Result<LicenseStatusDto, S
     let clock_path = app_dir.join("hermes_clock.state");
 
     let mut clock_state = aura::licensing::cert::ClockState::load_or_init(&clock_path);
-    let result = aura::licensing::cert::LicenseVerifier::verify(&token, &hwid.formatted, &mut clock_state)
+    let result = aura::licensing::cert::LicenseVerifier::verify(&clean_token, &hwid.formatted, &mut clock_state)
         .map_err(|e| e.to_string())?;
 
     match result {
         aura::licensing::cert::VerificationResult::Valid { cert, remaining_seconds, tier } => {
-            let clean_token = token.trim().to_string();
+            let current_crl = load_local_crl(&app);
+            if current_crl.contains(&cert.lic_id) || current_crl.contains(&clean_token) {
+                return Err(format!("License certificate {} has been revoked by the Creator. Access permanently denied.", cert.lic_id));
+            }
             std::fs::write(&license_path, &clean_token).map_err(|e| e.to_string())?;
             let _ = clock_state.save(&clock_path);
-            Ok(LicenseStatusDto {
+            if let Ok(local_dir) = app.path().app_local_data_dir() {
+                let _ = std::fs::create_dir_all(&local_dir);
+                let _ = std::fs::write(local_dir.join("hermes_license.key"), &clean_token);
+                let _ = clock_state.save(local_dir.join("hermes_clock.state"));
+            }
+            let dto = LicenseStatusDto {
                 is_licensed: true,
                 hwid: hwid.formatted,
                 lic_id: Some(cert.lic_id),
@@ -1009,7 +1153,9 @@ fn activate_license(token: String, app: AppHandle) -> Result<LicenseStatusDto, S
                 metadata: Some(cert.metadata),
                 token: Some(clean_token),
                 error: None,
-            })
+            };
+            let _ = app.emit("license-status-changed", dto.clone());
+            Ok(dto)
         }
     }
 }
@@ -1028,8 +1174,40 @@ async fn process_admin_command(token: String, app: AppHandle) -> Result<String, 
             aura::licensing::execute_self_destruct(&app_dir, None);
         }
         aura::licensing::AdminAction::Lock => {
+            let mut revoked_entries = Vec::new();
+            if let Some(stripped) = cmd.reason.strip_prefix("REVOKED:") {
+                let lid = stripped.trim();
+                if !lid.is_empty() && lid != "ALL" && lid != "UNKNOWN" && lid != "SPECIFIED" {
+                    revoked_entries.push(lid.to_string());
+                }
+            }
+            if let Ok(tok) = std::fs::read_to_string(app_dir.join("hermes_license.key")) {
+                let clean = tok.trim().to_string();
+                if let Some(lid) = aura::licensing::cert::LicenseVerifier::parse_lic_id(&clean) {
+                    revoked_entries.push(lid);
+                }
+                revoked_entries.push(clean);
+            }
+            if let Ok(local_dir) = app.path().app_local_data_dir() {
+                if let Ok(tok) = std::fs::read_to_string(local_dir.join("hermes_license.key")) {
+                    let clean = tok.trim().to_string();
+                    if let Some(lid) = aura::licensing::cert::LicenseVerifier::parse_lic_id(&clean) {
+                        revoked_entries.push(lid);
+                    }
+                    revoked_entries.push(clean);
+                }
+            }
+            append_to_local_crl(&app, &revoked_entries);
+
             let license_path = app_dir.join("hermes_license.key");
             let _ = std::fs::remove_file(license_path);
+            if let Ok(local_dir) = app.path().app_local_data_dir() {
+                let _ = std::fs::remove_file(local_dir.join("hermes_license.key"));
+            }
+            let fresh_dto = check_license_internal(&app);
+            let _ = app.emit("license-revoked", fresh_dto.clone());
+            let _ = app.emit("license-status-changed", fresh_dto);
+            log::warn!(target: "hermes::licensing", "Node locked by Creator command: {}", cmd.reason);
             Ok(format!("Node locked: {}", cmd.reason))
         }
         aura::licensing::AdminAction::BroadcastMessage(msg) => {
@@ -1038,10 +1216,48 @@ async fn process_admin_command(token: String, app: AppHandle) -> Result<String, 
     }
 }
 
+async fn handle_admin_response(json_res: &serde_json::Value, app: &AppHandle) {
+    if let Some(revoked_arr) = json_res.get("revoked_lic_ids").and_then(|v| v.as_array()) {
+        let mut revoked_strings = Vec::new();
+        for v in revoked_arr {
+            if let Some(s) = v.as_str() {
+                let clean = s.trim();
+                if !clean.is_empty() {
+                    revoked_strings.push(clean.to_string());
+                }
+            }
+        }
+        if !revoked_strings.is_empty() {
+            append_to_local_crl(app, &revoked_strings);
+            let fresh = check_license_internal(app);
+            if !fresh.is_licensed {
+                let _ = app.emit("license-revoked", fresh.clone());
+                let _ = app.emit("license-status-changed", fresh);
+            }
+        }
+    }
+
+    if let Some(cmd_token) = json_res.get("admin_command").and_then(|v| v.as_str()) {
+        if !cmd_token.trim().is_empty() {
+            let _ = process_admin_command(cmd_token.to_string(), app.clone()).await;
+        }
+    }
+
+    if let Some(ota_val) = json_res.get("ota_offer") {
+        if !ota_val.is_null() {
+            if let Ok(offer) = serde_json::from_value::<aura::licensing::OtaOffer>(ota_val.clone()) {
+                if aura::licensing::verify_ota_offer(&offer, HERMES_VERSION_CODE).is_ok() {
+                    let _ = app.emit("ota-offer-available", offer);
+                }
+            }
+        }
+    }
+}
+
 pub const HERMES_VERSION: &str = "0.1.2";
 pub const HERMES_VERSION_CODE: u32 = 1;
-pub const DEFAULT_CREATOR_ADMIN_URL: &str = "http://2ehi57okv4j42dv3ntt5u6i4rg7apiibn3gnzvvoxxaizd5mjuvv7had.onion/api/presence/ping";
-pub const DEFAULT_CREATOR_ADMIN_BASE: &str = "http://2ehi57okv4j42dv3ntt5u6i4rg7apiibn3gnzvvoxxaizd5mjuvv7had.onion";
+pub const DEFAULT_CREATOR_ADMIN_URL: &str = "http://3x6czjdepeln4lp3edffs2fqkh75l4guuugfxom54uq5pvx5fkitiuqd.onion/api/presence/ping";
+pub const DEFAULT_CREATOR_ADMIN_BASE: &str = "http://3x6czjdepeln4lp3edffs2fqkh75l4guuugfxom54uq5pvx5fkitiuqd.onion";
 
 fn parse_onion_url(url: &str) -> Result<(String, u16, String), String> {
     let trimmed = url.trim();
@@ -1071,12 +1287,19 @@ fn parse_onion_url(url: &str) -> Result<(String, u16, String), String> {
 #[tauri::command]
 async fn send_presence_beacon(
     admin_url: Option<String>,
+    strict_tor: Option<bool>,
     state: tauri::State<'_, AppState>,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
     let hwid = get_node_hwid_internal(&app);
     let lic = check_license_internal(&app);
-    let target = admin_url.unwrap_or_else(|| DEFAULT_CREATOR_ADMIN_URL.to_string());
+    let target = match admin_url {
+        Some(ref u) if !u.trim().is_empty() && !u.contains("2ehi57ok") => u.clone(),
+        _ => DEFAULT_CREATOR_ADMIN_URL.to_string(),
+    };
+
+    let is_strict = strict_tor.unwrap_or(false)
+        || std::env::var("HERMES_STRICT_TOR").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
 
     let app_dir = app.path().app_data_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let health_status = if aura::licensing::check_recent_rollback(&app_dir).is_some() {
@@ -1108,51 +1331,47 @@ async fn send_presence_beacon(
             match node.post_onion_http(&host, port, &path, &payload_bytes).await {
                 Ok(resp_bytes) => {
                     if let Ok(json_res) = serde_json::from_slice::<serde_json::Value>(&resp_bytes) {
-                        if let Some(cmd_token) = json_res.get("admin_command").and_then(|v| v.as_str()) {
-                            let _ = process_admin_command(cmd_token.to_string(), app.clone()).await;
-                        }
-                        if let Some(ota_val) = json_res.get("ota_offer") {
-                            if !ota_val.is_null() {
-                                if let Ok(offer) = serde_json::from_value::<aura::licensing::OtaOffer>(ota_val.clone()) {
-                                    if aura::licensing::verify_ota_offer(&offer, HERMES_VERSION_CODE).is_ok() {
-                                        let _ = app.emit("ota-offer-available", offer);
-                                    }
-                                }
-                            }
-                        }
+                        handle_admin_response(&json_res, &app).await;
                         return Ok(json_res);
                     }
                     return Ok(serde_json::json!({ "status": "sent_over_tor" }));
                 }
                 Err(e) => {
-                    log::warn!(target: "hermes::admin", "Beacon over Tor failed: {e}");
+                    log::warn!(target: "hermes::admin", "Beacon over Tor to {target} failed: {e}");
+                    if is_strict {
+                        log::info!(target: "hermes::admin", "Strict Tor active: skipping localhost dev fallback.");
+                        return Ok(serde_json::json!({
+                            "status": "tor_failed",
+                            "error": format!("{e}"),
+                            "message": format!("Strict Tor active: failed to reach {target} over Tor ({e})")
+                        }));
+                    }
+                    log::debug!(target: "hermes::admin", "Beacon over Tor to {target} failed ({e}); checking local admin bridge...");
+                }
+            }
+        } else if is_strict {
+            log::info!(target: "hermes::admin", "Strict Tor active: Tor client is not started or still initializing circuits; skipping localhost fallback.");
+            return Ok(serde_json::json!({
+                "status": "tor_initializing",
+                "message": "Strict Tor active: Tor client is not running yet. Complete activation or wait for Tor circuits."
+            }));
+        }
+
+        if !is_strict {
+            // Localhost fallback for developer testing when onion route is establishing or local server is running
+            let local_fallback = "http://127.0.0.1:9090/api/presence/ping";
+            if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(2)).build() {
+                if let Ok(res) = client.post(local_fallback).json(&payload).send().await {
+                    if let Ok(json_res) = res.json::<serde_json::Value>().await {
+                        log::info!(target: "hermes::admin", "Beacon delivered via local dev admin bridge (127.0.0.1:9090)");
+                        handle_admin_response(&json_res, &app).await;
+                        return Ok(json_res);
+                    }
                 }
             }
         }
 
-        // Localhost fallback for developer testing when onion route is establishing or local server is running
-        let local_fallback = "http://127.0.0.1:9090/api/presence/ping";
-        if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(2)).build() {
-            if let Ok(res) = client.post(local_fallback).json(&payload).send().await {
-                if let Ok(json_res) = res.json::<serde_json::Value>().await {
-                    log::info!(target: "hermes::admin", "Beacon delivered via local dev admin bridge");
-                    if let Some(cmd_token) = json_res.get("admin_command").and_then(|v| v.as_str()) {
-                        let _ = process_admin_command(cmd_token.to_string(), app.clone()).await;
-                    }
-                    if let Some(ota_val) = json_res.get("ota_offer") {
-                        if !ota_val.is_null() {
-                            if let Ok(offer) = serde_json::from_value::<aura::licensing::OtaOffer>(ota_val.clone()) {
-                                if aura::licensing::verify_ota_offer(&offer, HERMES_VERSION_CODE).is_ok() {
-                                    let _ = app.emit("ota-offer-available", offer);
-                                }
-                            }
-                        }
-                    }
-                    return Ok(json_res);
-                }
-            }
-        }
-
+        log::debug!(target: "hermes::admin", "Admin endpoint not reachable on this cycle; Tor circuits establishing...");
         return Ok(serde_json::json!({ "status": "tor_connecting", "message": "Establishing Tor circuits to creator onion link..." }));
     }
 
@@ -1165,18 +1384,7 @@ async fn send_presence_beacon(
     match client.post(&target).json(&payload).send().await {
         Ok(res) => {
             if let Ok(json_res) = res.json::<serde_json::Value>().await {
-                if let Some(cmd_token) = json_res.get("admin_command").and_then(|v| v.as_str()) {
-                    let _ = process_admin_command(cmd_token.to_string(), app.clone()).await;
-                }
-                if let Some(ota_val) = json_res.get("ota_offer") {
-                    if !ota_val.is_null() {
-                        if let Ok(offer) = serde_json::from_value::<aura::licensing::OtaOffer>(ota_val.clone()) {
-                            if aura::licensing::verify_ota_offer(&offer, HERMES_VERSION_CODE).is_ok() {
-                                let _ = app.emit("ota-offer-available", offer);
-                            }
-                        }
-                    }
-                }
+                handle_admin_response(&json_res, &app).await;
                 return Ok(json_res);
             }
             Ok(serde_json::json!({ "status": "sent" }))

@@ -12,7 +12,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::licensing::cert::{CREATOR_PUBLIC_KEY_HEX, LEGACY_CREATOR_PUBLIC_KEY_HEX};
+use crate::licensing::cert::CREATOR_PUBLIC_KEY_HEX;
 
 /// Incoming OTA update offer payload from Creator Admin Command Center
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,23 +54,15 @@ pub fn verify_ota_offer(offer: &OtaOffer, local_version_code: u32) -> Result<(),
         .map_err(|_| "Signature must be 64 bytes".to_string())?;
     let signature = Signature::from_bytes(&sig_arr);
 
-    let allowed_pubkeys = [CREATOR_PUBLIC_KEY_HEX, LEGACY_CREATOR_PUBLIC_KEY_HEX];
-    let mut signature_valid = false;
+    let pub_bytes = hex::decode(CREATOR_PUBLIC_KEY_HEX)
+        .map_err(|e| format!("Failed to decode Creator public key: {e}"))?;
+    let pub_arr: [u8; 32] = pub_bytes
+        .try_into()
+        .map_err(|_| "Creator public key must be 32 bytes".to_string())?;
+    let vkey = VerifyingKey::from_bytes(&pub_arr)
+        .map_err(|e| format!("Invalid Creator verifying key: {e}"))?;
 
-    for key_hex in allowed_pubkeys {
-        if let Ok(pub_bytes) = hex::decode(key_hex) {
-            if let Ok(pub_arr) = <[u8; 32]>::try_from(pub_bytes.as_slice()) {
-                if let Ok(vkey) = VerifyingKey::from_bytes(&pub_arr) {
-                    if vkey.verify_strict(preimage.as_bytes(), &signature).is_ok() {
-                        signature_valid = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if !signature_valid {
+    if vkey.verify_strict(preimage.as_bytes(), &signature).is_err() {
         return Err("Creator Ed25519 digital signature verification failed".to_string());
     }
 

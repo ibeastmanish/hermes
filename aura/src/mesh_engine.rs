@@ -228,6 +228,15 @@ fn pt_search_dirs() -> Vec<PathBuf> {
     if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) {
         dirs.push(exe_dir);
     }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.clone());
+        dirs.push(cwd.join("binaries"));
+        dirs.push(cwd.join("src-tauri").join("binaries"));
+        dirs.push(cwd.join("pgp-ui").join("src-tauri").join("binaries"));
+        dirs.push(cwd.join("..").join("pgp-software").join("pgp-ui").join("src-tauri").join("binaries"));
+        dirs.push(cwd.join("target").join("debug"));
+        dirs.push(cwd.join("target").join("release"));
+    }
     if cfg!(debug_assertions) {
         const TOR_BROWSER_PT: &str = "Tor Browser.app/Contents/MacOS/Tor/PluggableTransports";
         dirs.push(PathBuf::from("/Applications").join(TOR_BROWSER_PT));
@@ -244,25 +253,34 @@ fn pt_search_dirs() -> Vec<PathBuf> {
 }
 
 fn find_lyrebird() -> Result<PathBuf> {
-    let name = format!("lyrebird{}", std::env::consts::EXE_SUFFIX);
-    pt_search_dirs()
-        .into_iter()
-        .map(|dir| dir.join(&name))
-        // fetch-sidecars.mjs leaves an empty placeholder when it could not download lyrebird.
-        .find(|p| p.metadata().map(|m| m.is_file() && m.len() > 0).unwrap_or(false))
-        .ok_or_else(|| {
-            if cfg!(debug_assertions) {
-                anyhow!(
-                    "Bridges need the lyrebird transport, which is missing. Run `npm run sidecars` \
-                     in pgp-ui (it needs to reach dist.torproject.org), then restart `npm run tauri dev`."
-                )
-            } else {
-                anyhow!(
-                    "Bridges need the lyrebird transport that ships with Hermes, \
-                     but it is missing from the install. Reinstall Hermes."
-                )
+    let names = [
+        format!("lyrebird{}", std::env::consts::EXE_SUFFIX),
+        format!("lyrebird-{}{}", std::env::consts::ARCH, std::env::consts::EXE_SUFFIX),
+        "lyrebird-x86_64-pc-windows-msvc.exe".to_string(),
+        "lyrebird-x86_64-apple-darwin".to_string(),
+        "lyrebird-aarch64-apple-darwin".to_string(),
+        "lyrebird-x86_64-unknown-linux-gnu".to_string(),
+    ];
+    let dirs = pt_search_dirs();
+    for dir in &dirs {
+        for name in &names {
+            let candidate = dir.join(name);
+            if candidate.metadata().map(|m| m.is_file() && m.len() > 0).unwrap_or(false) {
+                return Ok(candidate);
             }
-        })
+        }
+    }
+    if cfg!(debug_assertions) {
+        bail!(
+            "Bridges need the lyrebird transport, which is missing. Run `npm run sidecars` \
+             in pgp-ui (it needs to reach dist.torproject.org), then restart `npm run tauri dev`."
+        )
+    } else {
+        bail!(
+            "Bridges need the lyrebird transport that ships with Hermes, \
+             but it is missing from the install. Reinstall Hermes."
+        )
+    }
 }
 
 /// The transport named by a bridge line, or `None` for a plain (direct) bridge.
@@ -839,11 +857,15 @@ impl TorMeshNode {
 
     pub fn status(&self) -> TorStatus {
         let boot = self.client.bootstrap_status();
-        let maybe_netdir = self
-            .client
-            .dirmgr()
-            .ok()
-            .and_then(|dir| dir.netdir(Timeliness::Timely).ok());
+        let is_ready = self.is_bootstrapped();
+        let maybe_netdir = if is_ready {
+            self.client
+                .dirmgr()
+                .ok()
+                .and_then(|dir| dir.netdir(Timeliness::Timely).ok())
+        } else {
+            None
+        };
         let relays = maybe_netdir.as_ref().map(|netdir| netdir.relays().count());
         let rtt = self.last_rtt_ms.load(Ordering::Relaxed);
         let circuits_failing = self.circuit_check.load(Ordering::SeqCst) == 2;
@@ -961,7 +983,8 @@ impl TorMeshNode {
         }
     }
 
-    fn onion_state(&self) -> Option<String> {
+    /// The state of our onion service ("Reachable", "Publishing", "Broken", etc.)
+    pub fn onion_state(&self) -> Option<String> {
         use tor_hsservice::status::State;
         let svc = self.onion_service.lock().unwrap().clone()?;
         let status = svc.status();
@@ -1159,8 +1182,13 @@ impl TorMeshNode {
             .ok_or_else(|| anyhow!("No onion address was generated"))?;
         let addr = onion_id.display_unredacted().to_string();
 
+        *self.onion_address.lock().unwrap() = Some(addr.clone());
+        *self.onion_service.lock().unwrap() = Some(onion_svc.clone());
+
+        let service_keepalive = onion_svc;
         tokio::spawn(async move {
             use futures::StreamExt;
+            let _keepalive = service_keepalive;
             while let Some(rend_request) = rend_requests.next().await {
                 tokio::spawn(async move {
                     let Ok(mut stream_requests) = rend_request.accept().await else { return };
@@ -1227,6 +1255,86 @@ impl TorMeshNode {
         self.open_peer_stream_isolated(target_onion, Some(token)).await.map(drop)
     }
 
+    /// Reads an HTTP/1.1 response over an arbitrary AsyncRead stream without blocking indefinitely on socket EOF.
+    /// Parses headers for `Content-Length` and returns immediately when the full payload body is received.
+    async fn read_http_stream_response<R: tokio::io::AsyncRead + Unpin>(
+        stream: &mut R,
+        timeout_duration: Duration,
+        target: &str,
+    ) -> Result<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_length: Option<usize> = None;
+
+        let deadline = tokio::time::Instant::now() + timeout_duration;
+
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+
+            let n = match tokio::time::timeout(remaining, stream.read(&mut chunk)).await {
+                Ok(Ok(0)) => break, // EOF reached
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => return Err(e).context("Failed reading HTTP response"),
+                Err(_) => {
+                    bail!("Timed out reading HTTP response from {target}");
+                }
+            };
+
+            buf.extend_from_slice(&chunk[..n]);
+
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos);
+                    let header_str = String::from_utf8_lossy(&buf[..pos]);
+                    for line in header_str.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.to_ascii_lowercase().starts_with("content-length:") {
+                            if let Some((_, len_str)) = trimmed.split_once(':') {
+                                if let Ok(cl) = len_str.trim().parse::<usize>() {
+                                    content_length = Some(cl);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(pos) = header_end {
+                let body_received = buf.len() - (pos + 4);
+                if let Some(cl) = content_length {
+                    if body_received >= cl {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let pos = header_end.ok_or_else(|| anyhow!("Malformed HTTP response from {target}: missing header terminator"))?;
+        let header_str = String::from_utf8_lossy(&buf[..pos]);
+        let first_line = header_str.lines().next().unwrap_or_default();
+        if !first_line.contains("200") {
+            bail!("HTTP error from {target}: {first_line}");
+        }
+
+        let body = if let Some(cl) = content_length {
+            let total_needed = pos + 4 + cl;
+            if buf.len() > total_needed {
+                buf[pos + 4..total_needed].to_vec()
+            } else {
+                buf[pos + 4..].to_vec()
+            }
+        } else {
+            buf[pos + 4..].to_vec()
+        };
+
+        Ok(body)
+    }
+
     /// Sends an HTTP/1.1 POST request to a remote Onion Service over Tor and returns the response body bytes.
     pub async fn post_onion_http(
         &self,
@@ -1235,7 +1343,7 @@ impl TorMeshNode {
         path: &str,
         json_body: &[u8],
     ) -> Result<Vec<u8>> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
 
         let target = normalize_onion(target_onion)?;
         let connect_fut = self.client.connect((target.as_str(), port));
@@ -1254,25 +1362,7 @@ impl TorMeshNode {
         stream.write_all(json_body).await.context("Failed writing HTTP request body")?;
         stream.flush().await.context("Failed flushing HTTP request")?;
 
-        let mut resp_bytes = Vec::new();
-        tokio::time::timeout(Duration::from_secs(15), stream.read_to_end(&mut resp_bytes))
-            .await
-            .map_err(|_| anyhow!("Timed out reading HTTP response from {target}"))?
-            .context("Failed reading HTTP response")?;
-
-        let header_end = resp_bytes
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| anyhow!("Malformed HTTP response from {target}: missing header terminator"))?;
-
-        let header_str = String::from_utf8_lossy(&resp_bytes[..header_end]);
-        let first_line = header_str.lines().next().unwrap_or_default();
-        if !first_line.contains("200") {
-            bail!("HTTP error from {target}: {first_line}");
-        }
-
-        let body = resp_bytes[header_end + 4..].to_vec();
-        Ok(body)
+        Self::read_http_stream_response(&mut stream, Duration::from_secs(20), &target).await
     }
 
     /// Sends an HTTP/1.1 GET request to a remote Onion Service over Tor and returns the response body bytes.
@@ -1282,7 +1372,7 @@ impl TorMeshNode {
         port: u16,
         path: &str,
     ) -> Result<Vec<u8>> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
 
         let target = normalize_onion(target_onion)?;
         let connect_fut = self.client.connect((target.as_str(), port));
@@ -1299,25 +1389,7 @@ impl TorMeshNode {
         stream.write_all(req.as_bytes()).await.context("Failed writing HTTP GET headers")?;
         stream.flush().await.context("Failed flushing HTTP GET")?;
 
-        let mut resp_bytes = Vec::new();
-        tokio::time::timeout(Duration::from_secs(120), stream.read_to_end(&mut resp_bytes))
-            .await
-            .map_err(|_| anyhow!("Timed out downloading HTTP stream from {target}"))?
-            .context("Failed reading HTTP stream")?;
-
-        let header_end = resp_bytes
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| anyhow!("Malformed HTTP response from {target}: missing header terminator"))?;
-
-        let header_str = String::from_utf8_lossy(&resp_bytes[..header_end]);
-        let first_line = header_str.lines().next().unwrap_or_default();
-        if !first_line.contains("200") {
-            bail!("HTTP error from {target}: {first_line}");
-        }
-
-        let body = resp_bytes[header_end + 4..].to_vec();
-        Ok(body)
+        Self::read_http_stream_response(&mut stream, Duration::from_secs(120), &target).await
     }
 
     /// Sends a direct message over the Tor circuit to a remote Onion Service with traffic padding

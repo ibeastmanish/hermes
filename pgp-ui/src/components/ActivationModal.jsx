@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { Shield, Key, Copy, Check, AlertCircle, Cpu, Lock, Sparkles, RefreshCw } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
+import LicenseErrorBanner from './LicenseErrorBanner';
+import { PREF_KEYS, readPref } from '../prefs';
 
 export default function ActivationModal({ isOpen, licenseStatus, onActivated, showNotification }) {
   const [tokenInput, setTokenInput] = useState('');
@@ -10,17 +12,20 @@ export default function ActivationModal({ isOpen, licenseStatus, onActivated, sh
   const [error, setError] = useState(licenseStatus?.error || '');
 
   useEffect(() => {
-    if (licenseStatus?.hwid) {
-      setHwid(licenseStatus.hwid);
-    } else {
-      invoke('get_node_hwid')
-        .then(res => setHwid(res))
-        .catch(err => console.error('Failed to get HWID:', err));
-    }
+    // Always query live HWID directly from Tauri backend to guarantee 100% parity with disk state
+    invoke('get_node_hwid')
+      .then(res => {
+        if (res) setHwid(res);
+      })
+      .catch(err => {
+        console.error('Failed to get HWID:', err);
+        if (licenseStatus?.hwid) setHwid(licenseStatus.hwid);
+      });
+
     if (licenseStatus?.error) {
       setError(licenseStatus.error);
     }
-  }, [licenseStatus]);
+  }, [isOpen, licenseStatus]);
 
   if (!isOpen) return null;
 
@@ -42,7 +47,16 @@ export default function ActivationModal({ isOpen, licenseStatus, onActivated, sh
       setHwid(newStatus.hwid);
       setError('');
       setTokenInput('');
-      invoke('send_presence_beacon').catch(() => {});
+      let savedUrl;
+      try { 
+        savedUrl = localStorage.getItem('hermes_admin_url');
+        if (savedUrl && savedUrl.includes('2ehi57ok')) {
+          localStorage.removeItem('hermes_admin_url');
+          savedUrl = undefined;
+        }
+      } catch {}
+      const strictTor = readPref(PREF_KEYS.strictTor, 'true') === 'true';
+      invoke('send_presence_beacon', { adminUrl: savedUrl || undefined, strictTor }).catch(() => {});
       if (showNotification) showNotification(`Generated new Node HWID: ${newStatus.hwid}`, 'success');
     } catch (e) {
       setError(String(e));
@@ -231,20 +245,7 @@ export default function ActivationModal({ isOpen, licenseStatus, onActivated, sh
 
           {/* Error Banner */}
           {error && (
-            <div style={{
-              background: 'var(--error-wash, rgba(226, 102, 63, 0.14))',
-              border: '1px solid var(--error-line, rgba(226, 102, 63, 0.3))',
-              borderRadius: '8px',
-              padding: '0.75rem',
-              color: 'var(--error, #e2663f)',
-              fontSize: '0.8rem',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '0.5rem'
-            }}>
-              <AlertCircle size={16} style={{ flexShrink: 0 }} />
-              <span>{error}</span>
-            </div>
+            <LicenseErrorBanner error={error} />
           )}
 
           {/* Action Button */}

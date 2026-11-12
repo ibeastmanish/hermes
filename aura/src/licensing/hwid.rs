@@ -74,34 +74,76 @@ fn format_hwid(digest: &[u8; 32]) -> String {
 }
 
 #[cfg(windows)]
-fn get_raw_hardware_telemetry() -> String {
-    let machine_guid = get_windows_machine_guid().unwrap_or_else(|| "UNKNOWN_GUID".into());
-    let cpu_info = get_cpu_telemetry();
-    let volume_serial = get_system_volume_serial().unwrap_or(0xCAFE_BABE);
+static RAW_TELEMETRY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-    format!("GUID={machine_guid};CPU={cpu_info};VOL={volume_serial:08X}")
+#[cfg(windows)]
+fn get_raw_hardware_telemetry() -> &'static str {
+    RAW_TELEMETRY.get_or_init(|| {
+        let machine_guid = get_windows_machine_guid().unwrap_or_else(|| "UNKNOWN_GUID".into());
+        let cpu_info = get_cpu_telemetry();
+        let volume_serial = get_system_volume_serial().unwrap_or(0xCAFE_BABE);
+
+        format!("GUID={machine_guid};CPU={cpu_info};VOL={volume_serial:08X}")
+    })
 }
 
 #[cfg(not(windows))]
-fn get_raw_hardware_telemetry() -> String {
-    // Unix / macOS fallback for development and non-Windows environments
-    let machine_id = std::fs::read_to_string("/etc/machine-id")
-        .or_else(|_| std::fs::read_to_string("/var/lib/dbus/machine-id"))
-        .unwrap_or_else(|_| "NON_WINDOWS_DEV_MACHINE".into());
-    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into());
-    let cpu = get_cpu_telemetry();
+static RAW_TELEMETRY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-    format!("UNIX_ID={};HOST={};CPU={}", machine_id.trim(), host, cpu)
+#[cfg(not(windows))]
+fn get_raw_hardware_telemetry() -> &'static str {
+    RAW_TELEMETRY.get_or_init(|| {
+        // Unix / macOS fallback for development and non-Windows environments
+        let machine_id = std::fs::read_to_string("/etc/machine-id")
+            .or_else(|_| std::fs::read_to_string("/var/lib/dbus/machine-id"))
+            .unwrap_or_else(|_| "NON_WINDOWS_DEV_MACHINE".into());
+        let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into());
+        let cpu = get_cpu_telemetry();
+
+        format!("UNIX_ID={};HOST={};CPU={}", machine_id.trim(), host, cpu)
+    })
 }
 
 /// Extracts CPU model and feature bits using x86_64 __cpuid intrinsic.
 #[allow(unused_unsafe)]
 fn get_cpu_telemetry() -> String {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+        // Temporarily pin thread execution to Core 0 (mask 1) so that CPUID telemetry
+        // is 100% deterministic and invariant across Intel Hybrid (P-core vs E-core)
+        // architectures and multi-threaded invocations.
+        let prev_mask = SetThreadAffinityMask(GetCurrentThread(), 1);
+
+        use core::arch::x86_64::__cpuid;
+        let id0 = __cpuid(0);
+        let id1 = __cpuid(1);
+
+        if prev_mask != 0 {
+            SetThreadAffinityMask(GetCurrentThread(), prev_mask);
+        }
+
+        // Bits 24-31 of EBX represent the Initial APIC ID, which varies depending
+        // on which logical CPU core/thread executes the instruction. Mask it out to ensure
+        // a 100% deterministic, invariant hardware fingerprint across all CPU cores.
+        let stable_ebx = id1.ebx & 0x00FF_FFFF;
+        format!(
+            "V={:08X}_{:08X}_{:08X};F={:08X}_{:08X}_{:08X}_{:08X}",
+            id0.ebx, id0.edx, id0.ecx,
+            id1.eax, stable_ebx, id1.ecx, id1.edx
+        )
+    }
+    #[cfg(all(not(windows), target_arch = "x86_64"))]
     unsafe {
         use core::arch::x86_64::__cpuid;
+        let id0 = __cpuid(0);
         let id1 = __cpuid(1);
-        format!("{:08X}_{:08X}_{:08X}_{:08X}", id1.eax, id1.ebx, id1.ecx, id1.edx)
+        let stable_ebx = id1.ebx & 0x00FF_FFFF;
+        format!(
+            "V={:08X}_{:08X}_{:08X};F={:08X}_{:08X}_{:08X}_{:08X}",
+            id0.ebx, id0.edx, id0.ecx,
+            id1.eax, stable_ebx, id1.ecx, id1.edx
+        )
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -157,9 +199,13 @@ fn get_windows_machine_guid() -> Option<String> {
             return None;
         }
 
-        // Convert wide characters to Rust String (stripping null terminators)
-        let len = (size as usize / std::mem::size_of::<u16>()).saturating_sub(1);
-        let guid = String::from_utf16_lossy(&buf[..len]);
+        let u16_len = (size as usize) / std::mem::size_of::<u16>();
+        let mut slice = &buf[..u16_len.min(buf.len())];
+        while let Some(&0) = slice.last() {
+            slice = &slice[..slice.len() - 1];
+        }
+
+        let guid = String::from_utf16_lossy(slice);
         let trimmed = guid.trim().to_uppercase();
         if trimmed.is_empty() {
             None

@@ -1,0 +1,139 @@
+name: Build Hermes Release (On-Demand)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Semantic Version String (e.g. 0.1.3)'
+        required: true
+        default: '0.1.3'
+      version_code:
+        description: 'Monotonic Version Code (e.g. 2)'
+        required: true
+        default: '2'
+      release_label:
+        description: 'Release Display Label'
+        required: false
+        default: 'Hermes Sovereign Release'
+      release_notes:
+        description: 'Release Notes / Changelog'
+        required: false
+        default: 'On-demand production release compiled via GitHub Actions'
+      publish_release:
+        description: 'Create Official GitHub Release tag & asset?'
+        type: boolean
+        default: true
+
+jobs:
+  build-windows:
+    name: Build Windows x86_64 Release
+    runs-on: windows-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: 'pgp-ui/package-lock.json'
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            pgp-ui/src-tauri -> pgp-ui/src-tauri/target
+            aura -> aura/target
+
+      - name: Install Frontend Dependencies
+        working-directory: pgp-ui
+        run: npm ci
+
+      - name: Build Tauri Desktop Binary
+        working-directory: pgp-ui
+        run: npm run tauri build
+
+      - name: Package & Hash Release Executable
+        id: package
+        shell: pwsh
+        run: |
+          $ver = "${{ github.event.inputs.version }}"
+          $vc = "${{ github.event.inputs.version_code }}"
+          $destExe = "hermes_app_${ver}.exe"
+
+          # Locate the compiled standalone executable
+          $targetDir = "pgp-ui/src-tauri/target/release"
+          $exe = Get-ChildItem -Path $targetDir -Filter "Hermes.exe" -Recurse | Select-Object -First 1
+          if (-not $exe) {
+            $exe = Get-ChildItem -Path $targetDir -Filter "*.exe" | Where-Object { 
+              $_.Name -notlike "*setup*" -and 
+              $_.Name -notlike "*build*" -and 
+              $_.Name -notlike "*cargo*" 
+            } | Select-Object -First 1
+          }
+
+          if (-not $exe) {
+            Write-Error "Failed to locate compiled Hermes desktop executable in $targetDir"
+            exit 1
+          }
+
+          Copy-Item -Path $exe.FullName -Destination $destExe -Force
+          $sha256 = (Get-FileHash -Path $destExe -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $destExe).Length
+
+          Write-Host "=========================================="
+          Write-Host "Hermes Binary Successfully Packaged!"
+          Write-Host "Filename: $destExe"
+          Write-Host "Version: $ver (VC: $vc)"
+          Write-Host "File Size: $size bytes"
+          Write-Host "SHA-256: $sha256"
+          Write-Host "=========================================="
+
+          # Output to GitHub Actions environment
+          echo "filename=$destExe" >> $env:GITHUB_OUTPUT
+          echo "sha256=$sha256" >> $env:GITHUB_OUTPUT
+          echo "size=$size" >> $env:GITHUB_OUTPUT
+
+      - name: Upload Build Artifact (Archive)
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermes-v${{ github.event.inputs.version }}-windows
+          path: ${{ steps.package.outputs.filename }}
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ github.event.inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.event.inputs.version }}
+          name: Hermes v${{ github.event.inputs.version }}
+          draft: false
+          prerelease: false
+          body: |
+            ## Hermes v${{ github.event.inputs.version }} (Version Code: ${{ github.event.inputs.version_code }})
+            
+            **Release Label**: ${{ github.event.inputs.release_label }}
+            
+            ### Release Notes:
+            ${{ github.event.inputs.release_notes }}
+            
+            ---
+            ### Cryptographic Integrity & Verification:
+            * **Filename**: `${{ steps.package.outputs.filename }}`
+            * **File Size**: `${{ steps.package.outputs.size }} bytes`
+            * **SHA-256 Digest**: `${{ steps.package.outputs.sha256 }}`
+            * **Distribution Network**: Tor Hidden Service (`3x6czjdepeln4lp3edffs2fqkh75l4guuugfxom54uq5pvx5fkitiuqd.onion`)
+            * **Creator Digital Signature**: Enforced via Hermes Admin Command Center & Ed25519 Sovereign Keystore
+          files: ${{ steps.package.outputs.filename }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

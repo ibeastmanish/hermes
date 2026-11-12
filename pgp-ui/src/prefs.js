@@ -16,10 +16,15 @@ export const PREF_KEYS = {
   transferCircuits: 'hermes_transfer_circuits', // '1' | '2' | '3' | '4'
   downloadDir: 'hermes_download_dir',           // custom save directory
   keepAlive: 'hermes_keep_alive',               // 'true' | 'false' (chat background persistence)
+  strictTor: 'hermes_strict_tor_beacon',        // 'true' | 'false' (strictly wait for Tor; disable localhost:9090 fallback)
 };
 
 export const BUILTIN_BRIDGE_TYPES = ['obfs4', 'snowflake'];
 export const TRANSFER_MODES = ['standard', 'turbo', 'fountain'];
+
+export function isStrictTorBeacon() {
+  return readPref(PREF_KEYS.strictTor, 'true') === 'true';
+}
 
 export function readPref(key, fallback) {
   try {
