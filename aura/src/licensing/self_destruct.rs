@@ -8,7 +8,7 @@
 use std::path::Path;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use crate::licensing::cert::CREATOR_PUBLIC_KEY_HEX;
+use crate::licensing::cert::creator_public_key_hex;
 
 /// Administrative actions that can be commanded by the Creator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,7 +90,7 @@ pub fn verify_admin_command(
     let signature = Signature::from_bytes(&sig_array);
     let preimage = payload.canonical_bytes();
 
-    let pub_bytes = hex::decode(CREATOR_PUBLIC_KEY_HEX)
+    let pub_bytes = hex::decode(creator_public_key_hex())
         .map_err(|e| format!("Failed to decode Creator public key: {e}"))?;
     let pub_arr: [u8; 32] = pub_bytes
         .try_into()
@@ -171,15 +171,15 @@ pub fn execute_self_destruct(app_data_dir: &Path, exe_path: Option<&Path>) -> ! 
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x08000000;
-            let exe_str = exe.display().to_string();
-            let cmd_str = format!(
-                "ping 127.0.0.1 -n 2 > nul & del /f /q \"{}\"",
-                exe_str
-            );
-            let _ = std::process::Command::new("cmd.exe")
-                .args(["/C", &cmd_str])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
+            if let Ok(canon_exe) = std::fs::canonicalize(&exe) {
+                if canon_exe.is_file() {
+                    let _ = std::process::Command::new("cmd.exe")
+                        .args(["/C", "timeout /t 2 /nobreak > nul & del /f /q \"%HERMES_PURGE_EXE%\""])
+                        .env("HERMES_PURGE_EXE", &canon_exe)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                }
+            }
         }
 
         #[cfg(not(windows))]

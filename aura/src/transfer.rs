@@ -1,13 +1,15 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
+use futures::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, SeekFrom};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex, Notify};
 use arti_client::DataStream;
 
 use crate::{constant_time_eq, sign_message, verify_message, PrivateKey, PublicKey};
@@ -48,8 +50,26 @@ pub const TOR_CELL_DATA_LEN: usize = 498;
 /// Idle read timeout for a chunk frame (30 seconds).
 pub const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Approval timeout waiting for recipient user Accept/Decline confirmation (120 seconds).
+pub const MANIFEST_APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Maximum retransmission attempts per chunk before failing a transfer.
 pub const MAX_CHUNK_RETRIES: usize = 5;
+
+/// User approval decision returned before any disk allocation occurs on incoming transfers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncomingTransferDecision {
+    Accept,
+    Decline,
+}
+
+/// Async future resolved once the local user accepts or declines an incoming transfer manifest.
+pub type TransferApprovalFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = IncomingTransferDecision> + Send>>;
+
+/// Asynchronous gate invoked after manifest cryptographic verification and before creating files/directories.
+pub type TransferApprovalCallback =
+    Box<dyn FnOnce(&TransferManifest) -> TransferApprovalFuture + Send>;
 
 /// Transfer mode negotiation options for Hermes transfers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,23 +155,15 @@ impl TransferManifest {
     /// Strictly rejects self-signed manifests by requiring expected_sender.
     /// Enforces size bounds on file_len, chunk_size, and chunk counts against resource exhaustion.
     pub fn verify(&self, expected_sender: Option<&PublicKey>) -> Result<()> {
-        let pubkey_holder;
-        let pubkey = match expected_sender {
-            Some(p) => {
-                if !self.sender_pubkey.is_empty() && !constant_time_eq(&self.sender_pubkey, &p.bytes) {
-                    bail!("Manifest sender_pubkey mismatch with expected peer certificate");
-                }
-                p
-            }
-            None => {
-                if !self.sender_pubkey.is_empty() {
-                    pubkey_holder = PublicKey { bytes: self.sender_pubkey.clone() };
-                    &pubkey_holder
-                } else {
-                    bail!("Manifest verification rejected: expected_sender public key is required (self-signed manifests not accepted)");
-                }
-            }
-        };
+        let pubkey = expected_sender.ok_or_else(|| {
+            anyhow!(
+                "Manifest verification rejected for '{}': expected_sender public key is required (self-signed anonymous manifests are disallowed)",
+                self.filename
+            )
+        })?;
+        if !self.sender_pubkey.is_empty() && !constant_time_eq(&self.sender_pubkey, &pubkey.bytes) {
+            bail!("Manifest sender_pubkey mismatch with expected peer certificate");
+        }
 
         if self.signature.is_empty() {
             bail!("Transfer manifest missing cryptographic signature");
@@ -184,6 +196,66 @@ impl TransferManifest {
         }
         Ok(())
     }
+
+    /// Verifies an incoming manifest strictly against an allowlist of pinned peer public keys.
+    pub fn verify_against_contacts(&self, trusted_contacts: &[PublicKey]) -> Result<PublicKey> {
+        if self.sender_pubkey.is_empty() {
+            bail!(
+                "Rejected incoming transfer '{}': missing sender_pubkey",
+                self.filename
+            );
+        }
+        let matched = trusted_contacts
+            .iter()
+            .find(|pk| pk.bytes.len() == self.sender_pubkey.len() && constant_time_eq(&pk.bytes, &self.sender_pubkey))
+            .ok_or_else(|| {
+                anyhow!(
+                    "Rejected incoming transfer '{}': sender key is not registered in trusted contacts",
+                    self.filename
+                )
+            })?;
+        self.verify(Some(matched))?;
+        Ok(matched.clone())
+    }
+}
+
+/// Cryptographically authenticates an incoming manifest and obtains explicit local user approval
+/// BEFORE any directory creation, file handle creation, or disk pre-allocation occurs.
+/// Fail-closed: sends `FRAME_TYPE_TRANSFER_ABORT` if verification fails or no `Accept` decision is returned.
+async fn authorize_and_approve_manifest<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    manifest: &TransferManifest,
+    expected_sender: Option<&PublicKey>,
+    trusted_contacts: Option<&[PublicKey]>,
+    approval_gate: Option<TransferApprovalCallback>,
+) -> Result<PublicKey> {
+    let auth_res = match (expected_sender, trusted_contacts) {
+        (Some(expected), _) => manifest.verify(Some(expected)).map(|_| expected.clone()),
+        (None, Some(contacts)) => manifest.verify_against_contacts(contacts),
+        (None, None) => manifest.verify(None).map(|_| unreachable!()),
+    };
+
+    let verified_sender = match auth_res {
+        Ok(pk) => pk,
+        Err(e) => {
+            let _ = write_ack_frame(stream, FRAME_TYPE_TRANSFER_ABORT, &manifest.transfer_id, 0).await;
+            return Err(e);
+        }
+    };
+
+    let decision = match approval_gate {
+        Some(gate) => gate(manifest).await,
+        None => IncomingTransferDecision::Decline,
+    };
+    if decision != IncomingTransferDecision::Accept {
+        let _ = write_ack_frame(stream, FRAME_TYPE_TRANSFER_ABORT, &manifest.transfer_id, 0).await;
+        bail!(
+            "Incoming transfer '{}' was declined by user or lacked approval handler",
+            manifest.filename
+        );
+    }
+
+    Ok(verified_sender)
 }
 
 /// Live progress notification emitted during a transfer.
@@ -452,6 +524,140 @@ pub fn derive_transfer_auth_key(transfer_id: &[u8; 8], signature: &[u8], root_ha
     key
 }
 
+/// Marker trait allowing boxed bidirectional Tor or duplex streams to join an active parallel transfer coordinator.
+pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + ?Sized> AsyncReadWrite for T {}
+
+/// Shared hub routing incoming `FRAME_TYPE_CIRCUIT_JOIN` auxiliary streams to active Turbo/Fountain receivers.
+#[derive(Default)]
+pub struct IncomingParallelTransferHub {
+    active: std::sync::Mutex<HashMap<[u8; 8], ([u8; 32], mpsc::UnboundedSender<(u8, Box<dyn AsyncReadWrite>)>)>>,
+}
+
+impl IncomingParallelTransferHub {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(
+        &self,
+        transfer_id: [u8; 8],
+        auth_key: [u8; 32],
+    ) -> mpsc::UnboundedReceiver<(u8, Box<dyn AsyncReadWrite>)> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.active.lock().unwrap().insert(transfer_id, (auth_key, tx));
+        rx
+    }
+
+    pub fn unregister(&self, transfer_id: &[u8; 8]) {
+        self.active.lock().unwrap().remove(transfer_id);
+    }
+
+    /// Validates an auxiliary stream join MAC against active transfers and returns the transfer's join sink.
+    pub fn authorize_join(
+        &self,
+        transfer_id: &[u8; 8],
+        circuit_idx: u8,
+        provided_tag: &[u8; 16],
+    ) -> Option<mpsc::UnboundedSender<(u8, Box<dyn AsyncReadWrite>)>> {
+        let map = self.active.lock().unwrap();
+        let (auth_key, tx) = map.get(transfer_id)?;
+        let expected = compute_circuit_join_tag(auth_key, transfer_id, circuit_idx);
+        if constant_time_eq(&expected, provided_tag) {
+            Some(tx.clone())
+        } else {
+            None
+        }
+    }
+}
+
+struct TransferHubGuard<'a> {
+    hub: Option<&'a IncomingParallelTransferHub>,
+    transfer_id: [u8; 8],
+}
+
+impl Drop for TransferHubGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(hub) = self.hub {
+            hub.unregister(&self.transfer_id);
+        }
+    }
+}
+
+/// Validates and routes an incoming auxiliary parallel transfer stream (`HCTP FRAME_TYPE_CIRCUIT_JOIN`)
+/// to its active receiver coordinator.
+pub async fn receive_circuit_join_stream<S: AsyncReadWrite + 'static>(
+    mut stream: S,
+    hub: &IncomingParallelTransferHub,
+) -> Result<()> {
+    let mut buf = [0u8; 30];
+    tokio::time::timeout(CHUNK_IDLE_TIMEOUT, stream.read_exact(&mut buf))
+        .await
+        .map_err(|_| anyhow!("Timeout waiting for circuit join frame"))?
+        .context("Failed reading circuit join frame")?;
+
+    if buf[0..4] != CTP_FRAME_MAGIC || buf[4] != FRAME_TYPE_CIRCUIT_JOIN {
+        bail!("Expected HCTP FRAME_TYPE_CIRCUIT_JOIN (0x12)");
+    }
+    let mut transfer_id = [0u8; 8];
+    transfer_id.copy_from_slice(&buf[5..13]);
+    let circuit_idx = buf[13];
+    let mut auth_tag = [0u8; 16];
+    auth_tag.copy_from_slice(&buf[14..30]);
+
+    let Some(join_tx) = hub.authorize_join(&transfer_id, circuit_idx, &auth_tag) else {
+        let _ = write_ack_frame(&mut stream, FRAME_TYPE_TRANSFER_ABORT, &transfer_id, circuit_idx as u32).await;
+        bail!("Rejected unauthorized or expired parallel circuit join for {}", hex::encode(&transfer_id));
+    };
+
+    write_ack_frame(&mut stream, FRAME_TYPE_CIRCUIT_JOIN_ACK, &transfer_id, circuit_idx as u32).await?;
+    join_tx
+        .send((circuit_idx, Box::new(stream)))
+        .map_err(|_| anyhow!("Transfer coordinator closed before auxiliary circuit {circuit_idx} attached"))?;
+    Ok(())
+}
+
+/// Streaming Sha3-256 verification over a completed temp file before committing to disk.
+async fn verify_file_root_hash(path: &Path, expected_root: &[u8; 32]) -> Result<()> {
+    let mut check_file = File::open(path).await?;
+    let mut hasher = Sha3_256::new();
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let n = check_file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let mut computed_root = [0u8; 32];
+    computed_root.copy_from_slice(&hasher.finalize());
+    if !constant_time_eq(&computed_root, expected_root) {
+        let _ = tokio::fs::remove_file(path).await;
+        bail!("Whole-file integrity verification failed! Manifest root mismatch.");
+    }
+    Ok(())
+}
+
+/// Atomically renames `tmp_path` to `final_path` in `target_dir` with `name (1).ext` collision avoidance.
+async fn commit_unique_destination(tmp_path: &Path, target_dir: &Path, final_path: &Path) -> Result<PathBuf> {
+    let mut unique_final_path = final_path.to_path_buf();
+    let stem = final_path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = final_path.extension().and_then(|s| s.to_str());
+    let mut counter = 1usize;
+    while tokio::fs::try_exists(&unique_final_path).await.unwrap_or(false) {
+        let new_name = match ext {
+            Some(e) => format!("{stem} ({counter}).{e}"),
+            None => format!("{stem} ({counter})"),
+        };
+        unique_final_path = target_dir.join(new_name);
+        counter += 1;
+    }
+    tokio::fs::rename(tmp_path, &unique_final_path)
+        .await
+        .with_context(|| format!("Failed committing {} to {}", tmp_path.display(), unique_final_path.display()))?;
+    Ok(unique_final_path)
+}
+
 /// Computes an authenticated 16-byte join tag for auxiliary Turbo transfer circuits.
 pub fn compute_circuit_join_tag(auth_key: &[u8; 32], transfer_id: &[u8; 8], circuit_idx: u8) -> [u8; 16] {
     let mut hasher = Sha3_256::new();
@@ -652,12 +858,13 @@ pub trait TransferEngine: Send + Sync {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'a,
         P: Fn(TransferProgress) + Send + Sync + 'static;
 
-    /// Receives a file from the stream and verifies integrity before committing to disk.
+    /// Receives a file from the stream and verifies integrity + explicit user approval before committing to disk.
     fn recv_file<'a, S, P>(
         &'a self,
         stream: &'a mut S,
         target_dir: &'a Path,
         expected_sender: Option<&'a PublicKey>,
+        approval_gate: Option<TransferApprovalCallback>,
         progress_callback: Option<P>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(TransferManifest, PathBuf, TransferStats)>> + Send + 'a>>
     where
@@ -795,9 +1002,12 @@ impl StandardEngine {
         };
         manifest.sign(signing_privkey, passphrase)?;
 
-        // 2. Dispatch Manifest and await ACK
+        // 2. Dispatch Manifest and await ACK (allowing up to MANIFEST_APPROVAL_TIMEOUT for recipient decision)
         write_manifest_frame(stream, &manifest).await?;
-        let (ack_type, _) = read_ack_frame(stream, &transfer_id, CHUNK_IDLE_TIMEOUT).await?;
+        let (ack_type, _) = read_ack_frame(stream, &transfer_id, MANIFEST_APPROVAL_TIMEOUT).await?;
+        if ack_type == FRAME_TYPE_TRANSFER_ABORT {
+            bail!("Recipient declined incoming transfer '{}'", manifest.filename);
+        }
         if ack_type != FRAME_TYPE_MANIFEST_ACK {
             bail!("Receiver rejected transfer manifest with frame type 0x{:02x}", ack_type);
         }
@@ -876,10 +1086,13 @@ impl StandardEngine {
     }
 
     /// Associated function executing sequential receive without borrowing an engine instance.
+    /// Verifies manifest signature and awaits user approval BEFORE creating directories or pre-allocating disk.
     pub async fn execute_recv<S, P>(
         stream: &mut S,
         target_dir: &Path,
         expected_sender: Option<&PublicKey>,
+        trusted_contacts: Option<&[PublicKey]>,
+        approval_gate: Option<TransferApprovalCallback>,
         progress_callback: Option<P>,
     ) -> Result<(TransferManifest, PathBuf, TransferStats)>
     where
@@ -888,16 +1101,37 @@ impl StandardEngine {
     {
         let start_time = Instant::now();
 
-        // 1. Read and verify Manifest
+        // 1. Read, cryptographically verify, and request user approval BEFORE touching disk
         let manifest = read_manifest_frame(stream, CHUNK_IDLE_TIMEOUT).await?;
-        manifest.verify(expected_sender)?;
+        authorize_and_approve_manifest(
+            stream,
+            &manifest,
+            expected_sender,
+            trusted_contacts,
+            approval_gate,
+        )
+        .await?;
 
+        Self::execute_recv_after_manifest(stream, target_dir, manifest, start_time, progress_callback).await
+    }
+
+    async fn execute_recv_after_manifest<S, P>(
+        stream: &mut S,
+        target_dir: &Path,
+        manifest: TransferManifest,
+        start_time: Instant,
+        progress_callback: Option<P>,
+    ) -> Result<(TransferManifest, PathBuf, TransferStats)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+        P: Fn(TransferProgress) + Send + Sync + 'static,
+    {
         let transfer_id = manifest.transfer_id;
         let sanitized_name = sanitize_filename(&manifest.filename);
         let final_path = target_dir.join(&sanitized_name);
         let tmp_path = target_dir.join(format!("{}.tmp", hex::encode(&transfer_id)));
 
-        // 2. Pre-allocate disk file
+        // 2. Pre-allocate disk file (only after verification & Accept approval)
         tokio::fs::create_dir_all(target_dir).await?;
         let mut file = File::create(&tmp_path).await
             .with_context(|| format!("Failed creating temporary transfer sink: {}", tmp_path.display()))?;
@@ -982,52 +1216,10 @@ impl StandardEngine {
             bail!("Expected TRANSFER_DONE (0x30), received 0x{:02x}", done_type);
         }
 
-        // 6. Final Whole-File Integrity Verification
+        // 6. Final Whole-File Integrity Verification & Atomic Commit
         drop(file);
-        let verify_tmp_path = tmp_path.clone();
-        let chunk_sz = manifest.chunk_size as usize;
-        let computed_root = tokio::task::spawn_blocking(move || -> Result<[u8; 32]> {
-            use std::fs::File;
-            use std::io::Read;
-            let mut check_file = File::open(&verify_tmp_path)
-                .with_context(|| format!("Failed opening {} for integrity check", verify_tmp_path.display()))?;
-            let mut whole_hasher = Sha3_256::new();
-            let mut check_buf = vec![0u8; chunk_sz];
-
-            loop {
-                let n = check_file.read(&mut check_buf)?;
-                if n == 0 {
-                    break;
-                }
-                whole_hasher.update(&check_buf[..n]);
-            }
-            let mut root = [0u8; 32];
-            root.copy_from_slice(&whole_hasher.finalize());
-            Ok(root)
-        })
-        .await
-        .map_err(|e| anyhow!("Integrity check task panicked: {e}"))??;
-
-        if !constant_time_eq(&computed_root, &manifest.root_hash) {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            bail!("Whole-file integrity verification failed! Manifest root mismatch.");
-        }
-
-        // 7. Atomic Commit: Rename .tmp to final path (with collision avoidance)
-        let mut unique_final_path = final_path.clone();
-        let stem = final_path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-        let ext = final_path.extension().and_then(|s| s.to_str());
-        let mut counter = 1;
-        while tokio::fs::try_exists(&unique_final_path).await.unwrap_or(false) {
-            let new_name = match ext {
-                Some(e) => format!("{stem} ({counter}).{e}"),
-                None => format!("{stem} ({counter})"),
-            };
-            unique_final_path = target_dir.join(new_name);
-            counter += 1;
-        }
-        tokio::fs::rename(&tmp_path, &unique_final_path).await
-            .with_context(|| format!("Failed committing {} to {}", tmp_path.display(), unique_final_path.display()))?;
+        verify_file_root_hash(&tmp_path, &manifest.root_hash).await?;
+        let unique_final_path = commit_unique_destination(&tmp_path, target_dir, &final_path).await?;
 
         let elapsed = start_time.elapsed();
         let bytes_per_sec = if elapsed.as_secs_f64() > 0.0 {
@@ -1081,6 +1273,7 @@ impl TransferEngine for StandardEngine {
         stream: &'a mut S,
         target_dir: &'a Path,
         expected_sender: Option<&'a PublicKey>,
+        approval_gate: Option<TransferApprovalCallback>,
         progress_callback: Option<P>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(TransferManifest, PathBuf, TransferStats)>> + Send + 'a>>
     where
@@ -1088,7 +1281,15 @@ impl TransferEngine for StandardEngine {
         P: Fn(TransferProgress) + Send + Sync + 'static,
     {
         Box::pin(async move {
-            Self::execute_recv(stream, target_dir, expected_sender, progress_callback).await
+            Self::execute_recv(
+                stream,
+                target_dir,
+                expected_sender,
+                None,
+                approval_gate,
+                progress_callback,
+            )
+            .await
         })
     }
 }
@@ -1118,6 +1319,288 @@ impl TurboEngine {
             max_circuits: max_circuits.clamp(1, 4),
             default_bdp: 65536,
         }
+    }
+
+    /// Executes the receive pipeline for Turbo transfers (with manifest signature verification and user approval gate BEFORE disk I/O).
+    pub async fn execute_recv<S, P>(
+        stream: &mut S,
+        target_dir: &Path,
+        expected_sender: Option<&PublicKey>,
+        trusted_contacts: Option<&[PublicKey]>,
+        approval_gate: Option<TransferApprovalCallback>,
+        progress_callback: Option<P>,
+    ) -> Result<(TransferManifest, PathBuf, TransferStats)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+        P: Fn(TransferProgress) + Send + Sync + 'static,
+    {
+        let start_time = Instant::now();
+        let manifest = read_manifest_frame(stream, CHUNK_IDLE_TIMEOUT).await?;
+        authorize_and_approve_manifest(
+            stream,
+            &manifest,
+            expected_sender,
+            trusted_contacts,
+            approval_gate,
+        )
+        .await?;
+
+        Self::execute_recv_after_manifest(stream, target_dir, manifest, start_time, progress_callback).await
+    }
+
+    async fn execute_recv_after_manifest<S, P>(
+        stream: &mut S,
+        target_dir: &Path,
+        manifest: TransferManifest,
+        start_time: Instant,
+        progress_callback: Option<P>,
+    ) -> Result<(TransferManifest, PathBuf, TransferStats)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+        P: Fn(TransferProgress) + Send + Sync + 'static,
+    {
+        if manifest.mode != TransferMode::Turbo && manifest.mode != TransferMode::Standard {
+            bail!("Expected Turbo or Standard transfer manifest, got {:?}", manifest.mode);
+        }
+        if manifest.mode == TransferMode::Standard || manifest.max_circuits <= 1 {
+            return StandardEngine::execute_recv_after_manifest(stream, target_dir, manifest, start_time, progress_callback).await;
+        }
+        Self::execute_recv_parallel(stream, target_dir, manifest, start_time, None, progress_callback).await
+    }
+
+    /// Receives a Turbo transfer across primary `stream` plus any dynamically joined auxiliary circuits (`join_rx`).
+    pub async fn execute_recv_parallel<S, P>(
+        mut primary_stream: S,
+        target_dir: &Path,
+        manifest: TransferManifest,
+        start_time: Instant,
+        hub: Option<&IncomingParallelTransferHub>,
+        progress_callback: Option<P>,
+    ) -> Result<(TransferManifest, PathBuf, TransferStats)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+        P: Fn(TransferProgress) + Send + Sync + 'static,
+    {
+        if manifest.mode != TransferMode::Turbo && manifest.mode != TransferMode::Standard {
+            bail!("Expected Turbo or Standard transfer manifest, got {:?}", manifest.mode);
+        }
+
+        let transfer_id = manifest.transfer_id;
+        let sanitized_name = sanitize_filename(&manifest.filename);
+        let final_path = target_dir.join(&sanitized_name);
+        let tmp_path = target_dir.join(format!("{}.tmp", hex::encode(&transfer_id)));
+
+        tokio::fs::create_dir_all(target_dir).await?;
+        let file = File::create(&tmp_path).await
+            .with_context(|| format!("Failed creating temporary transfer sink: {}", tmp_path.display()))?;
+        file.set_len(manifest.file_len).await
+            .with_context(|| format!("Failed pre-allocating {} bytes on disk", manifest.file_len))?;
+
+        let auth_key = derive_transfer_auth_key(&transfer_id, &manifest.signature, &manifest.root_hash);
+        let mut join_rx = hub.map(|h| h.register(transfer_id, auth_key));
+        let _hub_guard = TransferHubGuard { hub, transfer_id };
+
+        // Acknowledge manifest after hub registration so auxiliary join streams can immediately attach
+        write_ack_frame(&mut primary_stream, FRAME_TYPE_MANIFEST_ACK, &transfer_id, 0).await?;
+
+        let total_chunks = manifest.total_chunks;
+        if total_chunks == 0 {
+            drop(file);
+            verify_file_root_hash(&tmp_path, &manifest.root_hash).await?;
+            let unique_final = commit_unique_destination(&tmp_path, target_dir, &final_path).await?;
+            return Ok((
+                manifest,
+                unique_final,
+                TransferStats {
+                    transfer_id,
+                    total_bytes: 0,
+                    total_chunks: 0,
+                    chunks_sent: 0,
+                    chunks_retransmitted: 0,
+                    elapsed: start_time.elapsed(),
+                    bytes_per_sec: 0.0,
+                    mode: TransferMode::Turbo,
+                },
+            ));
+        }
+
+        let shared_file = Arc::new(Mutex::new(file));
+        let received_chunks = Arc::new(Mutex::new(HashSet::<u32>::new()));
+        let bytes_received = Arc::new(AtomicU64::new(0));
+        let active_circuits = Arc::new(AtomicUsize::new(1));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let done_notify = Arc::new(Notify::new());
+        let manifest_arc = Arc::new(manifest.clone());
+        let progress_arc = Arc::new(progress_callback);
+
+        async fn run_turbo_worker<'a, W: AsyncRead + AsyncWrite + Unpin + Send>(
+            mut s: W,
+            manifest: Arc<TransferManifest>,
+            shared_file: Arc<Mutex<File>>,
+            received_chunks: Arc<Mutex<HashSet<u32>>>,
+            bytes_received: Arc<AtomicU64>,
+            active_circuits: Arc<AtomicUsize>,
+            done_flag: Arc<AtomicBool>,
+            done_notify: Arc<Notify>,
+            progress_cb: Arc<Option<impl Fn(TransferProgress) + Send + Sync + 'static>>,
+        ) {
+            let tid = manifest.transfer_id;
+            loop {
+                if done_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let read_res = tokio::select! {
+                    _ = done_notify.notified() => break,
+                    r = read_chunk_frame(&mut s, &tid, CHUNK_IDLE_TIMEOUT) => r,
+                };
+                let Ok((chunk_idx, _total, digest, payload)) = read_res else {
+                    break;
+                };
+                if chunk_idx as usize >= manifest.chunk_hashes.len() {
+                    let _ = write_ack_frame(&mut s, FRAME_TYPE_TRANSFER_ABORT, &tid, chunk_idx).await;
+                    break;
+                }
+                let mut hasher = Sha3_256::new();
+                hasher.update(&payload);
+                let mut actual_digest = [0u8; 32];
+                actual_digest.copy_from_slice(&hasher.finalize());
+                if !constant_time_eq(&actual_digest, &digest)
+                    || !constant_time_eq(&actual_digest, &manifest.chunk_hashes[chunk_idx as usize])
+                {
+                    let _ = write_ack_frame(&mut s, FRAME_TYPE_CHUNK_NEED, &tid, chunk_idx).await;
+                    continue;
+                }
+
+                let offset = chunk_idx as u64 * manifest.chunk_size as u64;
+                {
+                    let mut fl = shared_file.lock().await;
+                    if fl.seek(SeekFrom::Start(offset)).await.is_err()
+                        || fl.write_all(&payload).await.is_err()
+                        || fl.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
+
+                let (newly_done_count, is_complete) = {
+                    let mut set = received_chunks.lock().await;
+                    if set.insert(chunk_idx) {
+                        bytes_received.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                    }
+                    (set.len(), set.len() == manifest.total_chunks as usize)
+                };
+
+                if write_ack_frame(&mut s, FRAME_TYPE_CHUNK_ACK, &tid, chunk_idx).await.is_err() {
+                    break;
+                }
+
+                if let Some(ref cb) = *progress_cb {
+                    cb(TransferProgress {
+                        transfer_id: tid,
+                        bytes_transferred: bytes_received.load(Ordering::Relaxed),
+                        total_bytes: manifest.file_len,
+                        current_chunk: newly_done_count as u32,
+                        total_chunks: manifest.total_chunks,
+                        mode: TransferMode::Turbo,
+                        circuit_count: active_circuits.load(Ordering::Relaxed),
+                        is_complete,
+                    });
+                }
+
+                if is_complete {
+                    done_flag.store(true, Ordering::Release);
+                    done_notify.notify_waiters();
+                    break;
+                }
+            }
+        }
+
+        let mut workers: FuturesUnordered<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>> =
+            FuturesUnordered::new();
+        workers.push(Box::pin(run_turbo_worker(
+            primary_stream,
+            Arc::clone(&manifest_arc),
+            Arc::clone(&shared_file),
+            Arc::clone(&received_chunks),
+            Arc::clone(&bytes_received),
+            Arc::clone(&active_circuits),
+            Arc::clone(&done_flag),
+            Arc::clone(&done_notify),
+            Arc::clone(&progress_arc),
+        )));
+
+        while !done_flag.load(Ordering::Acquire) {
+            tokio::select! {
+                _ = done_notify.notified() => break,
+                joined = async {
+                    match join_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match joined {
+                        Some((_idx, aux_stream)) => {
+                            active_circuits.fetch_add(1, Ordering::Relaxed);
+                            workers.push(Box::pin(run_turbo_worker(
+                                aux_stream,
+                                Arc::clone(&manifest_arc),
+                                Arc::clone(&shared_file),
+                                Arc::clone(&received_chunks),
+                                Arc::clone(&bytes_received),
+                                Arc::clone(&active_circuits),
+                                Arc::clone(&done_flag),
+                                Arc::clone(&done_notify),
+                                Arc::clone(&progress_arc),
+                            )));
+                        }
+                        None => {
+                            join_rx = None;
+                        }
+                    }
+                }
+                w_res = workers.next() => {
+                    if w_res.is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        done_flag.store(true, Ordering::Release);
+        done_notify.notify_waiters();
+        while workers.next().await.is_some() {}
+
+        let count = received_chunks.lock().await.len();
+        if count != total_chunks as usize {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            bail!("Turbo transfer incomplete: received {count}/{total_chunks} chunks");
+        }
+
+        drop(shared_file);
+        verify_file_root_hash(&tmp_path, &manifest.root_hash).await?;
+        let unique_final_path = commit_unique_destination(&tmp_path, target_dir, &final_path).await?;
+        let elapsed = start_time.elapsed();
+        let file_len = manifest.file_len;
+        let bytes_per_sec = if elapsed.as_secs_f64() > 0.0 {
+            file_len as f64 / elapsed.as_secs_f64()
+        } else {
+            file_len as f64
+        };
+
+        Ok((
+            manifest,
+            unique_final_path,
+            TransferStats {
+                transfer_id,
+                total_bytes: file_len,
+                total_chunks,
+                chunks_sent: total_chunks,
+                chunks_retransmitted: 0,
+                elapsed,
+                bytes_per_sec,
+                mode: TransferMode::Turbo,
+            },
+        ))
     }
 }
 
@@ -1151,6 +1634,7 @@ impl TransferEngine for TurboEngine {
         stream: &'a mut S,
         target_dir: &'a Path,
         expected_sender: Option<&'a PublicKey>,
+        approval_gate: Option<TransferApprovalCallback>,
         progress_callback: Option<P>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(TransferManifest, PathBuf, TransferStats)>> + Send + 'a>>
     where
@@ -1158,7 +1642,15 @@ impl TransferEngine for TurboEngine {
         P: Fn(TransferProgress) + Send + Sync + 'static,
     {
         Box::pin(async move {
-            StandardEngine::execute_recv(stream, target_dir, expected_sender, progress_callback).await
+            Self::execute_recv(
+                stream,
+                target_dir,
+                expected_sender,
+                None,
+                approval_gate,
+                progress_callback,
+            )
+            .await
         })
     }
 
@@ -1218,9 +1710,12 @@ impl TransferEngine for TurboEngine {
             manifest.sign(signing_privkey, passphrase)?;
 
             write_manifest_frame(streams[0], &manifest).await?;
-            let (ack_type, _) = read_ack_frame(streams[0], &transfer_id, CHUNK_IDLE_TIMEOUT).await?;
+            let (ack_type, _) = read_ack_frame(streams[0], &transfer_id, MANIFEST_APPROVAL_TIMEOUT).await?;
+            if ack_type == FRAME_TYPE_TRANSFER_ABORT {
+                bail!("Recipient declined incoming Turbo transfer '{}'", manifest.filename);
+            }
             if ack_type != FRAME_TYPE_MANIFEST_ACK {
-                bail!("Receiver rejected Turbo manifest");
+                bail!("Receiver rejected Turbo manifest (frame 0x{:02x})", ack_type);
             }
 
             // 2. Auxiliary streams send FRAME_TYPE_CIRCUIT_JOIN with unguessable authenticated join tag
@@ -1339,6 +1834,25 @@ impl TransferEngine for TurboEngine {
 /// Eliminates tail latency, chunk bitmaps, and head-of-line blocking on lossy circuits.
 /// GF(2) Fountain Peeling and Elimination Decoder.
 /// Reconstructs K source symbols from any valid mix of systematic and repair symbols.
+#[inline]
+fn xor_in_place(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        let a = u64::from_ne_bytes(dst[i..i + 8].try_into().unwrap());
+        let b = u64::from_ne_bytes(src[i..i + 8].try_into().unwrap());
+        dst[i..i + 8].copy_from_slice(&(a ^ b).to_ne_bytes());
+        i += 8;
+    }
+    while i < n {
+        dst[i] ^= src[i];
+        i += 1;
+    }
+}
+
+/// GF(2) Fountain Peeling and Elimination Decoder.
+/// Reconstructs K source symbols from any valid mix of systematic and repair symbols
+/// using an iterative variable-to-equation index (`O(1)` peeling) and compact `u64`-packed Gaussian elimination.
 pub struct FountainDecoder {
     pub k: usize,
     pub symbol_size: usize,
@@ -1346,6 +1860,16 @@ pub struct FountainDecoder {
     pub num_solved: usize,
     /// Unsolved repair equations: (mask_bits, current_payload)
     pub repair_equations: Vec<(Vec<bool>, Vec<u8>)>,
+    /// Tracks which equation indices in `repair_equations` reference each variable column `0..k`.
+    var_to_eqs: Vec<Vec<usize>>,
+    /// Number of currently active (unsolved) variables remaining in each equation row.
+    eq_weights: Vec<usize>,
+    /// Number of repair equations indexed so far in `var_to_eqs` / `eq_weights`.
+    indexed_eqs: usize,
+    /// Pending variable substitutions awaiting iterative peeling.
+    peel_queue: VecDeque<usize>,
+    /// Equation count threshold after last elimination attempt.
+    last_solve_eqs: usize,
 }
 
 impl FountainDecoder {
@@ -1356,11 +1880,89 @@ impl FountainDecoder {
             source_symbols: vec![None; k],
             num_solved: 0,
             repair_equations: Vec::new(),
+            var_to_eqs: vec![Vec::new(); k],
+            eq_weights: Vec::new(),
+            indexed_eqs: 0,
+            peel_queue: VecDeque::new(),
+            last_solve_eqs: 0,
         }
     }
 
     pub fn is_complete(&self) -> bool {
         self.num_solved >= self.k
+    }
+
+    /// Ensures any equations pushed directly to `repair_equations` are registered in `var_to_eqs` / `eq_weights`.
+    fn sync_indexed_equations(&mut self) {
+        while self.indexed_eqs < self.repair_equations.len() {
+            let eq_idx = self.indexed_eqs;
+            let (ref mut mask, ref mut payload) = self.repair_equations[eq_idx];
+            if mask.len() != self.k {
+                mask.resize(self.k, false);
+            }
+            if payload.len() < self.symbol_size {
+                payload.resize(self.symbol_size, 0);
+            }
+            let mut weight = 0usize;
+            for col in 0..self.k {
+                if mask[col] {
+                    if let Some(ref known) = self.source_symbols[col] {
+                        xor_in_place(payload, known);
+                        mask[col] = false;
+                    } else {
+                        self.var_to_eqs[col].push(eq_idx);
+                        weight += 1;
+                    }
+                }
+            }
+            self.eq_weights.push(weight);
+            if weight == 1 {
+                if let Some(only_col) = mask.iter().position(|&b| b) {
+                    if self.source_symbols[only_col].is_none() {
+                        let solved_payload = payload.clone();
+                        mask[only_col] = false;
+                        self.eq_weights[eq_idx] = 0;
+                        self.source_symbols[only_col] = Some(solved_payload);
+                        self.num_solved += 1;
+                        self.peel_queue.push_back(only_col);
+                    }
+                }
+            }
+            self.indexed_eqs += 1;
+        }
+    }
+
+    /// Runs iterative O(1)-amortized belief-propagation peeling over `peel_queue` without recursion.
+    fn drain_peel_queue(&mut self) {
+        while let Some(solved_idx) = self.peel_queue.pop_front() {
+            let Some(solved_payload) = self.source_symbols[solved_idx].clone() else {
+                continue;
+            };
+            let eq_list = std::mem::take(&mut self.var_to_eqs[solved_idx]);
+            for eq_idx in eq_list {
+                let (ref mut mask, ref mut eq_payload) = self.repair_equations[eq_idx];
+                if !mask[solved_idx] {
+                    continue;
+                }
+                xor_in_place(eq_payload, &solved_payload);
+                mask[solved_idx] = false;
+                if self.eq_weights[eq_idx] > 0 {
+                    self.eq_weights[eq_idx] -= 1;
+                }
+                if self.eq_weights[eq_idx] == 1 {
+                    if let Some(next_col) = mask.iter().position(|&b| b) {
+                        if self.source_symbols[next_col].is_none() {
+                            let next_payload = eq_payload.clone();
+                            mask[next_col] = false;
+                            self.eq_weights[eq_idx] = 0;
+                            self.source_symbols[next_col] = Some(next_payload);
+                            self.num_solved += 1;
+                            self.peel_queue.push_back(next_col);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Ingests a symbol (systematic or repair).
@@ -1374,144 +1976,182 @@ impl FountainDecoder {
         }
 
         if (esi as usize) < self.k {
-            // Systematic source symbol
             let idx = esi as usize;
             if self.source_symbols[idx].is_some() {
-                return false; // Already known
+                return false;
             }
-            self.source_symbols[idx] = Some(payload.clone());
+            self.source_symbols[idx] = Some(payload);
             self.num_solved += 1;
-            self.peel_known(idx, &payload);
+            self.sync_indexed_equations();
+            self.peel_known(idx, &[]);
             return true;
         }
 
-        // Repair symbol (esi >= k): compute mask
+        self.sync_indexed_equations();
         let mut mask = FountainEngine::get_repair_mask(transfer_id, sbn, esi, self.k);
 
-        // Substitute already known source symbols into this equation
-        for i in 0..self.k {
-            if mask[i] {
+        let mut weight = 0usize;
+        for (i, bit) in mask.iter_mut().enumerate() {
+            if *bit {
                 if let Some(ref known) = self.source_symbols[i] {
-                    for j in 0..self.symbol_size {
-                        payload[j] ^= known[j];
-                    }
-                    mask[i] = false;
+                    xor_in_place(&mut payload, known);
+                    *bit = false;
+                } else {
+                    weight += 1;
                 }
             }
         }
 
-        let weight = mask.iter().filter(|&&b| b).count();
         if weight == 0 {
-            return false; // Redundant or fully cancelled
+            return false;
         }
         if weight == 1 {
             let solved_idx = mask.iter().position(|&b| b).unwrap();
             if self.source_symbols[solved_idx].is_none() {
-                self.source_symbols[solved_idx] = Some(payload.clone());
+                self.source_symbols[solved_idx] = Some(payload);
                 self.num_solved += 1;
-                self.peel_known(solved_idx, &payload);
+                self.peel_known(solved_idx, &[]);
                 return true;
             }
             return false;
         }
 
-        // Add to repair equations and attempt Gaussian elimination
+        let eq_idx = self.repair_equations.len();
+        for (col, &bit) in mask.iter().enumerate() {
+            if bit {
+                self.var_to_eqs[col].push(eq_idx);
+            }
+        }
+        self.eq_weights.push(weight);
         self.repair_equations.push((mask, payload));
-        self.solve_gaussian();
+        self.indexed_eqs += 1;
+
+        let active_eqs = self.eq_weights.iter().filter(|&&w| w > 0).count();
+        let remaining_unknowns = self.k.saturating_sub(self.num_solved);
+        if remaining_unknowns > 0
+            && active_eqs >= remaining_unknowns
+            && (self.repair_equations.len() - self.last_solve_eqs >= 8 || active_eqs == remaining_unknowns)
+        {
+            self.last_solve_eqs = self.repair_equations.len();
+            self.solve_gaussian();
+        }
         true
     }
 
     /// Peels newly discovered source symbol from all pending repair equations.
-    fn peel_known(&mut self, solved_idx: usize, solved_payload: &[u8]) {
-        let mut newly_solved = Vec::new();
-        for (mask, eq_payload) in self.repair_equations.iter_mut() {
-            if mask[solved_idx] {
-                for j in 0..self.symbol_size {
-                    eq_payload[j] ^= solved_payload[j];
-                }
-                mask[solved_idx] = false;
-                if mask.iter().filter(|&&b| b).count() == 1 {
-                    let next_idx = mask.iter().position(|&b| b).unwrap();
-                    newly_solved.push((next_idx, eq_payload.clone()));
-                }
-            }
-        }
-
-        for (idx, payload) in newly_solved {
-            if self.source_symbols[idx].is_none() {
-                self.source_symbols[idx] = Some(payload.clone());
-                self.num_solved += 1;
-                self.peel_known(idx, &payload);
-            }
-        }
+    fn peel_known(&mut self, solved_idx: usize, _solved_payload: &[u8]) {
+        self.sync_indexed_equations();
+        self.peel_queue.push_back(solved_idx);
+        self.drain_peel_queue();
     }
 
-    /// Performs GF(2) elimination over pending equations to resolve cycles.
-    fn solve_gaussian(&mut self) {
+    /// Performs compact bit-packed GF(2) elimination over only unresolved columns (`u64` words) to resolve cycles.
+    pub fn solve_gaussian(&mut self) {
+        self.sync_indexed_equations();
+        self.drain_peel_queue();
         if self.repair_equations.is_empty() || self.is_complete() {
             return;
         }
 
-        // 1. Substitute any currently known source symbols into pending equations
-        for i in 0..self.k {
-            if let Some(ref known) = self.source_symbols[i] {
-                let known_bytes = known.clone();
-                self.peel_known(i, &known_bytes);
-            }
-        }
-
-        if self.is_complete() {
+        let unknown_cols: Vec<usize> = (0..self.k)
+            .filter(|&c| self.source_symbols[c].is_none())
+            .collect();
+        let u = unknown_cols.len();
+        if u == 0 {
             return;
         }
 
-        let mut row = 0;
-        let mut col = 0;
-        let num_eqs = self.repair_equations.len();
+        let active_indices: Vec<usize> = (0..self.repair_equations.len())
+            .filter(|&idx| self.eq_weights.get(idx).copied().unwrap_or(0) > 0)
+            .collect();
+        if active_indices.len() < u {
+            return;
+        }
 
-        while row < num_eqs && col < self.k {
-            if self.source_symbols[col].is_some() {
-                col += 1;
-                continue;
+        let words = (u + 63) / 64;
+        let mut matrix: Vec<(Vec<u64>, Vec<u8>)> = Vec::with_capacity(active_indices.len());
+        for &eq_idx in &active_indices {
+            let (ref mask, ref payload) = self.repair_equations[eq_idx];
+            let mut bits = vec![0u64; words];
+            for (u_idx, &orig_col) in unknown_cols.iter().enumerate() {
+                if mask[orig_col] {
+                    bits[u_idx >> 6] |= 1u64 << (u_idx & 63);
+                }
             }
+            matrix.push((bits, payload.clone()));
+        }
 
-            // Find pivot
+        let num_eqs = matrix.len();
+        let mut pivot_rows: Vec<Option<usize>> = Vec::with_capacity(u);
+        let mut row = 0usize;
+
+        for u_col in 0..u {
+            let word = u_col >> 6;
+            let bit_mask = 1u64 << (u_col & 63);
             let mut pivot = None;
             for r in row..num_eqs {
-                if self.repair_equations[r].0[col] {
+                if (matrix[r].0[word] & bit_mask) != 0 {
                     pivot = Some(r);
                     break;
                 }
             }
-
-            if let Some(p) = pivot {
-                self.repair_equations.swap(row, p);
-                let (pivot_mask, pivot_payload) = self.repair_equations[row].clone();
-
-                for r in 0..num_eqs {
-                    if r != row && self.repair_equations[r].0[col] {
-                        for c in 0..self.k {
-                            self.repair_equations[r].0[c] ^= pivot_mask[c];
-                        }
-                        for j in 0..self.symbol_size {
-                            self.repair_equations[r].1[j] ^= pivot_payload[j];
-                        }
+            let Some(p) = pivot else {
+                pivot_rows.push(None);
+                continue;
+            };
+            matrix.swap(row, p);
+            let (pivot_bits, pivot_payload) = matrix[row].clone();
+            for r in 0..num_eqs {
+                if r != row && (matrix[r].0[word] & bit_mask) != 0 {
+                    for w in 0..words {
+                        matrix[r].0[w] ^= pivot_bits[w];
                     }
+                    xor_in_place(&mut matrix[r].1, &pivot_payload);
                 }
-
-                // Check if pivot became weight 1
-                if self.repair_equations[row].0.iter().filter(|&&b| b).count() == 1 {
-                    let target_idx = self.repair_equations[row].0.iter().position(|&b| b).unwrap();
-                    if self.source_symbols[target_idx].is_none() {
-                        let payload = self.repair_equations[row].1.clone();
-                        self.source_symbols[target_idx] = Some(payload.clone());
-                        self.num_solved += 1;
-                        self.peel_known(target_idx, &payload);
-                    }
-                }
-                row += 1;
             }
-            col += 1;
+            pivot_rows.push(Some(row));
+            row += 1;
+            if row >= num_eqs {
+                break;
+            }
         }
+
+        for (u_col, p_opt) in pivot_rows.iter().enumerate() {
+            let Some(r) = *p_opt else { continue };
+            let total_ones: u32 = matrix[r].0.iter().map(|w| w.count_ones()).sum();
+            if total_ones == 1 {
+                let orig_col = unknown_cols[u_col];
+                if self.source_symbols[orig_col].is_none() {
+                    self.source_symbols[orig_col] = Some(matrix[r].1.clone());
+                    self.num_solved += 1;
+                    self.peel_queue.push_back(orig_col);
+                }
+            }
+        }
+        self.drain_peel_queue();
+    }
+
+    /// Streams decoded source symbols sequentially to `file` and updates `whole_hasher` up to `block_byte_len`.
+    pub async fn write_block_to_file(
+        &self,
+        file: &mut File,
+        whole_hasher: &mut Sha3_256,
+        block_byte_len: usize,
+    ) -> Result<()> {
+        if !self.is_complete() {
+            bail!("Fountain decoder incomplete: solved {} / {} symbols", self.num_solved, self.k);
+        }
+        let mut written = 0usize;
+        for i in 0..self.k {
+            let sym = self.source_symbols[i].as_ref().ok_or_else(|| anyhow!("Missing symbol {i}"))?;
+            let take = (block_byte_len - written).min(sym.len());
+            if take > 0 {
+                file.write_all(&sym[..take]).await?;
+                whole_hasher.update(&sym[..take]);
+                written += take;
+            }
+        }
+        Ok(())
     }
 
     /// Reassembles the full file buffer up to `file_len` bytes.
@@ -1529,6 +2169,25 @@ impl FountainDecoder {
     }
 }
 
+/// Bounded source symbols per Fountain block (`sbn` in 0..255). Keeps RAM capped at ~2 MiB per block on typical transfers.
+pub const FOUNTAIN_MAX_BLOCK_SYMBOLS: usize = 1024;
+
+/// Partition total symbols into `(num_blocks, symbols_per_block)` fitting within `sbn: u8` (`<= 255`).
+pub fn partition_fountain_blocks(file_len: u64) -> (usize, usize) {
+    let total_k = if file_len == 0 {
+        0
+    } else {
+        ((file_len + FOUNTAIN_SYMBOL_SIZE as u64 - 1) / FOUNTAIN_SYMBOL_SIZE as u64) as usize
+    };
+    if total_k == 0 {
+        return (0, 0);
+    }
+    let min_sym_per_block = (total_k + 254) / 255;
+    let block_k = FOUNTAIN_MAX_BLOCK_SYMBOLS.max(min_sym_per_block);
+    let num_blocks = (total_k + block_k - 1) / block_k;
+    (num_blocks, block_k)
+}
+
 /// Fountain Hermes Transfer Engine: Rateless symbol streaming across 2-4 parallel circuits.
 /// Eliminates tail latency, chunk bitmaps, and head-of-line blocking on lossy circuits.
 pub struct FountainEngine {
@@ -1542,7 +2201,7 @@ impl Default for FountainEngine {
         Self {
             symbol_size: FOUNTAIN_SYMBOL_SIZE,
             max_circuits: 3,
-            redundancy_pct: 50, // 50% proactive repair symbols (survives losing 1 of 3 circuits)
+            redundancy_pct: 50,
         }
     }
 }
@@ -1556,36 +2215,102 @@ impl FountainEngine {
         }
     }
 
-    /// Computes deterministic XOR repair mask for a repair symbol with index `esi >= k`.
+    /// Computes deterministic XOR repair mask for a repair symbol with index `esi >= k`
+    /// using Counter-Mode SHA3-256 XOF `(transfer_id || sbn || esi || block_idx_u32)` over all `0..k` columns
+    /// (zero modulo-256 periodicity and full GF(2) rank via mixed Soliton + parity degrees).
     pub fn get_repair_mask(transfer_id: &[u8; 8], sbn: u8, esi: u32, k: usize) -> Vec<bool> {
-        let mut hasher = Sha3_256::new();
-        hasher.update(transfer_id);
-        hasher.update(&[sbn]);
-        hasher.update(&esi.to_be_bytes());
-        let seed = hasher.finalize();
+        if k == 0 {
+            return Vec::new();
+        }
+        if k <= 32 {
+            let mut hasher = Sha3_256::new();
+            hasher.update(b"hermes-fountain-xof-v2:");
+            hasher.update(transfer_id);
+            hasher.update(&[sbn]);
+            hasher.update(&esi.to_be_bytes());
+            hasher.update(&0u32.to_be_bytes());
+            let seed = hasher.finalize();
+
+            let mut mask = vec![false; k];
+            let mut count = 0usize;
+            for i in 0..k {
+                if (seed[i / 8] & (1 << (i % 8))) != 0 {
+                    mask[i] = true;
+                    count += 1;
+                }
+            }
+            if count < 2 && k >= 2 {
+                mask[0] = true;
+                mask[1] = true;
+            }
+            return mask;
+        }
+
+        let next_xof_block = |block_idx: u32| -> [u8; 32] {
+            let mut h = Sha3_256::new();
+            h.update(b"hermes-fountain-xof-v2:");
+            h.update(transfer_id);
+            h.update(&[sbn]);
+            h.update(&esi.to_be_bytes());
+            h.update(&block_idx.to_be_bytes());
+            h.finalize().into()
+        };
+
+        let mut block_idx = 0u32;
+        let mut block = next_xof_block(block_idx);
+        let mut word_off = 0usize;
+        let mut next_u32 = || -> u32 {
+            if word_off >= 32 {
+                block_idx += 1;
+                block = next_xof_block(block_idx);
+                word_off = 0;
+            }
+            let v = u32::from_be_bytes([
+                block[word_off],
+                block[word_off + 1],
+                block[word_off + 2],
+                block[word_off + 3],
+            ]);
+            word_off += 4;
+            v
+        };
+
+        let selector = next_u32() % 100;
+        let span = next_u32();
+        let target_deg = if selector < 10 {
+            2
+        } else if selector < 45 {
+            3 + (span as usize % 6)
+        } else if selector < 85 {
+            let mid = ((k as f64).log2().ceil() as usize * 2).clamp(8, 32);
+            8 + (span as usize % mid)
+        } else {
+            (k / 16).clamp(32, 96)
+        }
+        .min(k)
+        .max(2.min(k));
 
         let mut mask = vec![false; k];
-        let mut count = 0;
-        for i in 0..k {
-            let byte_idx = (i / 8) % 32;
-            let bit_idx = i % 8;
-            if (seed[byte_idx] & (1 << bit_idx)) != 0 {
-                mask[i] = true;
-                count += 1;
+        let mut placed = 0usize;
+        while placed < target_deg {
+            let mut col = (next_u32() as usize) % k;
+            while mask[col] {
+                col = (col + 1) % k;
             }
-        }
-        if count < 2 && k >= 2 {
-            mask[0] = true;
-            mask[1] = true;
+            mask[col] = true;
+            placed += 1;
         }
         mask
     }
 
     /// Executes the full receiver pipeline for Fountain rateless transfers.
+    /// Verifies manifest signature and awaits user approval BEFORE creating directories or pre-allocating disk.
     pub async fn execute_recv<S, P>(
         stream: &mut S,
         target_dir: &Path,
         expected_sender: Option<&PublicKey>,
+        trusted_contacts: Option<&[PublicKey]>,
+        approval_gate: Option<TransferApprovalCallback>,
         progress_callback: Option<P>,
     ) -> Result<(TransferManifest, PathBuf, TransferStats)>
     where
@@ -1594,10 +2319,48 @@ impl FountainEngine {
     {
         let start_time = Instant::now();
 
-        // 1. Read and verify Manifest
+        // 1. Read, verify, and get user approval BEFORE creating directories or allocating decoder state
         let manifest = read_manifest_frame(stream, CHUNK_IDLE_TIMEOUT).await?;
-        manifest.verify(expected_sender)?;
+        authorize_and_approve_manifest(
+            stream,
+            &manifest,
+            expected_sender,
+            trusted_contacts,
+            approval_gate,
+        )
+        .await?;
 
+        Self::execute_recv_after_manifest(stream, target_dir, manifest, start_time, progress_callback).await
+    }
+
+    async fn execute_recv_after_manifest<S, P>(
+        stream: &mut S,
+        target_dir: &Path,
+        manifest: TransferManifest,
+        start_time: Instant,
+        progress_callback: Option<P>,
+    ) -> Result<(TransferManifest, PathBuf, TransferStats)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+        P: Fn(TransferProgress) + Send + Sync + 'static,
+    {
+        Self::execute_recv_parallel(stream, target_dir, manifest, start_time, None, progress_callback).await
+    }
+
+    /// Streaming, bounded-memory, parallel Fountain receiver across primary stream + joined auxiliary circuits.
+    /// Sends `FRAME_TYPE_BLOCK_DONE` immediately upon each block's completion to halt rateless transmission.
+    pub async fn execute_recv_parallel<S, P>(
+        primary_stream: S,
+        target_dir: &Path,
+        manifest: TransferManifest,
+        start_time: Instant,
+        hub: Option<&IncomingParallelTransferHub>,
+        progress_callback: Option<P>,
+    ) -> Result<(TransferManifest, PathBuf, TransferStats)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+        P: Fn(TransferProgress) + Send + Sync + 'static,
+    {
         if manifest.mode != TransferMode::Fountain {
             bail!("Expected Fountain transfer manifest, got {:?}", manifest.mode);
         }
@@ -1608,78 +2371,229 @@ impl FountainEngine {
         let tmp_path = target_dir.join(format!("{}.tmp", hex::encode(&transfer_id)));
 
         tokio::fs::create_dir_all(target_dir).await?;
-
-        // 2. Acknowledge Manifest
-        write_ack_frame(stream, FRAME_TYPE_MANIFEST_ACK, &transfer_id, 0).await?;
+        let mut out_file = File::create(&tmp_path).await
+            .with_context(|| format!("Failed creating temporary Fountain sink: {}", tmp_path.display()))?;
 
         let auth_key = derive_transfer_auth_key(&transfer_id, &manifest.signature, &manifest.root_hash);
-        let k = (manifest.file_len as usize + FOUNTAIN_SYMBOL_SIZE - 1) / FOUNTAIN_SYMBOL_SIZE;
-        let mut decoder = FountainDecoder::new(k, FOUNTAIN_SYMBOL_SIZE);
+        let mut join_rx = if manifest.max_circuits > 1 {
+            hub.map(|h| h.register(transfer_id, auth_key))
+        } else {
+            None
+        };
+        let _hub_guard = TransferHubGuard { hub, transfer_id };
+
+        let (primary_rd, mut primary_wr) = tokio::io::split(primary_stream);
+
+        // Acknowledge manifest after hub registration so auxiliary join streams attach cleanly
+        write_ack_frame(&mut primary_wr, FRAME_TYPE_MANIFEST_ACK, &transfer_id, 0).await?;
+
+        let (num_blocks, block_k) = partition_fountain_blocks(manifest.file_len);
+        let total_symbols = if manifest.file_len == 0 {
+            0usize
+        } else {
+            ((manifest.file_len + FOUNTAIN_SYMBOL_SIZE as u64 - 1) / FOUNTAIN_SYMBOL_SIZE as u64) as usize
+        };
+
+        let mut whole_hasher = Sha3_256::new();
         let mut symbols_received = 0u32;
 
-        // 3. Receive symbols until decoder completes
-        while !decoder.is_complete() {
-            let (sbn, esi, payload, tag) = read_fountain_frame(stream, &transfer_id, CHUNK_IDLE_TIMEOUT).await?;
-
-            // Verify keyed MAC
-            let expected_tag = compute_symbol_auth_tag(&auth_key, &transfer_id, sbn, esi, &payload);
-            if !constant_time_eq(&tag, &expected_tag) {
-                // Drop forged or corrupted symbol
-                continue;
+        if num_blocks == 0 {
+            out_file.flush().await?;
+            drop(out_file);
+            let mut computed_root = [0u8; 32];
+            computed_root.copy_from_slice(&whole_hasher.finalize());
+            if !constant_time_eq(&computed_root, &manifest.root_hash) {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                bail!("Root hash mismatch on empty Fountain transfer");
             }
-
-            symbols_received += 1;
-            decoder.ingest_symbol(&transfer_id, sbn, esi, payload);
-
-            if let Some(ref cb) = progress_callback {
-                cb(TransferProgress {
+            let _ = write_ack_frame(&mut primary_wr, FRAME_TYPE_BLOCK_DONE, &transfer_id, 0).await;
+            let unique_final_path = commit_unique_destination(&tmp_path, target_dir, &final_path).await?;
+            return Ok((
+                manifest,
+                unique_final_path,
+                TransferStats {
                     transfer_id,
-                    bytes_transferred: (decoder.num_solved as u64 * FOUNTAIN_SYMBOL_SIZE as u64).min(manifest.file_len),
-                    total_bytes: manifest.file_len,
-                    current_chunk: decoder.num_solved as u32,
-                    total_chunks: k as u32,
+                    total_bytes: 0,
+                    total_chunks: 0,
+                    chunks_sent: 0,
+                    chunks_retransmitted: 0,
+                    elapsed: start_time.elapsed(),
+                    bytes_per_sec: 0.0,
                     mode: TransferMode::Fountain,
-                    circuit_count: 1,
-                    is_complete: decoder.is_complete(),
-                });
+                },
+            ));
+        }
+
+        let (sym_tx, mut sym_rx) = mpsc::channel::<(u8, u32, Vec<u8>)>(256);
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let done_notify = Arc::new(Notify::new());
+        let active_circuits = Arc::new(AtomicUsize::new(1));
+
+        async fn run_fountain_reader<R: AsyncRead + Unpin + Send>(
+            mut reader: R,
+            tid: [u8; 8],
+            auth_key: [u8; 32],
+            tx: mpsc::Sender<(u8, u32, Vec<u8>)>,
+            done_flag: Arc<AtomicBool>,
+            done_notify: Arc<Notify>,
+        ) {
+            loop {
+                if done_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let res = tokio::select! {
+                    _ = done_notify.notified() => break,
+                    r = read_fountain_frame(&mut reader, &tid, CHUNK_IDLE_TIMEOUT) => r,
+                };
+                let Ok((sbn, esi, payload, tag)) = res else {
+                    break;
+                };
+                let expected = compute_symbol_auth_tag(&auth_key, &tid, sbn, esi, &payload);
+                if !constant_time_eq(&tag, &expected) {
+                    continue;
+                }
+                if tx.send((sbn, esi, payload)).await.is_err() {
+                    break;
+                }
             }
         }
 
-        // 4. Send BLOCK_DONE acknowledgment back to sender
-        let _ = write_ack_frame(stream, FRAME_TYPE_MANIFEST_ACK, &transfer_id, symbols_received).await;
+        let mut readers: FuturesUnordered<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>> =
+            FuturesUnordered::new();
+        readers.push(Box::pin(run_fountain_reader(
+            primary_rd,
+            transfer_id,
+            auth_key,
+            sym_tx.clone(),
+            Arc::clone(&done_flag),
+            Arc::clone(&done_notify),
+        )));
 
-        // 5. Reconstruct file and verify root_hash
-        let file_bytes = decoder.finish(manifest.file_len as usize)?;
-        let mut whole_hasher = Sha3_256::new();
-        whole_hasher.update(&file_bytes);
+        let mut buffered_future: BTreeMap<u8, Vec<(u32, Vec<u8>)>> = BTreeMap::new();
+        let mut buffered_count = 0usize;
+        let mut cumulative_solved = 0u64;
+
+        for sbn_idx in 0..num_blocks {
+            let sbn = sbn_idx as u8;
+            let start_sym = sbn_idx * block_k;
+            let end_sym = (start_sym + block_k).min(total_symbols);
+            let k_block = end_sym - start_sym;
+            let start_byte = start_sym as u64 * FOUNTAIN_SYMBOL_SIZE as u64;
+            let remaining_bytes = manifest.file_len.saturating_sub(start_byte);
+            let block_byte_len = remaining_bytes.min((k_block * FOUNTAIN_SYMBOL_SIZE) as u64) as usize;
+
+            let mut decoder = FountainDecoder::new(k_block, FOUNTAIN_SYMBOL_SIZE);
+            if let Some(pending) = buffered_future.remove(&sbn) {
+                buffered_count = buffered_count.saturating_sub(pending.len());
+                for (esi, payload) in pending {
+                    if decoder.ingest_symbol(&transfer_id, sbn, esi, payload) {
+                        symbols_received += 1;
+                    }
+                    if decoder.is_complete() {
+                        break;
+                    }
+                }
+            }
+
+            while !decoder.is_complete() {
+                tokio::select! {
+                    joined = async {
+                        match join_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match joined {
+                            Some((_idx, aux_stream)) => {
+                                active_circuits.fetch_add(1, Ordering::Relaxed);
+                                readers.push(Box::pin(run_fountain_reader(
+                                    aux_stream,
+                                    transfer_id,
+                                    auth_key,
+                                    sym_tx.clone(),
+                                    Arc::clone(&done_flag),
+                                    Arc::clone(&done_notify),
+                                )));
+                            }
+                            None => {
+                                join_rx = None;
+                            }
+                        }
+                    }
+                    _r = readers.next(), if !readers.is_empty() => {}
+                    sym_opt = sym_rx.recv() => {
+                        let Some((sym_sbn, esi, payload)) = sym_opt else {
+                            break;
+                        };
+                        if sym_sbn == sbn {
+                            symbols_received += 1;
+                            if decoder.ingest_symbol(&transfer_id, sbn, esi, payload) {
+                                if let Some(ref cb) = progress_callback {
+                                    let solved_total = cumulative_solved + decoder.num_solved as u64;
+                                    cb(TransferProgress {
+                                        transfer_id,
+                                        bytes_transferred: (solved_total * FOUNTAIN_SYMBOL_SIZE as u64).min(manifest.file_len),
+                                        total_bytes: manifest.file_len,
+                                        current_chunk: solved_total as u32,
+                                        total_chunks: total_symbols as u32,
+                                        mode: TransferMode::Fountain,
+                                        circuit_count: active_circuits.load(Ordering::Relaxed),
+                                        is_complete: (sbn_idx + 1 == num_blocks) && decoder.is_complete(),
+                                    });
+                                }
+                            }
+                        } else if sym_sbn > sbn && (sym_sbn as usize) < num_blocks && buffered_count < 4096 {
+                            buffered_future.entry(sym_sbn).or_default().push((esi, payload));
+                            buffered_count += 1;
+                        }
+                    }
+                }
+                if readers.is_empty() && sym_rx.is_empty() && !decoder.is_complete() {
+                    break;
+                }
+            }
+
+            if !decoder.is_complete() {
+                done_flag.store(true, Ordering::Release);
+                done_notify.notify_waiters();
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                bail!(
+                    "Fountain transfer incomplete in block {sbn}/{num_blocks}: solved {}/{} symbols",
+                    decoder.num_solved,
+                    k_block
+                );
+            }
+
+            cumulative_solved += k_block as u64;
+            decoder
+                .write_block_to_file(&mut out_file, &mut whole_hasher, block_byte_len)
+                .await?;
+            // Immediately signal sender to stop streaming excess repair symbols for this block
+            let _ = write_ack_frame(&mut primary_wr, FRAME_TYPE_BLOCK_DONE, &transfer_id, sbn as u32).await;
+        }
+
+        done_flag.store(true, Ordering::Release);
+        done_notify.notify_waiters();
+        drop(sym_tx);
+        while readers.next().await.is_some() {}
+
+        out_file.flush().await?;
+        drop(out_file);
+
         let mut computed_root = [0u8; 32];
         computed_root.copy_from_slice(&whole_hasher.finalize());
-
         if !constant_time_eq(&computed_root, &manifest.root_hash) {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
             bail!("Root hash mismatch on reassembled Fountain transfer payload");
         }
 
-        // 6. Commit to disk (with collision avoidance)
-        let mut unique_final_path = final_path.clone();
-        let stem = final_path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-        let ext = final_path.extension().and_then(|s| s.to_str());
-        let mut counter = 1;
-        while tokio::fs::try_exists(&unique_final_path).await.unwrap_or(false) {
-            let new_name = match ext {
-                Some(e) => format!("{stem} ({counter}).{e}"),
-                None => format!("{stem} ({counter})"),
-            };
-            unique_final_path = target_dir.join(new_name);
-            counter += 1;
-        }
-        tokio::fs::write(&tmp_path, &file_bytes).await?;
-        tokio::fs::rename(&tmp_path, &unique_final_path).await?;
-
+        let unique_final_path = commit_unique_destination(&tmp_path, target_dir, &final_path).await?;
         let elapsed = start_time.elapsed();
+        let file_len = manifest.file_len;
         let bytes_per_sec = if elapsed.as_secs_f64() > 0.0 {
-            manifest.file_len as f64 / elapsed.as_secs_f64()
+            file_len as f64 / elapsed.as_secs_f64()
         } else {
-            manifest.file_len as f64
+            file_len as f64
         };
 
         Ok((
@@ -1687,8 +2601,8 @@ impl FountainEngine {
             unique_final_path,
             TransferStats {
                 transfer_id,
-                total_bytes: file_bytes.len() as u64,
-                total_chunks: k as u32,
+                total_bytes: file_len,
+                total_chunks: total_symbols as u32,
                 chunks_sent: symbols_received,
                 chunks_retransmitted: 0,
                 elapsed,
@@ -1696,6 +2610,75 @@ impl FountainEngine {
                 mode: TransferMode::Fountain,
             },
         ))
+    }
+}
+
+/// Unified incoming transfer entry point supporting single-stream callers (`receive_incoming_transfer`)
+/// and multi-circuit parallel transfers (`receive_incoming_transfer_with_hub`).
+pub async fn receive_incoming_transfer<S, P>(
+    stream: &mut S,
+    target_dir: &Path,
+    expected_sender: Option<&PublicKey>,
+    trusted_contacts: Option<&[PublicKey]>,
+    approval_gate: Option<TransferApprovalCallback>,
+    progress_callback: Option<P>,
+) -> Result<(TransferManifest, PathBuf, TransferStats)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    P: Fn(TransferProgress) + Send + Sync + 'static,
+{
+    receive_incoming_transfer_with_hub(
+        stream,
+        target_dir,
+        expected_sender,
+        trusted_contacts,
+        approval_gate,
+        progress_callback,
+        None,
+    )
+    .await
+}
+
+/// Multi-circuit capable incoming transfer entry point for `TorMeshNode` multiplexed streams.
+/// Authenticates manifest & waits for user approval BEFORE disk allocation or auxiliary circuit join registration.
+pub async fn receive_incoming_transfer_with_hub<S, P>(
+    mut stream: S,
+    target_dir: &Path,
+    expected_sender: Option<&PublicKey>,
+    trusted_contacts: Option<&[PublicKey]>,
+    approval_gate: Option<TransferApprovalCallback>,
+    progress_callback: Option<P>,
+    hub: Option<&IncomingParallelTransferHub>,
+) -> Result<(TransferManifest, PathBuf, TransferStats)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    P: Fn(TransferProgress) + Send + Sync + 'static,
+{
+    let start_time = Instant::now();
+    let manifest = read_manifest_frame(&mut stream, CHUNK_IDLE_TIMEOUT).await?;
+    authorize_and_approve_manifest(
+        &mut stream,
+        &manifest,
+        expected_sender,
+        trusted_contacts,
+        approval_gate,
+    )
+    .await?;
+
+    match manifest.mode {
+        TransferMode::Standard => {
+            StandardEngine::execute_recv_after_manifest(&mut stream, target_dir, manifest, start_time, progress_callback).await
+        }
+        TransferMode::Turbo => {
+            if manifest.max_circuits > 1 && hub.is_some() {
+                TurboEngine::execute_recv_parallel(stream, target_dir, manifest, start_time, hub, progress_callback).await
+            } else {
+                TurboEngine::execute_recv_after_manifest(&mut stream, target_dir, manifest, start_time, progress_callback).await
+            }
+        }
+        TransferMode::Fountain => {
+            FountainEngine::execute_recv_parallel(stream, target_dir, manifest, start_time, hub, progress_callback).await
+        }
     }
 }
 
@@ -1728,6 +2711,7 @@ impl TransferEngine for FountainEngine {
         stream: &'a mut S,
         target_dir: &'a Path,
         expected_sender: Option<&'a PublicKey>,
+        approval_gate: Option<TransferApprovalCallback>,
         progress_callback: Option<P>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(TransferManifest, PathBuf, TransferStats)>> + Send + 'a>>
     where
@@ -1735,7 +2719,15 @@ impl TransferEngine for FountainEngine {
         P: Fn(TransferProgress) + Send + Sync + 'static,
     {
         Box::pin(async move {
-            Self::execute_recv(stream, target_dir, expected_sender, progress_callback).await
+            Self::execute_recv(
+                stream,
+                target_dir,
+                expected_sender,
+                None,
+                approval_gate,
+                progress_callback,
+            )
+            .await
         })
     }
 
@@ -1755,8 +2747,8 @@ impl TransferEngine for FountainEngine {
     {
         Box::pin(async move {
             let start_time = Instant::now();
-            let num_circuits = streams.len().min(self.max_circuits);
-            if num_circuits == 0 {
+            let requested_circuits = streams.len().min(self.max_circuits);
+            if requested_circuits == 0 {
                 bail!("Zero streams provided to FountainEngine");
             }
 
@@ -1766,6 +2758,9 @@ impl TransferEngine for FountainEngine {
 
             let (file_len, chunk_hashes, root_hash) = StandardEngine::analyze_file(file_path, STANDARD_CHUNK_SIZE).await?;
             let total_chunks = chunk_hashes.len() as u32;
+            let (num_blocks, block_k) = partition_fountain_blocks(file_len);
+            let num_circuits = if num_blocks == 0 { 1 } else { requested_circuits };
+            streams.truncate(num_circuits);
 
             let sender_pubkey_bytes = match sender_pubkey {
                 Some(pk) if !pk.bytes.is_empty() => pk.bytes.clone(),
@@ -1777,7 +2772,7 @@ impl TransferEngine for FountainEngine {
                 bail!("Cannot send file transfer: sender public key is missing and could not be extracted from private key");
             }
 
-            // 1. Dispatch manifest on stream 0
+            // 1. Dispatch signed manifest on primary stream (streams[0])
             let mut manifest = TransferManifest {
                 transfer_id,
                 filename: filename.clone(),
@@ -1797,88 +2792,258 @@ impl TransferEngine for FountainEngine {
             let auth_key = derive_transfer_auth_key(&transfer_id, &manifest.signature, &manifest.root_hash);
 
             write_manifest_frame(streams[0], &manifest).await?;
-            let (ack_type, _) = read_ack_frame(streams[0], &transfer_id, CHUNK_IDLE_TIMEOUT).await?;
+            let (ack_type, _) = read_ack_frame(streams[0], &transfer_id, MANIFEST_APPROVAL_TIMEOUT).await?;
+            if ack_type == FRAME_TYPE_TRANSFER_ABORT {
+                bail!("Recipient declined incoming Fountain transfer '{}'", manifest.filename);
+            }
             if ack_type != FRAME_TYPE_MANIFEST_ACK {
-                bail!("Receiver rejected Fountain manifest");
+                bail!("Receiver rejected Fountain manifest (frame 0x{:02x})", ack_type);
             }
 
-            // 2. Read full file and partition into 1960-byte source symbols
-            let file_bytes = tokio::fs::read(file_path).await?;
-            let k = (file_bytes.len() + FOUNTAIN_SYMBOL_SIZE - 1) / FOUNTAIN_SYMBOL_SIZE;
-            let mut source_symbols = Vec::with_capacity(k);
-
-            for i in 0..k {
-                let start = i * FOUNTAIN_SYMBOL_SIZE;
-                let end = (start + FOUNTAIN_SYMBOL_SIZE).min(file_bytes.len());
-                let mut sym = vec![0u8; FOUNTAIN_SYMBOL_SIZE];
-                sym[0..end - start].copy_from_slice(&file_bytes[start..end]);
-                source_symbols.push(sym);
-            }
-
-            // 3. Generate rateless symbols (K source + redundancy)
-            let total_symbols_to_send = k + (k * self.redundancy_pct as usize) / 100;
-            let symbol_queue = Arc::new(Mutex::new((0..total_symbols_to_send as u32).collect::<VecDeque<u32>>()));
-            let source_symbols = Arc::new(source_symbols);
-            let progress_cb = Arc::new(progress_callback);
-
-            let mut worker_futs = Vec::new();
-            for stream in streams.iter_mut() {
-                let q = Arc::clone(&symbol_queue);
-                let syms = Arc::clone(&source_symbols);
-                let p = Arc::clone(&progress_cb);
-
-                worker_futs.push(async move {
-                    loop {
-                        let esi = {
-                            let mut queue = q.lock().await;
-                            queue.pop_front()
-                        };
-                        let Some(esi_val) = esi else {
-                            break;
-                        };
-
-                        let payload: Vec<u8> = if (esi_val as usize) < k {
-                            syms[esi_val as usize].clone()
-                        } else {
-                            // Generate repair symbol via GF(2) XOR mask
-                            let mask = Self::get_repair_mask(&transfer_id, 0, esi_val, k);
-                            let mut rep = vec![0u8; FOUNTAIN_SYMBOL_SIZE];
-                            for idx in 0..k {
-                                if mask[idx] {
-                                    for j in 0..FOUNTAIN_SYMBOL_SIZE {
-                                        rep[j] ^= syms[idx][j];
-                                    }
-                                }
-                            }
-                            rep
-                        };
-
-                        let tag = compute_symbol_auth_tag(&auth_key, &transfer_id, 0, esi_val, &payload);
-                        if write_fountain_frame(*stream, &transfer_id, 0, esi_val, &payload, &tag).await.is_err() {
-                            break; // Circuit dropped; remaining circuits continue
-                        }
-
-                        if let Some(ref cb) = *p {
-                            cb(TransferProgress {
-                                transfer_id,
-                                bytes_transferred: ((esi_val + 1) as u64 * FOUNTAIN_SYMBOL_SIZE as u64).min(file_len),
-                                total_bytes: file_len,
-                                current_chunk: esi_val + 1,
-                                total_chunks: total_symbols_to_send as u32,
-                                mode: TransferMode::Fountain,
-                                circuit_count: num_circuits,
-                                is_complete: false,
-                            });
-                        }
-                    }
-                    Ok::<(), anyhow::Error>(())
+            if num_blocks == 0 {
+                let (done_type, _) = read_ack_frame(streams[0], &transfer_id, CHUNK_IDLE_TIMEOUT).await?;
+                if done_type == FRAME_TYPE_TRANSFER_ABORT {
+                    bail!("Recipient aborted empty Fountain transfer");
+                }
+                if done_type != FRAME_TYPE_BLOCK_DONE {
+                    bail!("Expected BLOCK_DONE for empty Fountain transfer, got 0x{:02x}", done_type);
+                }
+                if let Some(ref cb) = progress_callback {
+                    cb(TransferProgress {
+                        transfer_id,
+                        bytes_transferred: 0,
+                        total_bytes: 0,
+                        current_chunk: 0,
+                        total_chunks: 0,
+                        mode: TransferMode::Fountain,
+                        circuit_count: 1,
+                        is_complete: true,
+                    });
+                }
+                return Ok(TransferStats {
+                    transfer_id,
+                    total_bytes: 0,
+                    total_chunks,
+                    chunks_sent: 0,
+                    chunks_retransmitted: 0,
+                    elapsed: start_time.elapsed(),
+                    bytes_per_sec: 0.0,
+                    mode: TransferMode::Fountain,
                 });
             }
 
-            let _ = futures::future::join_all(worker_futs).await;
+            // 2. Join auxiliary circuits before streaming symbols (tolerating degraded aux circuits unless explicitly aborted)
+            let mut circuit_alive = vec![true; num_circuits];
+            let scheduler = Arc::new(Mutex::new(CircuitScheduler::new(num_circuits, 16 * 1024 * 1024)));
+            for (idx, stream) in streams.iter_mut().enumerate().skip(1) {
+                let auth_tag = compute_circuit_join_tag(&auth_key, &transfer_id, idx as u8);
+                let join_ok = async {
+                    write_join_frame(stream, &transfer_id, idx as u8, &auth_tag).await?;
+                    let (join_ack_type, join_ack_idx) = read_ack_frame(stream, &transfer_id, CHUNK_IDLE_TIMEOUT).await?;
+                    if join_ack_type == FRAME_TYPE_TRANSFER_ABORT {
+                        bail!("Auxiliary Fountain circuit {idx} join rejected by peer (TRANSFER_ABORT)");
+                    }
+                    if join_ack_type != FRAME_TYPE_CIRCUIT_JOIN_ACK || join_ack_idx != idx as u32 {
+                        return Ok(false);
+                    }
+                    Ok(true)
+                }
+                .await;
+                match join_ok {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        circuit_alive[idx] = false;
+                        let mut sched = scheduler.lock().await;
+                        for _ in 0..3 {
+                            sched.mark_failure(idx);
+                        }
+                    }
+                    Err(e) if e.to_string().contains("TRANSFER_ABORT") => return Err(e),
+                    Err(_) => {
+                        circuit_alive[idx] = false;
+                        let mut sched = scheduler.lock().await;
+                        for _ in 0..3 {
+                            sched.mark_failure(idx);
+                        }
+                    }
+                }
+            }
 
-            // Wait for receiver's BLOCK_DONE completion feedback on primary stream
-            let _ = read_ack_frame(streams[0], &transfer_id, CHUNK_IDLE_TIMEOUT).await;
+            // 3. Split primary stream so BLOCK_DONE / ABORT feedback runs concurrently with symbol workers
+            let mut stream_iter = streams.into_iter();
+            let primary_stream = stream_iter
+                .next()
+                .ok_or_else(|| anyhow!("Missing primary Fountain stream"))?;
+            let (mut primary_rd, primary_wr) = tokio::io::split(primary_stream);
+            let mut writer_streams: Vec<Box<dyn AsyncWrite + Unpin + Send + 'a>> = Vec::with_capacity(num_circuits);
+            writer_streams.push(Box::new(primary_wr));
+            for aux in stream_iter {
+                writer_streams.push(Box::new(aux));
+            }
+
+            // 4. Stream source blocks bounded (~2 MiB per block) using CircuitScheduler & immediate BLOCK_DONE cutoff
+            let mut file = File::open(file_path).await?;
+            let total_symbols = ((file_len + FOUNTAIN_SYMBOL_SIZE as u64 - 1) / FOUNTAIN_SYMBOL_SIZE as u64) as usize;
+            let mut block_buf = vec![0u8; block_k * FOUNTAIN_SYMBOL_SIZE];
+            let total_symbols_sent = Arc::new(AtomicU32::new(0));
+            let progress_cb = Arc::new(progress_callback);
+            let mut solved_symbols_so_far = 0usize;
+
+            for sbn_idx in 0..num_blocks {
+                let sbn = sbn_idx as u8;
+                let start_sym = sbn_idx * block_k;
+                let end_sym = (start_sym + block_k).min(total_symbols);
+                let k_block = end_sym - start_sym;
+                let start_byte = start_sym as u64 * FOUNTAIN_SYMBOL_SIZE as u64;
+                let remaining_bytes = file_len.saturating_sub(start_byte);
+                let block_byte_len = remaining_bytes.min((k_block * FOUNTAIN_SYMBOL_SIZE) as u64) as usize;
+
+                file.seek(SeekFrom::Start(start_byte)).await?;
+                file.read_exact(&mut block_buf[..block_byte_len]).await?;
+
+                let mut source_symbols_vec = Vec::with_capacity(k_block);
+                for i in 0..k_block {
+                    let off = i * FOUNTAIN_SYMBOL_SIZE;
+                    let end = (off + FOUNTAIN_SYMBOL_SIZE).min(block_byte_len);
+                    let mut sym = vec![0u8; FOUNTAIN_SYMBOL_SIZE];
+                    if end > off {
+                        sym[..end - off].copy_from_slice(&block_buf[off..end]);
+                    }
+                    source_symbols_vec.push(sym);
+                }
+
+                let source_symbols = Arc::new(source_symbols_vec);
+                let overhead = ((k_block * self.redundancy_pct as usize) / 100).max(16);
+                let max_block_symbols = (k_block + overhead) as u32;
+                let next_esi = Arc::new(AtomicU32::new(0));
+                let block_done = Arc::new(AtomicBool::new(false));
+                let block_start = Instant::now();
+                let frame_wire_len = 33 + FOUNTAIN_SYMBOL_SIZE;
+
+                let ack_fut = async {
+                    loop {
+                        match read_ack_frame(&mut primary_rd, &transfer_id, CHUNK_IDLE_TIMEOUT).await {
+                            Ok((FRAME_TYPE_BLOCK_DONE, done_sbn)) if done_sbn == sbn as u32 => {
+                                let rtt = block_start.elapsed();
+                                let mut sched = scheduler.lock().await;
+                                for cid in 0..num_circuits {
+                                    let inflight = sched.circuits.get(cid).map(|c| c.bytes_in_flight).unwrap_or(0);
+                                    if inflight > 0 {
+                                        sched.record_ack(cid, inflight, rtt);
+                                    }
+                                }
+                                block_done.store(true, Ordering::Release);
+                                break Ok::<(), anyhow::Error>(());
+                            }
+                            Ok((FRAME_TYPE_TRANSFER_ABORT, _)) => {
+                                block_done.store(true, Ordering::Release);
+                                bail!("Recipient aborted Fountain transfer during block {sbn}");
+                            }
+                            Ok(_) => continue,
+                            Err(e) => {
+                                block_done.store(true, Ordering::Release);
+                                return Err(e);
+                            }
+                        }
+                    }
+                };
+
+                let mut worker_futs = Vec::with_capacity(num_circuits);
+                for (cid, (writer, alive)) in writer_streams.iter_mut().zip(circuit_alive.iter_mut()).enumerate() {
+                    let syms = Arc::clone(&source_symbols);
+                    let next_esi_ref = Arc::clone(&next_esi);
+                    let done_ref = Arc::clone(&block_done);
+                    let sched_ref = Arc::clone(&scheduler);
+                    let sent_counter = Arc::clone(&total_symbols_sent);
+                    let p_cb = Arc::clone(&progress_cb);
+
+                    worker_futs.push(async move {
+                        if !*alive {
+                            return;
+                        }
+                        loop {
+                            if done_ref.load(Ordering::Acquire) {
+                                break;
+                            }
+                            {
+                                let mut sched = sched_ref.lock().await;
+                                if !sched.can_dispatch(cid, frame_wire_len) {
+                                    break;
+                                }
+                                sched.record_send(cid, frame_wire_len);
+                            }
+
+                            let esi_val = next_esi_ref.fetch_add(1, Ordering::AcqRel);
+                            if esi_val >= max_block_symbols {
+                                break;
+                            }
+
+                            let payload: Vec<u8> = if (esi_val as usize) < k_block {
+                                syms[esi_val as usize].clone()
+                            } else {
+                                let mask = Self::get_repair_mask(&transfer_id, sbn, esi_val, k_block);
+                                let mut rep = vec![0u8; FOUNTAIN_SYMBOL_SIZE];
+                                for idx in 0..k_block {
+                                    if mask[idx] {
+                                        xor_in_place(&mut rep, &syms[idx]);
+                                    }
+                                }
+                                rep
+                            };
+
+                            let tag = compute_symbol_auth_tag(&auth_key, &transfer_id, sbn, esi_val, &payload);
+                            let write_res = tokio::time::timeout(
+                                CHUNK_IDLE_TIMEOUT,
+                                write_fountain_frame(writer, &transfer_id, sbn, esi_val, &payload, &tag),
+                            )
+                            .await;
+
+                            match write_res {
+                                Ok(Ok(_)) => {
+                                    sent_counter.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(ref cb) = *p_cb {
+                                        let current = (solved_symbols_so_far + ((esi_val + 1) as usize).min(k_block)) as u32;
+                                        cb(TransferProgress {
+                                            transfer_id,
+                                            bytes_transferred: (current as u64 * FOUNTAIN_SYMBOL_SIZE as u64).min(file_len),
+                                            total_bytes: file_len,
+                                            current_chunk: current,
+                                            total_chunks: total_symbols as u32,
+                                            mode: TransferMode::Fountain,
+                                            circuit_count: num_circuits,
+                                            is_complete: false,
+                                        });
+                                    }
+                                }
+                                _ => {
+                                    *alive = false;
+                                    let mut sched = sched_ref.lock().await;
+                                    for _ in 0..3 {
+                                        sched.mark_failure(cid);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+
+                let (ack_res, _) = tokio::join!(ack_fut, futures::future::join_all(worker_futs));
+                ack_res?;
+                solved_symbols_so_far += k_block;
+                if let Some(ref cb) = *progress_cb {
+                    cb(TransferProgress {
+                        transfer_id,
+                        bytes_transferred: (solved_symbols_so_far as u64 * FOUNTAIN_SYMBOL_SIZE as u64).min(file_len),
+                        total_bytes: file_len,
+                        current_chunk: solved_symbols_so_far as u32,
+                        total_chunks: total_symbols as u32,
+                        mode: TransferMode::Fountain,
+                        circuit_count: circuit_alive.iter().filter(|&&a| a).count().max(1),
+                        is_complete: sbn_idx + 1 == num_blocks,
+                    });
+                }
+            }
 
             let elapsed = start_time.elapsed();
             let bytes_per_sec = if elapsed.as_secs_f64() > 0.0 {
@@ -1890,8 +3055,8 @@ impl TransferEngine for FountainEngine {
             Ok(TransferStats {
                 transfer_id,
                 total_bytes: file_len,
-                total_chunks: total_chunks,
-                chunks_sent: total_symbols_to_send as u32,
+                total_chunks: total_symbols as u32,
+                chunks_sent: total_symbols_sent.load(Ordering::Relaxed),
                 chunks_retransmitted: 0,
                 elapsed,
                 bytes_per_sec,
@@ -2121,21 +3286,32 @@ mod tests {
             signature: Vec::new(),
         };
 
-        manifest.sign(&sender.private_key, "sender_pass").unwrap();
+        manifest.sign(&sender.unmask_private_key(), "sender_pass").unwrap();
         assert!(!manifest.signature.is_empty());
         assert!(manifest.verify(Some(&sender.public_key)).is_ok());
 
-        // Anonymous Tor stream verification using self-contained sender_pubkey
-        assert!(manifest.verify(None).is_ok());
+        // Strict fail-closed policy: anonymous (None) self-signed manifests MUST be rejected
+        assert!(manifest.verify(None).is_err());
+
+        // Trusted contacts allowlist verification
+        let untrusted = create_identity("untrusted_pass", "eve@hermes.test", "ecc").unwrap();
+        assert!(manifest.verify_against_contacts(&[]).is_err());
+        assert!(manifest.verify_against_contacts(&[untrusted.public_key.clone()]).is_err());
+        assert!(manifest.verify_against_contacts(&[untrusted.public_key.clone(), sender.public_key.clone()]).is_ok());
 
         // Rejection when manifest has no sender_pubkey and expected_sender is None
         let mut missing_pk_manifest = manifest.clone();
         missing_pk_manifest.sender_pubkey = Vec::new();
         assert!(missing_pk_manifest.verify(None).is_err());
+        assert!(missing_pk_manifest.verify_against_contacts(&[sender.public_key.clone()]).is_err());
 
         // Tamper test
         manifest.file_len += 1;
         assert!(manifest.verify(Some(&sender.public_key)).is_err());
+    }
+
+    fn auto_accept_gate() -> Option<TransferApprovalCallback> {
+        Some(Box::new(|_| Box::pin(async { IncomingTransferDecision::Accept })))
     }
 
     #[tokio::test]
@@ -2162,7 +3338,7 @@ mod tests {
                 &mut client_stream,
                 &source_file,
                 transfer_id,
-                &sender.private_key,
+                &sender.unmask_private_key(),
                 Some(&sender.public_key),
                 "sender_pass",
                 None::<fn(TransferProgress)>,
@@ -2174,7 +3350,8 @@ mod tests {
             engine.recv_file(
                 &mut server_stream,
                 &dest_dir,
-                None, // test anonymous incoming stream over Tor
+                Some(&sender.public_key),
+                auto_accept_gate(),
                 None::<fn(TransferProgress)>,
             ).await
         };
@@ -2284,7 +3461,7 @@ mod tests {
                 streams,
                 &source_file,
                 transfer_id,
-                &sender.private_key,
+                &sender.unmask_private_key(),
                 Some(&sender.public_key),
                 "sender_pass",
                 None::<fn(TransferProgress)>,
@@ -2327,7 +3504,7 @@ mod tests {
                 &mut client_stream,
                 &source_file,
                 transfer_id,
-                &sender.private_key,
+                &sender.unmask_private_key(),
                 Some(&sender.public_key),
                 "sender_pass",
                 None::<fn(TransferProgress)>,
@@ -2340,6 +3517,7 @@ mod tests {
                 &mut server_stream,
                 &dest_dir,
                 Some(&sender.public_key),
+                auto_accept_gate(),
                 None::<fn(TransferProgress)>,
             ).await
         };
@@ -2352,6 +3530,328 @@ mod tests {
         assert_eq!(final_path, dest_dir.join("payload (1).bin"));
         assert_eq!(tokio::fs::read(&final_path).await.unwrap(), payload_data);
         assert_eq!(tokio::fs::read(dest_dir.join("payload.bin")).await.unwrap(), b"existing file content");
+
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_execute_recv_rejects_anonymous_and_untrusted_before_disk_io() {
+        let temp_dir = std::env::temp_dir().join(format!("hermes_reject_anon_{}", hex::encode(&rand::random::<[u8; 4]>())));
+        // Deliberately do NOT create dest_dir so we verify execute_recv creates ZERO dirs/files on rejection
+        let dest_dir = temp_dir.join("never_created_dest");
+        let sender = create_identity("sender_pass", "mallory@test.local", "ecc").unwrap();
+        let other_contact = create_identity("alice_pass", "alice@test.local", "ecc").unwrap();
+
+        let mut manifest = TransferManifest {
+            transfer_id: [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04],
+            filename: "malware.exe".to_string(),
+            file_len: 1024,
+            mime_type: "application/octet-stream".to_string(),
+            mode: TransferMode::Standard,
+            root_hash: [0x11; 32],
+            chunk_size: STANDARD_CHUNK_SIZE as u32,
+            total_chunks: 1,
+            chunk_hashes: vec![[0x22; 32]],
+            max_circuits: 1,
+            sender_pubkey: sender.public_key.bytes.clone(),
+            signature: Vec::new(),
+        };
+        manifest.sign(&sender.unmask_private_key(), "sender_pass").unwrap();
+
+        // Case 1: expected_sender = None AND trusted_contacts = None -> MUST fail BEFORE disk allocation
+        let (mut c1, mut s1) = tokio::io::duplex(8192);
+        let m1 = manifest.clone();
+        let send1 = tokio::spawn(async move {
+            write_manifest_frame(&mut c1, &m1).await.unwrap();
+            read_ack_frame(&mut c1, &m1.transfer_id, Duration::from_secs(2)).await.unwrap()
+        });
+        let res1 = StandardEngine::execute_recv(&mut s1, &dest_dir, None, None, auto_accept_gate(), None::<fn(TransferProgress)>).await;
+        assert!(res1.is_err());
+        let (ack1, _) = send1.await.unwrap();
+        assert_eq!(ack1, FRAME_TYPE_TRANSFER_ABORT);
+        assert!(!dest_dir.exists(), "Rejected anonymous transfer must never create target directory");
+
+        // Case 2: trusted_contacts omits sender key -> MUST fail BEFORE disk allocation
+        let (mut c2, mut s2) = tokio::io::duplex(8192);
+        let m2 = manifest.clone();
+        let send2 = tokio::spawn(async move {
+            write_manifest_frame(&mut c2, &m2).await.unwrap();
+            read_ack_frame(&mut c2, &m2.transfer_id, Duration::from_secs(2)).await.unwrap()
+        });
+        let res2 = StandardEngine::execute_recv(
+            &mut s2,
+            &dest_dir,
+            None,
+            Some(&[other_contact.public_key.clone()]),
+            auto_accept_gate(),
+            None::<fn(TransferProgress)>,
+        )
+        .await;
+        assert!(res2.is_err());
+        let (ack2, _) = send2.await.unwrap();
+        assert_eq!(ack2, FRAME_TYPE_TRANSFER_ABORT);
+        assert!(!dest_dir.exists(), "Untrusted peer transfer must never create target directory");
+
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_execute_recv_user_decline_aborts_before_disk_io() {
+        let temp_dir = std::env::temp_dir().join(format!("hermes_decline_{}", hex::encode(&rand::random::<[u8; 4]>())));
+        let dest_dir = temp_dir.join("declined_dest");
+        let sender = create_identity("sender_pass", "alice@test.local", "ecc").unwrap();
+
+        let mut manifest = TransferManifest {
+            transfer_id: [0xaa, 0xbb, 0xcc, 0xdd, 0x05, 0x06, 0x07, 0x08],
+            filename: "unwanted.iso".to_string(),
+            file_len: 10 * 1024 * 1024,
+            mime_type: "application/octet-stream".to_string(),
+            mode: TransferMode::Standard,
+            root_hash: [0x33; 32],
+            chunk_size: STANDARD_CHUNK_SIZE as u32,
+            total_chunks: 160,
+            chunk_hashes: vec![[0x44; 32]; 160],
+            max_circuits: 1,
+            sender_pubkey: sender.public_key.bytes.clone(),
+            signature: Vec::new(),
+        };
+        manifest.sign(&sender.unmask_private_key(), "sender_pass").unwrap();
+
+        let (mut c, mut s) = tokio::io::duplex(32 * 1024);
+        let m = manifest.clone();
+        let send_task = tokio::spawn(async move {
+            write_manifest_frame(&mut c, &m).await.unwrap();
+            read_ack_frame(&mut c, &m.transfer_id, Duration::from_secs(2)).await.unwrap()
+        });
+
+        let decline_gate: Option<TransferApprovalCallback> = Some(Box::new(|_| {
+            Box::pin(async { IncomingTransferDecision::Decline })
+        }));
+        let res = StandardEngine::execute_recv(
+            &mut s,
+            &dest_dir,
+            Some(&sender.public_key),
+            None,
+            decline_gate,
+            None::<fn(TransferProgress)>,
+        )
+        .await;
+        assert!(res.is_err());
+        let (ack, _) = send_task.await.unwrap();
+        assert_eq!(ack, FRAME_TYPE_TRANSFER_ABORT);
+        assert!(!dest_dir.exists(), "Declined transfer must not create destination dir or pre-allocate disk");
+
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[test]
+    fn test_fountain_get_repair_mask_non_periodic_and_large_k_recovery() {
+        let tid = [0x42u8; 8];
+        // For k = 1024, masks MUST NOT repeat every 256 columns
+        let mut diff_past_256 = false;
+        for esi in 1024..1036 {
+            let m1 = FountainEngine::get_repair_mask(&tid, 0, esi, 1024);
+            let m2 = FountainEngine::get_repair_mask(&tid, 0, esi + 1, 1024);
+            assert_eq!(m1.len(), 1024);
+            assert_ne!(m1, m2, "Consecutive repair masks must differ");
+            if m1[0..256] != m1[256..512] || m1[256..512] != m1[512..768] {
+                diff_past_256 = true;
+            }
+        }
+        assert!(diff_past_256, "Fountain repair mask collapsed into 256-column period");
+
+        // Verify full-rank recovery with missing systematic symbols beyond index 256 for k = 1024 (>2 MB)
+        let k = 1024usize;
+        let sym_len = 64usize;
+        let source: Vec<Vec<u8>> = (0..k)
+            .map(|i| {
+                let mut v = vec![(i & 0xFF) as u8; sym_len];
+                v[0] = ((i >> 8) & 0xFF) as u8;
+                v[1] = (i & 0xFF) as u8;
+                v
+            })
+            .collect();
+
+        let mut decoder = FountainDecoder::new(k, sym_len);
+        // Drop every 3rd symbol across the entire 0..1024 range (including cols > 256)
+        for esi in 0..k {
+            if esi % 3 != 0 {
+                assert!(decoder.ingest_symbol(&tid, 0, esi as u32, source[esi].clone()));
+            }
+        }
+        assert!(!decoder.is_complete());
+
+        let mut esi = k as u32;
+        while !decoder.is_complete() && esi < (k as u32 + 700) {
+            let mask = FountainEngine::get_repair_mask(&tid, 0, esi, k);
+            let mut rep = vec![0u8; sym_len];
+            for (idx, &bit) in mask.iter().enumerate() {
+                if bit {
+                    xor_in_place(&mut rep, &source[idx]);
+                }
+            }
+            decoder.ingest_symbol(&tid, 0, esi, rep);
+            esi += 1;
+        }
+        assert!(
+            decoder.is_complete(),
+            "Fountain decoder failed to recover k=1024 block (solved {}/{})",
+            decoder.num_solved,
+            k
+        );
+        let recovered = decoder.finish(k * sym_len).unwrap();
+        let expected: Vec<u8> = source.into_iter().flatten().collect();
+        assert_eq!(recovered, expected);
+    }
+
+    #[tokio::test]
+    async fn test_turbo_and_fountain_parallel_hub_with_dropped_circuit() {
+        let temp_dir = std::env::temp_dir().join(format!("hermes_hub_parallel_{}", hex::encode(&rand::random::<[u8; 4]>())));
+        let source_dir = temp_dir.join("src");
+        let dest_dir = temp_dir.join("dst");
+        tokio::fs::create_dir_all(&source_dir).await.unwrap();
+
+        // 400 KiB incompressible-pattern test file (> 200 symbols across multiple chunks)
+        let mut payload = Vec::with_capacity(400 * 1024);
+        for i in 0..(400 * 1024) {
+            payload.push(((i * 31 + (i >> 9)) & 0xFF) as u8);
+        }
+        let source_file = source_dir.join("fountain_multi.bin");
+        tokio::fs::write(&source_file, &payload).await.unwrap();
+
+        let sender = create_identity("sender_pass", "alice@hub.test", "ecc").unwrap();
+        let hub = Arc::new(IncomingParallelTransferHub::new());
+
+        // 1. Test TurboEngine::execute_recv_parallel + IncomingParallelTransferHub
+        {
+            let turbo_tid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+            let (mut c0, s0) = tokio::io::duplex(64 * 1024);
+            let (mut c1, s1) = tokio::io::duplex(64 * 1024);
+
+            let recv_hub = Arc::clone(&hub);
+            let dst = dest_dir.join("turbo");
+            let trusted = vec![sender.public_key.clone()];
+            let recv_primary = tokio::spawn(async move {
+                receive_incoming_transfer_with_hub(
+                    s0,
+                    &dst,
+                    None,
+                    Some(&trusted),
+                    auto_accept_gate(),
+                    None::<fn(TransferProgress)>,
+                    Some(recv_hub.as_ref()),
+                )
+                .await
+            });
+            let join_hub = Arc::clone(&hub);
+            let recv_aux = tokio::spawn(async move {
+                receive_circuit_join_stream(s1, join_hub.as_ref()).await
+            });
+
+            let turbo = TurboEngine::new(2);
+            let stats = turbo
+                .send_file_parallel(
+                    vec![&mut c0, &mut c1],
+                    &source_file,
+                    turbo_tid,
+                    &sender.unmask_private_key(),
+                    Some(&sender.public_key),
+                    "sender_pass",
+                    None::<fn(TransferProgress)>,
+                )
+                .await
+                .unwrap();
+            assert_eq!(stats.total_bytes, payload.len() as u64);
+
+            recv_aux.await.unwrap().unwrap();
+            let (_m, path, _rstats) = recv_primary.await.unwrap().unwrap();
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), payload);
+        }
+
+        // 2. Test FountainEngine::send_file_parallel <-> execute_recv_parallel with 3 circuits where 1 aux circuit drops mid-flight
+        {
+            let fountain_tid = [0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98];
+            let (mut c0, s0) = tokio::io::duplex(64 * 1024);
+            let (mut c1, s1) = tokio::io::duplex(64 * 1024);
+
+            let recv_hub = Arc::clone(&hub);
+            let dst = dest_dir.join("fountain");
+            let trusted = vec![sender.public_key.clone()];
+            let recv_primary = tokio::spawn(async move {
+                receive_incoming_transfer_with_hub(
+                    s0,
+                    &dst,
+                    None,
+                    Some(&trusted),
+                    auto_accept_gate(),
+                    None::<fn(TransferProgress)>,
+                    Some(recv_hub.as_ref()),
+                )
+                .await
+            });
+            let h1 = Arc::clone(&hub);
+            let j1 = tokio::spawn(async move { receive_circuit_join_stream(s1, h1.as_ref()).await });
+
+            // Simulate aux circuit 2 accepting join, forwarding a few KB, then abruptly dropping mid-transfer
+            let (mut c2, mut s2) = tokio::io::duplex(64 * 1024);
+            let (mut bridge_client, bridge_server) = tokio::io::duplex(64 * 1024);
+            let h2 = Arc::clone(&hub);
+            let j2 = tokio::spawn(async move {
+                let _ = receive_circuit_join_stream(bridge_server, h2.as_ref()).await;
+            });
+            let drop_task = tokio::spawn(async move {
+                let mut buf_up = [0u8; 4096];
+                let mut buf_dn = [0u8; 4096];
+                let mut forwarded = 0usize;
+                while forwarded < 4096 {
+                    tokio::select! {
+                        r = s2.read(&mut buf_up) => {
+                            match r {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if bridge_client.write_all(&buf_up[..n]).await.is_err() {
+                                        break;
+                                    }
+                                    forwarded += n;
+                                }
+                            }
+                        }
+                        r = bridge_client.read(&mut buf_dn) => {
+                            match r {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if s2.write_all(&buf_dn[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Drops s2 -> sender's circuit 2 hits BrokenPipe mid-stream; circuits 0 & 1 complete the block
+            });
+
+            let fountain = FountainEngine::new(3);
+            let stats = fountain
+                .send_file_parallel(
+                    vec![&mut c0, &mut c1, &mut c2],
+                    &source_file,
+                    fountain_tid,
+                    &sender.unmask_private_key(),
+                    Some(&sender.public_key),
+                    "sender_pass",
+                    None::<fn(TransferProgress)>,
+                )
+                .await
+                .unwrap();
+            assert_eq!(stats.total_bytes, payload.len() as u64);
+
+            let _ = drop_task.await;
+            let _ = j1.await;
+            let _ = j2.await;
+            let (_m, path, _rstats) = recv_primary.await.unwrap().unwrap();
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), payload);
+        }
 
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
     }

@@ -2,14 +2,29 @@ use anyhow::{anyhow, bail, Context, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::XChaCha20Poly1305;
+use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::Path;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Magic identifier for Aura Vault-Backed Offline Queue files ("AVQ2").
 pub const QUEUE_VAULT_MAGIC: [u8; 4] = *b"AVQ2";
 pub const QUEUE_VAULT_VERSION: u8 = 2;
+/// Hard ceiling on persisted offline queue records to bound memory and disk usage.
+pub const MAX_QUEUE_RECORDS: usize = 500;
+/// Maximum encrypted offline queue blob size read into memory (64 MiB).
+pub const MAX_QUEUE_VAULT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Session-cached symmetric key derived via Argon2id so background retry ticks avoid
+/// repeating a 64 MiB KDF while still generating fresh 24-byte nonces per save.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct CachedQueueKey {
+    #[zeroize(skip)]
+    pub salt: [u8; 16],
+    pub key: [u8; 32],
+}
 
 /// A single outbound message queued for offline delivery.
 /// Persisted strictly encrypted inside the local vault, never in plaintext SQLite.
@@ -49,10 +64,26 @@ impl OfflineMessageQueue {
         }
     }
 
+    /// Strictly enqueues a new outbound message, rejecting when the 500-record limit is reached.
+    pub fn try_enqueue(&mut self, recipient_onion: &str, payload: &[u8], now_secs: u64) -> Result<String> {
+        if self.records.len() >= MAX_QUEUE_RECORDS {
+            bail!("Offline queue capacity exceeded (max {MAX_QUEUE_RECORDS} records)");
+        }
+        Ok(self.push_record_unchecked(recipient_onion, payload, now_secs))
+    }
+
     /// Enqueues a new outbound message with immediate initial availability.
+    /// When the queue reaches `MAX_QUEUE_RECORDS`, the oldest queued record is evicted.
     pub fn enqueue(&mut self, recipient_onion: &str, payload: &[u8], now_secs: u64) -> String {
+        while self.records.len() >= MAX_QUEUE_RECORDS {
+            self.records.remove(0);
+        }
+        self.push_record_unchecked(recipient_onion, payload, now_secs)
+    }
+
+    fn push_record_unchecked(&mut self, recipient_onion: &str, payload: &[u8], now_secs: u64) -> String {
         let mut id_bytes = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut id_bytes);
+        OsRng.fill_bytes(&mut id_bytes);
         let id = hex::encode(id_bytes);
 
         let record = VaultQueueRecord {
@@ -123,52 +154,104 @@ impl OfflineMessageQueue {
         Ok(key)
     }
 
-    /// Serializes and saves the queue encrypted inside an atomic vault file.
-    pub fn save_encrypted(&self, path: &Path, passphrase: &str) -> Result<()> {
-        let json_bytes = serde_json::to_vec(&self)?;
-
+    /// Derives a reusable `CachedQueueKey` once per unlocked session using a fresh random salt.
+    pub fn derive_session_key(passphrase: &str) -> Result<CachedQueueKey> {
         let mut salt = [0u8; 16];
-        let mut nonce_bytes = [0u8; 24];
-        rand::thread_rng().fill_bytes(&mut salt);
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
-
+        OsRng.fill_bytes(&mut salt);
         let key = Self::derive_key(passphrase, &salt)?;
-        let cipher = XChaCha20Poly1305::new_from_slice(&*key)
+        Ok(CachedQueueKey { salt, key: *key })
+    }
+
+    fn commit_encrypted_with_key_and_salt(
+        &self,
+        path: &Path,
+        salt: &[u8; 16],
+        key: &[u8; 32],
+    ) -> Result<()> {
+        let json_bytes = Zeroizing::new(serde_json::to_vec(&self)?);
+        let mut nonce_bytes = [0u8; 24];
+        OsRng.fill_bytes(&mut nonce_bytes);
+
+        let cipher = XChaCha20Poly1305::new_from_slice(key)
             .map_err(|e| anyhow!("Cipher initialization error: {e}"))?;
 
         // Header: Magic(4B) + Version(1B) + Salt(16B) + Nonce(24B) = 45 bytes
         let mut header = [0u8; 45];
         header[0..4].copy_from_slice(&QUEUE_VAULT_MAGIC);
         header[4] = QUEUE_VAULT_VERSION;
-        header[5..21].copy_from_slice(&salt);
+        header[5..21].copy_from_slice(salt);
         header[21..45].copy_from_slice(&nonce_bytes);
 
         // Encrypt with header bound as Authenticated Associated Data (AAD)
         let nonce = chacha20poly1305::XNonce::from(nonce_bytes);
         let ciphertext = cipher
-            .encrypt(&nonce, Payload { msg: &json_bytes, aad: &header })
+            .encrypt(&nonce, Payload { msg: json_bytes.as_slice(), aad: &header })
             .map_err(|e| anyhow!("Vault queue encryption error: {e}"))?;
 
-        let mut file_data = Vec::with_capacity(header.len() + ciphertext.len());
+        let mut file_data = Zeroizing::new(Vec::with_capacity(header.len() + ciphertext.len()));
         file_data.extend_from_slice(&header);
         file_data.extend_from_slice(&ciphertext);
 
-        // Atomic commit via temporary file
+        // Atomic commit with restrictive permissions and fsync/FlushFileBuffers durability
         let tmp_path = path.with_extension("queue-tmp");
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
-        std::fs::write(&tmp_path, &file_data)?;
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut tmp_file = opts.open(&tmp_path)?;
+            tmp_file.write_all(&file_data)?;
+            tmp_file.sync_all()?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
         std::fs::rename(&tmp_path, path)
             .context("Failed to atomically commit encrypted offline queue")?;
 
         Ok(())
     }
 
-    /// Loads and decrypts an offline queue from an encrypted vault file.
-    pub fn load_encrypted(path: &Path, passphrase: &str) -> Result<Self> {
+    /// Serializes and saves the queue encrypted using a pre-derived session key (generating a fresh 24-byte nonce).
+    pub fn save_encrypted_with_cached_key(&self, path: &Path, cached: &CachedQueueKey) -> Result<()> {
+        self.commit_encrypted_with_key_and_salt(path, &cached.salt, &cached.key)
+    }
+
+    /// Serializes and saves the queue encrypted inside an atomic vault file.
+    pub fn save_encrypted(&self, path: &Path, passphrase: &str) -> Result<()> {
+        let mut salt = [0u8; 16];
+        OsRng.fill_bytes(&mut salt);
+        let key = Self::derive_key(passphrase, &salt)?;
+        self.commit_encrypted_with_key_and_salt(path, &salt, &*key)
+    }
+
+    /// Loads and decrypts an offline queue using an optional `CachedQueueKey` when its salt matches,
+    /// returning both the decrypted queue and any derived key that can be cached for subsequent ticks.
+    pub fn load_encrypted_with_cached_key(
+        path: &Path,
+        cached: Option<&CachedQueueKey>,
+        passphrase: &str,
+    ) -> Result<(Self, Option<CachedQueueKey>)> {
         if !path.is_file() {
-            return Ok(Self::new());
+            return Ok((Self::new(), None));
+        }
+
+        let meta = std::fs::metadata(path)?;
+        if meta.len() as usize > MAX_QUEUE_VAULT_BYTES {
+            bail!("Encrypted queue file exceeds maximum allowed size");
         }
 
         let file_data = std::fs::read(path)?;
@@ -189,20 +272,38 @@ impl OfflineMessageQueue {
         salt.copy_from_slice(&header[5..21]);
         nonce_bytes.copy_from_slice(&header[21..45]);
 
-        let key = Self::derive_key(passphrase, &salt)?;
-        let cipher = XChaCha20Poly1305::new_from_slice(&*key)
+        let (key_guard, newly_derived) = if let Some(c) = cached.filter(|c| c.salt == salt) {
+            (Zeroizing::new(c.key), None)
+        } else {
+            let derived = Self::derive_key(passphrase, &salt)?;
+            let cache_entry = CachedQueueKey { salt, key: *derived };
+            (derived, Some(cache_entry))
+        };
+
+        let cipher = XChaCha20Poly1305::new_from_slice(&*key_guard)
             .map_err(|e| anyhow!("Cipher initialization error: {e}"))?;
 
         let nonce = chacha20poly1305::XNonce::from(nonce_bytes);
         let ciphertext = &file_data[45..];
 
-        let plaintext = cipher
-            .decrypt(&nonce, Payload { msg: ciphertext, aad: header })
-            .map_err(|_| anyhow!("Failed to decrypt offline queue: invalid passphrase or corrupted vault"))?;
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(&nonce, Payload { msg: ciphertext, aad: header })
+                .map_err(|_| anyhow!("Failed to decrypt offline queue: invalid passphrase or corrupted vault"))?,
+        );
 
-        let queue: Self = serde_json::from_slice(&plaintext)
+        let mut queue: Self = serde_json::from_slice(&plaintext)
             .context("Failed to deserialize decrypted offline queue records")?;
+        if queue.records.len() > MAX_QUEUE_RECORDS {
+            queue.records.drain(0..(queue.records.len() - MAX_QUEUE_RECORDS));
+        }
 
+        Ok((queue, newly_derived))
+    }
+
+    /// Loads and decrypts an offline queue from an encrypted vault file.
+    pub fn load_encrypted(path: &Path, passphrase: &str) -> Result<Self> {
+        let (queue, _) = Self::load_encrypted_with_cached_key(path, None, passphrase)?;
         Ok(queue)
     }
 }
@@ -278,6 +379,34 @@ mod tests {
 
         let tampered_result = OfflineMessageQueue::load_encrypted(&queue_file, passphrase);
         assert!(tampered_result.is_err(), "Tampered ciphertext must fail Poly1305 MAC");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_queue_max_cap_and_cached_session_key() {
+        let temp_dir = std::env::temp_dir().join(format!("hermes-queue-cap-{}", std::process::id()));
+        let queue_file = temp_dir.join("cached.queue.vault");
+
+        let mut queue = OfflineMessageQueue::new();
+        for i in 0..MAX_QUEUE_RECORDS {
+            queue.try_enqueue("peer.onion", format!("msg-{i}").as_bytes(), 1000).unwrap();
+        }
+        assert_eq!(queue.len(), MAX_QUEUE_RECORDS);
+        assert!(queue.try_enqueue("peer.onion", b"overflow", 1000).is_err());
+
+        // enqueue() evicts oldest record while capping at MAX_QUEUE_RECORDS
+        queue.enqueue("peer.onion", b"newest", 1001);
+        assert_eq!(queue.len(), MAX_QUEUE_RECORDS);
+        assert_eq!(queue.records.last().unwrap().payload, b"newest");
+
+        let cached = OfflineMessageQueue::derive_session_key("session-pass").unwrap();
+        queue.save_encrypted_with_cached_key(&queue_file, &cached).unwrap();
+        let (reloaded, derived) =
+            OfflineMessageQueue::load_encrypted_with_cached_key(&queue_file, Some(&cached), "session-pass").unwrap();
+        assert!(derived.is_none());
+        assert_eq!(reloaded.len(), MAX_QUEUE_RECORDS);
+        assert_eq!(reloaded.records.last().unwrap().payload, b"newest");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

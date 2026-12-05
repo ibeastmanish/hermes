@@ -2,9 +2,10 @@ import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react'
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { Globe, RefreshCw, Send, ShieldCheck, ShieldAlert, Check, Copy, Wifi, WifiOff, Link2, Key, Lock, BookUser, Share2, Ban, X, Flame, Timer, Paperclip, Zap, UploadCloud, AlertTriangle, FileText, ChevronDown, Info, Clock, FolderOpen } from 'lucide-react';
-import { getTransferMode, getTransferCircuits } from '../prefs';
+import { getTransferMode, getTransferCircuits, PREF_KEYS } from '../prefs';
 import './SecureChat.css';
 import { toHex, fromHex, textBytes } from '../hex';
+import { getContactsSnapshot, getBlockedPeersSnapshot, loadEncryptedContactsState, saveContactsList, saveBlockedPeersList } from '../contactsStore';
 import PhoneBook from './PhoneBook';
 import { ScrambleText } from '../animations/cipherScramble';
 import ClickSpark from './ClickSpark';
@@ -19,9 +20,40 @@ const DISAPPEARING_PRESETS = [
   { label: '24h', seconds: 86400 },
 ];
 
-// Images are signed, encrypted and sent inside one Tor message (10 MB limit after encoding).
-const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
+const MAX_PENDING_REQUESTS = 20;
+const MAX_INLINE_IMAGE_RAW_BYTES = 140 * 1024;
+const MAX_HANDSHAKE_AGE_MS = 5 * 60 * 1000;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const SAFE_IMAGE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
+
+async function computePubKeyFingerprintHex(pubHex) {
+  if (!pubHex || !pubHex.trim()) return '';
+  try {
+    const bytes = fromHex(pubHex.trim(), 'Public key');
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    return toHex(new Uint8Array(digest));
+  } catch {
+    return '';
+  }
+}
+
+function buildCanonicalHandshakePreimage({ type, sender_onion, recipient_onion, sender_fp, timestamp, nonce }) {
+  return JSON.stringify({
+    version: 2,
+    type: String(type || ''),
+    sender_onion: String(sender_onion || '').trim().toLowerCase(),
+    recipient_onion: String(recipient_onion || '').trim().toLowerCase(),
+    sender_fp: String(sender_fp || '').trim().toLowerCase(),
+    timestamp: Number(timestamp),
+    nonce: String(nonce || ''),
+  });
+}
+
+function randomNonceHex() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return toHex(bytes);
+}
 
 const ChatMessageItem = React.memo(function ChatMessageItem({ msg, isVaporizing, onBurn }) {
   const handleBurn = useCallback(() => {
@@ -151,7 +183,7 @@ const ChatInputBar = React.memo(function ChatInputBar({
   );
 });
 
-function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, torPhase, torError, onRetryTor, onCopyPublicKey, licenseStatus }) {
+function SecureChat({ keys, showNotification, onionAddress, tor, torPhase, torError, onRetryTor, onCopyPublicKey, licenseStatus }) {
   const [peerInput, setPeerInput] = useState('');
   const [friendId, setFriendId] = useState('');
   const [friendPubKey, setFriendPubKey] = useState('');
@@ -176,13 +208,8 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
   const [sending, setSending] = useState(false);
   const [showPhoneBook, setShowPhoneBook] = useState(false);
   const [pendingRequests, setPendingRequests] = useState([]);
-  const [blockedPeers, setBlockedPeers] = useState(() => {
-    try {
-      return JSON.parse(localStorage.getItem('hermes_blocked_peers') || '[]');
-    } catch {
-      return [];
-    }
-  });
+  const [pendingFileTransfers, setPendingFileTransfers] = useState([]);
+  const [blockedPeers, setBlockedPeers] = useState(() => getBlockedPeersSnapshot());
   const [showBlockedModal, setShowBlockedModal] = useState(false);
   const [disappearingTtl, setDisappearingTtl] = useState(0);
   const [showTtlMenu, setShowTtlMenu] = useState(false);
@@ -193,6 +220,16 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
   const [transferCircuits, setTransferCircuits] = useState(getTransferCircuits);
   const [isTransferring, setIsTransferring] = useState(false);
   const [activeTransfer, setActiveTransfer] = useState(null);
+
+  useEffect(() => {
+    const handlePrefsUpdate = (e) => {
+      const key = e?.detail?.key;
+      if (key === PREF_KEYS.transferMode) setTransferMode(getTransferMode());
+      if (key === PREF_KEYS.transferCircuits) setTransferCircuits(getTransferCircuits());
+    };
+    window.addEventListener('hermes_prefs_updated', handlePrefsUpdate);
+    return () => window.removeEventListener('hermes_prefs_updated', handlePrefsUpdate);
+  }, []);
 
   const torOnline = torPhase === 'online';
   const myId = useMemo(() => {
@@ -217,30 +254,60 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
     blockedRef.current = blockedPeers;
   }, [blockedPeers]);
 
-  const refreshContacts = useCallback(() => {
-    try {
-      contactsRef.current = JSON.parse(localStorage.getItem('hermes_contacts') || '[]');
-    } catch {
-      contactsRef.current = [];
+  const syncVerifiedContacts = useCallback((activeFriendHex) => {
+    const keyMap = new Map();
+    for (const c of contactsRef.current || []) {
+      const hex = c?.pubKeyHex?.trim()?.toLowerCase();
+      if (hex && hex.length >= 32) {
+        try {
+          keyMap.set(hex, Array.from(fromHex(hex, 'Contact public key')));
+        } catch {
+          // Skip invalid contact public key hex.
+        }
+      }
     }
+    const pinnedHex = activeFriendHex?.trim()?.toLowerCase();
+    if (pinnedHex && pinnedHex.length >= 32) {
+      try {
+        keyMap.set(pinnedHex, Array.from(fromHex(pinnedHex, 'Peer public key')));
+      } catch {
+        // Skip invalid active peer public key hex.
+      }
+    }
+    invoke('register_verified_contacts', { contactPubKeys: Array.from(keyMap.values()) }).catch(() => {});
   }, []);
+
+  const refreshContacts = useCallback(() => {
+    contactsRef.current = getContactsSnapshot();
+    const curBlocked = getBlockedPeersSnapshot();
+    setBlockedPeers(curBlocked);
+    blockedRef.current = curBlocked;
+    syncVerifiedContacts(friendPubKey);
+  }, [syncVerifiedContacts, friendPubKey]);
+
+  useEffect(() => {
+    loadEncryptedContactsState()
+      .then(() => refreshContacts())
+      .catch(() => refreshContacts());
+  }, [keys?.pub, refreshContacts]);
 
   useEffect(() => {
     refreshContacts();
     window.addEventListener('hermes_contacts_updated', refreshContacts);
     return () => window.removeEventListener('hermes_contacts_updated', refreshContacts);
-  }, [refreshContacts]);
+  }, [refreshContacts, torPhase]);
 
   const lastPeerActivityRef = useRef(Date.now());
+  const seenHandshakeNoncesRef = useRef(new Set());
+  const parsedPeerBundleRef = useRef(null);
 
-  // Send authenticated control message (disconnect, ping, pong)
+  // Send strictly authenticated control message (disconnect, ping, pong) — no unsigned fallback
   const sendControlMessage = useCallback(async (type, text = '') => {
     const fId = latest.current.friendId;
     const fPub = latest.current.friendPubKey;
     const curKeys = latest.current.keys;
-    const curPass = latest.current.passphrase;
     const curOnion = latest.current.onionAddress;
-    if (!fId || !fPub || !curKeys?.priv || !curKeys?.pub) return;
+    if (!fId || !fPub || !curKeys?.pub) return;
     try {
       const payloadStr = JSON.stringify({
         type,
@@ -250,20 +317,10 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
         senderHermesId: hermesId || null,
         timestamp: Date.now()
       });
-      let ciphertext;
-      try {
-        ciphertext = await invoke('pack_authenticated_message', {
-          payload: textBytes(payloadStr),
-          recipientPubKeyBytes: fromHex(fPub, "Peer's public key"),
-          senderPrivKeyBytes: fromHex(curKeys.priv),
-          senderPassphrase: curPass,
-        });
-      } catch {
-        ciphertext = await invoke('encrypt_message', {
-          message: textBytes(payloadStr),
-          pubKeyBytes: fromHex(fPub, "Peer's public key")
-        });
-      }
+      const ciphertext = await invoke('pack_authenticated_message', {
+        payload: textBytes(payloadStr),
+        recipientPubKeyBytes: fromHex(fPub, "Peer's public key"),
+      });
       await invoke('send_mesh_message_isolated', { targetOnion: fId, contactId: fId, payload: ciphertext });
     } catch (e) {
       console.warn(`Control message dispatch failed (${type}):`, e);
@@ -311,11 +368,57 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
     return () => clearInterval(interval);
   }, [conn, sendControlMessage, showNotification]);
 
+  const buildSignedHandshakePayload = useCallback(async ({ type, text, recipientOnion, includeCreatorPass }) => {
+    if (!keys?.pub) {
+      throw new Error('Create or load an identity first — handshakes must be cryptographically signed.');
+    }
+    const timestamp = Date.now();
+    const nonce = randomNonceHex();
+    const senderFp = await computePubKeyFingerprintHex(keys.pub);
+    const cleanRecipient = (recipientOnion || '').trim().toLowerCase();
+    const preimage = buildCanonicalHandshakePreimage({
+      type,
+      sender_onion: onionAddress || '',
+      recipient_onion: cleanRecipient,
+      sender_fp: senderFp,
+      timestamp,
+      nonce,
+    });
+    const sigBytes = await invoke('sign_message', {
+      message: textBytes(preimage),
+    });
+    return JSON.stringify({
+      version: 2,
+      type,
+      text,
+      signatureHex: toHex(sigBytes),
+      pubHex: keys.pub,
+      sender_fp: senderFp,
+      senderOnion: onionAddress || null,
+      recipient_onion: cleanRecipient || null,
+      senderHermesId: hermesId || null,
+      creatorPass: includeCreatorPass ? (licenseStatus?.token || null) : undefined,
+      timestamp,
+      nonce,
+    });
+  }, [keys?.pub, onionAddress, hermesId, licenseStatus?.token]);
+
   // The message listener subscribes once and reads identity and pinned peer key
   // through refs, so typing in a field never re-subscribes it.
   const latest = useRef({});
   useEffect(() => {
-    latest.current = { keys, passphrase, friendPubKey, friendId, peerInput, showNotification, onionAddress, blockedPeers, conn };
+    latest.current = {
+      keys,
+      friendPubKey,
+      friendId,
+      peerInput,
+      showNotification,
+      onionAddress,
+      blockedPeers,
+      conn,
+      sendControlMessage,
+      buildSignedHandshakePayload,
+    };
   });
 
   // Listen for incoming messages and file transfers from Tor Circuit
@@ -326,24 +429,41 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
     let unlistenComplete;
     let unlistenReceived;
     let unlistenError;
+    let unlistenTransferRequest;
     const notify = (msg, typ) => latest.current.showNotification?.(msg, typ);
+
+    listen('transfer-request', (event) => {
+      const req = event.payload;
+      if (!req || !req.transfer_id) return;
+      const senderHex = req.sender_pubkey?.toLowerCase();
+      const contact = contactsRef.current.find(c => c.pubKeyHex?.toLowerCase() === senderHex);
+      const senderLabel = contact?.alias || (senderHex ? `Key ${senderHex.slice(0, 12)}...` : 'Verified Peer');
+      setPendingFileTransfers(prev => {
+        if (prev.some(item => item.transfer_id === req.transfer_id)) return prev;
+        return [...prev, { ...req, senderLabel, receivedAt: Date.now() }];
+      });
+      notify(`Incoming file offer: ${req.filename} from ${senderLabel}`, 'info');
+    }).then(fn => { if (cancelled) fn(); else unlistenTransferRequest = fn; });
 
     listen('transfer-progress', (event) => {
       setActiveTransfer(event.payload);
-    }).then(fn => { unlistenProgress = fn; });
+    }).then(fn => { if (cancelled) fn(); else unlistenProgress = fn; });
 
     listen('transfer-complete', () => {
       setActiveTransfer(null);
-    }).then(fn => { unlistenComplete = fn; });
+    }).then(fn => { if (cancelled) fn(); else unlistenComplete = fn; });
 
     listen('transfer-error', (event) => {
       setActiveTransfer(null);
       notify(`Transfer error: ${event.payload || 'Transfer failed'}`, 'error');
-    }).then(fn => { unlistenError = fn; });
+    }).then(fn => { if (cancelled) fn(); else unlistenError = fn; });
 
     listen('transfer-received', (event) => {
       const data = event.payload;
       setActiveTransfer(null);
+      if (data?.transfer_id) {
+        setPendingFileTransfers(prev => prev.filter(item => item.transfer_id !== data.transfer_id));
+      }
       if (data) {
         const stats = data.stats || {};
         const durationSec = stats.elapsed_ms ? (stats.elapsed_ms / 1000).toFixed(1) : '0';
@@ -367,15 +487,15 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
         }]);
         notify(`File received: ${filename} (${sizeMb} MB) from ${senderLabel}`, isVerified ? 'success' : 'info');
       }
-    }).then(fn => { unlistenReceived = fn; });
+    }).then(fn => { if (cancelled) fn(); else unlistenReceived = fn; });
 
     listen('mesh-message-received', async (event) => {
-      const { keys, passphrase, friendPubKey } = latest.current;
+      const { keys, friendPubKey } = latest.current;
       const rawBytes = event.payload; // encrypted bytes
 
       // Enforce end-to-end encryption: a message can ONLY be read after it
-      // decrypts with our private key. Plaintext is never parsed or shown.
-      if (!keys?.priv) {
+      // decrypts in Rust MaskedMemory with our active identity. Plaintext is never parsed or shown.
+      if (!keys?.pub) {
         notify('Encrypted message received, but no identity is loaded to decrypt it.', 'error');
         return;
       }
@@ -401,9 +521,6 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
           const verifiedContactKeys = Array.from(verifiedPubKeysHex).map(k => fromHex(k));
           const [, unpackedBytes] = await invoke('unpack_authenticated_message', {
             ciphertext: rawBytes,
-            recipientPubKeyBytes: fromHex(keys.pub),
-            recipientPrivKeyBytes: fromHex(keys.priv),
-            recipientPassphrase: passphrase,
             verifiedContactPubKeys: verifiedContactKeys,
           });
           plainBytes = unpackedBytes;
@@ -415,22 +532,10 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
 
       if (!isVerified) {
         try {
-          plainBytes = await invoke('decrypt_message', { ciphertext: rawBytes, privKeyBytes: fromHex(keys.priv), passphrase });
+          plainBytes = await invoke('decrypt_message', { ciphertext: rawBytes });
         } catch (err) {
-          // If decrypt fails, check if this is an initial signed 'connect_request' (transport-encrypted by Tor)
-          try {
-            const candidateText = new TextDecoder().decode(new Uint8Array(rawBytes));
-            const candidateObj = JSON.parse(candidateText);
-            if (candidateObj && candidateObj.type === 'connect_request' && candidateObj.pubHex) {
-              plainBytes = rawBytes;
-            } else {
-              throw err;
-            }
-          } catch {
-            notify(`Dropped an incoming message: ${err}`, 'error');
-            return;
-          }
-          if (!plainBytes) return;
+          notify(`Dropped unencrypted or undecryptable message: ${err}`, 'error');
+          return;
         }
       }
 
@@ -489,25 +594,61 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
         return;
       }
 
-      // 2. VERIFY SIGNATURE (if not already authenticated via unpack_authenticated_message)
-      if (!isVerified && typeof payloadObj.signatureHex === 'string' && payloadObj.pubHex) {
-        try {
-          const contentToVerify = text ?? media ?? (
-            isConnectAccepted ? 'Connection request accepted.' :
-            isConnectDeclined ? 'Connection request was declined.' :
-            isConnectRequest ? 'Connection request from Hermes peer' :
-            isDisconnect ? (payloadObj.text || 'disconnect') :
-            isPing ? (payloadObj.text || 'ping') :
-            isPong ? (payloadObj.text || 'pong') : ''
-          );
-          const sigOk = await invoke('verify_message', {
-            message: textBytes(contentToVerify),
-            signature: fromHex(payloadObj.signatureHex),
-            pubKeyBytes: fromHex(payloadObj.pubHex),
-          });
-          isVerified = sigOk;
-        } catch {
-          isVerified = false;
+      // 2. VERIFY CANONICAL HANDSHAKE SIGNATURE, BINDING, AND ANTI-REPLAY
+      if (isConnectRequest || isConnectAccepted || isConnectDeclined) {
+        const ts = Number(payloadObj.timestamp);
+        if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > MAX_HANDSHAKE_AGE_MS) {
+          notify('Dropped expired or timestamp-skewed handshake frame.', 'warn');
+          return;
+        }
+        if (typeof payloadObj.nonce !== 'string' || payloadObj.nonce.length < 16) {
+          notify('Dropped handshake frame missing cryptographic nonce.', 'warn');
+          return;
+        }
+        const localOnion = (latest.current.onionAddress || '').trim().toLowerCase();
+        const declaredRecipient = (payloadObj.recipient_onion || '').trim().toLowerCase();
+        if (localOnion && declaredRecipient && declaredRecipient !== localOnion) {
+          notify('Dropped forwarded handshake addressed to another node.', 'warn');
+          return;
+        }
+        const replayKey = `${senderPub}:${payloadObj.nonce}`;
+        if (seenHandshakeNoncesRef.current.has(replayKey)) {
+          notify('Dropped replayed handshake frame.', 'warn');
+          return;
+        }
+        if (!isVerified) {
+          if (typeof payloadObj.signatureHex !== 'string' || !payloadObj.pubHex) {
+            notify('Dropped unsigned handshake frame.', 'error');
+            return;
+          }
+          try {
+            const expectedFp = await computePubKeyFingerprintHex(payloadObj.pubHex);
+            if (!expectedFp || (payloadObj.sender_fp || '').toLowerCase() !== expectedFp) {
+              isVerified = false;
+            } else {
+              const preimage = buildCanonicalHandshakePreimage({
+                type: payloadObj.type,
+                sender_onion: payloadObj.senderOnion || '',
+                recipient_onion: declaredRecipient || localOnion,
+                sender_fp: expectedFp,
+                timestamp: ts,
+                nonce: payloadObj.nonce,
+              });
+              isVerified = await invoke('verify_message', {
+                message: textBytes(preimage),
+                signature: fromHex(payloadObj.signatureHex),
+                pubKeyBytes: fromHex(payloadObj.pubHex),
+              });
+            }
+          } catch {
+            isVerified = false;
+          }
+        }
+        if (isVerified) {
+          if (seenHandshakeNoncesRef.current.size > 4096) {
+            seenHandshakeNoncesRef.current.clear();
+          }
+          seenHandshakeNoncesRef.current.add(replayKey);
         }
       }
 
@@ -527,29 +668,26 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
         (c.onion && senderOnion && c.onion.toLowerCase() === senderOnion)
       );
 
-      // Strictly Passive Presence: update lastActive for the contact in local storage
+      // Strictly Passive Presence: update lastActive in encrypted contacts store
       if (existingContact) {
-        try {
-          const updatedContacts = rawContacts.map(c => 
-            c.id === existingContact.id ? { ...c, lastActive: Date.now() } : c
-          );
-          localStorage.setItem('hermes_contacts', JSON.stringify(updatedContacts));
-          window.dispatchEvent(new Event('hermes_contacts_updated'));
-        } catch (e) {
-          console.error('Failed to update passive presence:', e);
-        }
+        const updatedContacts = rawContacts.map(c => 
+          c.id === existingContact.id ? { ...c, lastActive: Date.now() } : c
+        );
+        saveContactsList(updatedContacts).catch(() => {});
       }
 
-      // 4. HANDLE 'connect_accepted' HANDSHAKE CONFIRMATION
+      // 4. HANDLE 'connect_accepted' HANDSHAKE CONFIRMATION (creatorPass mandatory)
       if (isConnectAccepted) {
-        if (payloadObj.creatorPass) {
-          try {
-            await invoke('verify_peer_access_pass', { token: payloadObj.creatorPass });
-          } catch (e) {
-            console.warn('[SECURITY] Peer connect_accepted rejected: Invalid Creator Access Pass:', e);
-            notify(`Connection severed: Peer license invalid (${e})`, 'error');
-            return;
-          }
+        if (!payloadObj.creatorPass) {
+          notify('Connection severed: Peer missing Creator Access Pass on connect_accepted.', 'error');
+          return;
+        }
+        try {
+          await invoke('verify_peer_access_pass', { token: payloadObj.creatorPass });
+        } catch (e) {
+          console.warn('[SECURITY] Peer connect_accepted rejected: Invalid Creator Access Pass:', e);
+          notify(`Connection severed: Peer license invalid (${e})`, 'error');
+          return;
         }
         setConn(true);
         setAwaitingApproval(false);
@@ -568,8 +706,7 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
           latest.current.friendPubKey = payloadObj.pubHex;
 
           try {
-            const rawContacts = localStorage.getItem('hermes_contacts');
-            const contacts = rawContacts ? JSON.parse(rawContacts) : [];
+            const contacts = getContactsSnapshot();
             const exists = contacts.some(c => 
               (payloadObj.pubHex && c.pubKeyHex?.toLowerCase() === payloadObj.pubHex.toLowerCase()) ||
               (senderOnion && c.onion?.toLowerCase() === senderOnion.toLowerCase())
@@ -589,8 +726,7 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
                 lastActive: Date.now(),
                 addedAt: Date.now()
               };
-              localStorage.setItem('hermes_contacts', JSON.stringify([newContact, ...contacts]));
-              window.dispatchEvent(new Event('hermes_contacts_updated'));
+              saveContactsList([newContact, ...contacts]).catch(() => {});
             }
           } catch (e) {
             console.error('Failed to auto-save accepted peer to Phone Book:', e);
@@ -643,7 +779,7 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
       if (isPing) {
         if (isCurrentPeer || (existingContact && latest.current.conn)) {
           lastPeerActivityRef.current = Date.now();
-          sendControlMessage('pong').catch(() => {});
+          latest.current.sendControlMessage?.('pong')?.catch(() => {});
         }
         return;
       }
@@ -693,7 +829,26 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
         }
         if (isCurrentPeer && latest.current.conn) {
           console.info('Already connected to peer; re-acknowledging handshake');
-          sendControlMessage('connect_accepted', 'Connection request accepted.').catch(() => {});
+          const ackTarget = senderOnion || latest.current.friendId;
+          const peerPub = payloadObj.pubHex || latest.current.friendPubKey;
+          if (ackTarget && peerPub && latest.current.buildSignedHandshakePayload) {
+            latest.current.buildSignedHandshakePayload({
+              type: 'connect_accepted',
+              text: 'Connection request accepted.',
+              recipientOnion: ackTarget,
+              includeCreatorPass: true,
+            })
+              .then((ackPayload) => invoke('pack_authenticated_message', {
+                payload: textBytes(ackPayload),
+                recipientPubKeyBytes: fromHex(peerPub, "Peer's public key"),
+              }))
+              .then((encBytes) => invoke('send_mesh_message_isolated', {
+                targetOnion: ackTarget,
+                contactId: ackTarget,
+                payload: encBytes,
+              }))
+              .catch(() => {});
+          }
           return;
         }
       }
@@ -714,11 +869,15 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
         }
       }
 
-      // Queue into pendingRequests for user acceptance/declination
+      // Queue into pendingRequests for user acceptance/declination (capped at MAX_PENDING_REQUESTS)
       setPendingRequests(prev => {
-        if (prev.some(r => r.id === (payloadObj.signatureHex || payloadObj.pubHex))) return prev;
+        if (prev.length >= MAX_PENDING_REQUESTS) {
+          console.warn('[SECURITY] Dropped incoming connection request: pending request queue at capacity');
+          return prev;
+        }
+        if (prev.some(r => r.id === (payloadObj.signatureHex || payloadObj.nonce || payloadObj.pubHex))) return prev;
         return [...prev, {
-          id: payloadObj.signatureHex || String(Date.now() + Math.random()),
+          id: payloadObj.signatureHex || payloadObj.nonce || String(Date.now() + Math.random()),
           senderOnion: payloadObj.senderOnion || null,
           senderPubKey: payloadObj.pubHex,
           senderHermesId: payloadObj.senderHermesId || null,
@@ -738,8 +897,23 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
       if (unlistenComplete) unlistenComplete();
       if (unlistenReceived) unlistenReceived();
       if (unlistenError) unlistenError();
+      if (unlistenTransferRequest) unlistenTransferRequest();
     };
   }, []);
+
+  const handleRespondFileTransfer = useCallback(async (req, accept) => {
+    setPendingFileTransfers(prev => prev.filter(item => item.transfer_id !== req.transfer_id));
+    try {
+      await invoke('respond_file_transfer', { transferId: req.transfer_id, accept });
+      if (accept) {
+        showNotification(`Accepted incoming file: ${req.filename}`, 'success');
+      } else {
+        showNotification(`Declined incoming file: ${req.filename}`, 'info');
+      }
+    } catch (e) {
+      showNotification(`File transfer decision error: ${e}`, 'error');
+    }
+  }, [showNotification]);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -774,10 +948,12 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
   const handlePeerInput = async (value) => {
     setPeerInput(value);
     const trimmed = value.trim();
+    parsedPeerBundleRef.current = null;
     if (trimmed.startsWith('hermes:') || trimmed.startsWith('hermes://')) {
       try {
         const parsed = await invoke('parse_hermes_id', { input: trimmed });
         if (parsed.onion) {
+          parsedPeerBundleRef.current = parsed;
           setFriendId(parsed.onion);
           if (parsed.pub_key_hex) {
             setFriendPubKey(parsed.pub_key_hex);
@@ -794,10 +970,13 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
 
   const connectToFriend = async () => {
     let target = friendId.trim().toLowerCase();
+    let activeBundle = parsedPeerBundleRef.current;
     if (!target && (peerInput.startsWith('hermes:') || peerInput.startsWith('hermes://'))) {
       try {
         const parsed = await invoke('parse_hermes_id', { input: peerInput.trim() });
         if (parsed.onion) {
+          activeBundle = parsed;
+          parsedPeerBundleRef.current = parsed;
           target = parsed.onion.toLowerCase();
           setFriendId(target);
           if (parsed.pub_key_hex) setFriendPubKey(parsed.pub_key_hex);
@@ -819,66 +998,54 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
       showNotification("That's your own address. Enter your peer's Hermes ID or onion address.", 'error');
       return;
     }
+    if (!keys?.pub) {
+      showNotification('Load or create an identity first before initiating a Tor handshake.', 'error');
+      return;
+    }
     if (connecting || awaitingApproval) return;
 
     setConnecting(true);
     try {
+      const peerKeyHex = (friendPubKey || activeBundle?.pub_key_hex || '').trim();
+      const commitmentHex = (activeBundle?.commitment_hex || '').trim();
+      if (!peerKeyHex && !commitmentHex) {
+        throw new Error("Peer's OpenPGP public key or canonical Hermes ID is required — Hermes never sends unencrypted handshakes.");
+      }
+
       showNotification('Building Tor circuit to peer (may take up to 60s)...', 'info');
 
       // 1. Verify reachability over Tor
       await invoke('connect_peer_isolated', { targetOnion: target, contactId: target });
 
-      // 2. Build signed connection request
-      const reqContent = 'Connection request from Hermes peer';
-      let sigHex = '';
-      if (keys?.priv) {
-        try {
-          const sigBytes = await invoke('sign_message', { 
-            message: textBytes(reqContent), 
-            privKeyBytes: fromHex(keys.priv), 
-            passphrase 
-          });
-          sigHex = toHex(sigBytes);
-        } catch (e) {
-          console.warn('Could not sign connect_request:', e);
-        }
-      }
-
-      const reqPayload = JSON.stringify({
+      // 2. Build canonically signed handshake payload (no cleartext fallback)
+      const reqPayload = await buildSignedHandshakePayload({
         type: 'connect_request',
-        text: reqContent,
-        signatureHex: sigHex,
-        pubHex: keys?.pub || null,
-        senderOnion: onionAddress || null,
-        senderHermesId: hermesId || null,
-        creatorPass: licenseStatus?.token || null,
-        timestamp: Date.now()
+        text: 'Connection request from Hermes peer',
+        recipientOnion: target,
+        includeCreatorPass: true,
       });
 
-      let payloadBytes;
-      if (friendPubKey && friendPubKey.trim()) {
-        try {
-          payloadBytes = await invoke('encrypt_message', {
-            message: textBytes(reqPayload),
-            pubKeyBytes: fromHex(friendPubKey, "Peer's public key")
-          });
-        } catch {
-          payloadBytes = textBytes(reqPayload);
-        }
+      if (peerKeyHex) {
+        const payloadBytes = await invoke('encrypt_message', {
+          message: textBytes(reqPayload),
+          pubKeyBytes: fromHex(peerKeyHex, "Peer's public key"),
+        });
+        await invoke('send_mesh_message_isolated', {
+          targetOnion: target,
+          contactId: target,
+          payload: payloadBytes,
+        });
       } else {
-        // Send signed request across the end-to-end encrypted Tor rendezvous circuit
-        payloadBytes = textBytes(reqPayload);
+        await invoke('send_noise_connect_request', {
+          targetOnion: target,
+          expectedClientAuthHex: activeBundle?.client_auth_pub_key_hex || '',
+          expectedCommitmentHex: commitmentHex,
+          payload: textBytes(reqPayload),
+        });
       }
-
-      // 3. Dispatch connection request across the isolated circuit
-      await invoke('send_mesh_message_isolated', {
-        targetOnion: target,
-        contactId: target,
-        payload: payloadBytes
-      });
 
       setAwaitingApproval(true);
-      showNotification('Connection request sent! Waiting for peer to Accept...', 'info');
+      showNotification('Encrypted connection request sent! Waiting for peer to Accept...', 'info');
     } catch (e) {
       setConn(false);
       setAwaitingApproval(false);
@@ -924,10 +1091,9 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
     setAwaitingApproval(false);
     lastPeerActivityRef.current = Date.now();
 
-    // 3. Auto-save to Phone Book (hermes_contacts)
+    // 3. Auto-save to encrypted Phone Book store
     try {
-      const rawContacts = localStorage.getItem('hermes_contacts');
-      const contacts = rawContacts ? JSON.parse(rawContacts) : [];
+      const contacts = getContactsSnapshot();
       const exists = contacts.some(c => 
         (req.senderPubKey && c.pubKeyHex?.toLowerCase() === req.senderPubKey.toLowerCase()) ||
         (req.senderOnion && c.onion?.toLowerCase() === req.senderOnion.toLowerCase())
@@ -947,9 +1113,7 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
           lastActive: Date.now(),
           addedAt: Date.now()
         };
-        const updated = [newContact, ...contacts];
-        localStorage.setItem('hermes_contacts', JSON.stringify(updated));
-        window.dispatchEvent(new Event('hermes_contacts_updated'));
+        await saveContactsList([newContact, ...contacts]);
       }
     } catch (e) {
       console.error('Failed to auto-save accepted peer to Phone Book:', e);
@@ -968,41 +1132,21 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
       burnAt: reqTtl ? Date.now() + (reqTtl * 1000) : undefined,
     }]);
 
-    showNotification('Connection accepted! Peer saved to Phone Book.', 'success');
+    showNotification('Connection accepted! Peer saved to encrypted Phone Book.', 'success');
 
-    // 5. Send an encrypted signed handshake reply ('connect_accepted') back to sender
-    if (req.senderOnion && keys?.priv && keys?.pub) {
+    // 5. Send an encrypted canonically signed handshake reply ('connect_accepted') back to sender
+    if (req.senderOnion && req.senderPubKey && keys?.pub) {
       try {
-        const ackContent = 'Connection request accepted.';
-        const sigBytes = await invoke('sign_message', { 
-          message: textBytes(ackContent), 
-          privKeyBytes: fromHex(keys.priv), 
-          passphrase 
-        });
-        const ackPayload = JSON.stringify({
-          text: ackContent,
+        const ackPayload = await buildSignedHandshakePayload({
           type: 'connect_accepted',
-          signatureHex: toHex(sigBytes),
-          pubHex: keys.pub,
-          senderOnion: onionAddress || null,
-          senderHermesId: hermesId || null,
-          creatorPass: licenseStatus?.token || null,
-          timestamp: Date.now()
+          text: 'Connection request accepted.',
+          recipientOnion: req.senderOnion,
+          includeCreatorPass: true,
         });
-        let encBytes;
-        try {
-          encBytes = await invoke('encrypt_message', { 
-            message: textBytes(ackPayload), 
-            pubKeyBytes: fromHex(req.senderPubKey, "Peer's public key") 
-          });
-        } catch {
-          encBytes = await invoke('pack_authenticated_message', {
-            payload: textBytes(ackPayload),
-            recipientPubKeyBytes: fromHex(req.senderPubKey, "Peer's public key"),
-            senderPrivKeyBytes: fromHex(keys.priv),
-            senderPassphrase: passphrase,
-          });
-        }
+        const encBytes = await invoke('pack_authenticated_message', {
+          payload: textBytes(ackPayload),
+          recipientPubKeyBytes: fromHex(req.senderPubKey, "Peer's public key"),
+        });
         await invoke('send_mesh_message_isolated', { 
           targetOnion: req.senderOnion, 
           contactId: req.senderOnion,
@@ -1017,38 +1161,19 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
   const handleDeclineRequest = async (req, block = false) => {
     setPendingRequests(prev => prev.filter(r => r.id !== req.id));
 
-    // Send a polite connect_declined frame back to the requester so their UI doesn't hang on 'Waiting for peer to accept'
-    if (req.senderOnion && req.senderPubKey && keys?.priv && keys?.pub) {
+    // Send a canonically signed encrypted connect_declined frame back to the requester
+    if (req.senderOnion && req.senderPubKey && keys?.pub) {
       try {
-        const decContent = 'Connection request was declined.';
-        const sigBytes = await invoke('sign_message', { 
-          message: textBytes(decContent), 
-          privKeyBytes: fromHex(keys.priv), 
-          passphrase 
-        });
-        const decPayload = JSON.stringify({
-          text: decContent,
+        const decPayload = await buildSignedHandshakePayload({
           type: 'connect_declined',
-          signatureHex: toHex(sigBytes),
-          pubHex: keys.pub,
-          senderOnion: onionAddress || null,
-          senderHermesId: hermesId || null,
-          timestamp: Date.now()
+          text: 'Connection request was declined.',
+          recipientOnion: req.senderOnion,
+          includeCreatorPass: false,
         });
-        let encBytes;
-        try {
-          encBytes = await invoke('encrypt_message', { 
-            message: textBytes(decPayload), 
-            pubKeyBytes: fromHex(req.senderPubKey, "Peer's public key") 
-          });
-        } catch {
-          encBytes = await invoke('pack_authenticated_message', {
-            payload: textBytes(decPayload),
-            recipientPubKeyBytes: fromHex(req.senderPubKey, "Peer's public key"),
-            senderPrivKeyBytes: fromHex(keys.priv),
-            senderPassphrase: passphrase,
-          });
-        }
+        const encBytes = await invoke('pack_authenticated_message', {
+          payload: textBytes(decPayload),
+          recipientPubKeyBytes: fromHex(req.senderPubKey, "Peer's public key"),
+        });
         await invoke('send_mesh_message_isolated', { 
           targetOnion: req.senderOnion, 
           contactId: req.senderOnion,
@@ -1061,8 +1186,7 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
 
     if (block) {
       try {
-        const rawBlocked = localStorage.getItem('hermes_blocked_peers');
-        const blocked = rawBlocked ? JSON.parse(rawBlocked) : [];
+        const blocked = getBlockedPeersSnapshot();
         const newBlocked = [
           ...blocked,
           {
@@ -1072,7 +1196,7 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
             blockedAt: Date.now()
           }
         ];
-        localStorage.setItem('hermes_blocked_peers', JSON.stringify(newBlocked));
+        await saveBlockedPeersList(newBlocked);
         setBlockedPeers(newBlocked);
         showNotification('Peer blocked. Future messages will be silently discarded.', 'error');
       } catch (e) {
@@ -1083,13 +1207,13 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
     }
   };
 
-  const handleUnblock = (peerToUnblock) => {
+  const handleUnblock = async (peerToUnblock) => {
     const updated = blockedPeers.filter(b => 
       !(b.pubKeyHex && peerToUnblock.pubKeyHex && b.pubKeyHex.toLowerCase() === peerToUnblock.pubKeyHex.toLowerCase()) &&
       !(b.onion && peerToUnblock.onion && b.onion.toLowerCase() === peerToUnblock.onion.toLowerCase())
     );
     try {
-      localStorage.setItem('hermes_blocked_peers', JSON.stringify(updated));
+      await saveBlockedPeersList(updated);
     } catch (e) {
       console.error('Failed to update blocked peers storage:', e);
     }
@@ -1125,8 +1249,9 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
   };
 
   // Pack `content` with Aura authenticated envelope (recipient binding, timestamp, nonce, signature), encrypt and send via isolated stream.
+  // Fail-closed: never falls back to legacy unauthenticated payloads.
   const sendSigned = useCallback(async (field, content) => {
-    if (!keys?.priv || !keys?.pub) {
+    if (!keys?.pub) {
       throw new Error('Create or load an identity first — messages must be signed.');
     }
     if (!friendPubKey.trim()) {
@@ -1138,29 +1263,21 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
       timestamp: Date.now(),
       ttl: disappearingTtl > 0 ? disappearingTtl : undefined
     });
-    let ciphertext;
+    const ciphertext = await invoke('pack_authenticated_message', {
+      payload: textBytes(payloadStr),
+      recipientPubKeyBytes: fromHex(friendPubKey, "Peer's public key"),
+    });
     try {
-      ciphertext = await invoke('pack_authenticated_message', {
-        payload: textBytes(payloadStr),
-        recipientPubKeyBytes: fromHex(friendPubKey, "Peer's public key"),
-        senderPrivKeyBytes: fromHex(keys.priv),
-        senderPassphrase: passphrase,
-      });
-    } catch {
-      // Fallback to legacy sign + encrypt if envelope packing encounters older format
-      const sigBytes = await invoke('sign_message', { message: textBytes(content), privKeyBytes: fromHex(keys.priv), passphrase });
-      const legacyPayload = JSON.stringify({ 
-        [field]: content, 
-        signatureHex: toHex(sigBytes), 
-        pubHex: keys.pub,
-        senderOnion: onionAddress || null,
-        timestamp: Date.now(),
-        ttl: disappearingTtl > 0 ? disappearingTtl : undefined
-      });
-      ciphertext = await invoke('encrypt_message', { message: textBytes(legacyPayload), pubKeyBytes: fromHex(friendPubKey, "Peer's public key") });
+      await invoke('send_mesh_message_isolated', { targetOnion: friendId, contactId: friendId, payload: ciphertext });
+      return { queued: false };
+    } catch (err) {
+      const msg = err?.message ?? String(err);
+      if (msg.includes('QUEUED_OFFLINE:')) {
+        return { queued: true };
+      }
+      throw err;
     }
-    await invoke('send_mesh_message_isolated', { targetOnion: friendId, contactId: friendId, payload: ciphertext });
-  }, [keys?.priv, keys?.pub, friendPubKey, onionAddress, disappearingTtl, passphrase, friendId]);
+  }, [keys?.pub, friendPubKey, onionAddress, disappearingTtl, friendId]);
 
   const addSent = useCallback((fields) => setMessages(prev => [...prev, {
     id: Date.now() + Math.random(),
@@ -1191,8 +1308,8 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
       showNotification('Please connect to or specify a peer onion address.', 'error');
       return;
     }
-    if (!keys?.priv) {
-      showNotification('No private key active to sign the transfer manifest.', 'error');
+    if (!keys?.pub) {
+      showNotification('No active identity loaded to sign the transfer manifest.', 'error');
       return;
     }
 
@@ -1205,9 +1322,6 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
         targetOnion: friendId.trim(),
         mode: transferMode,
         circuits: parseInt(transferCircuits, 10),
-        passphrase,
-        privKeyBytes: fromHex(keys.priv),
-        pubKeyBytes: keys?.pub ? fromHex(keys.pub) : null,
       });
 
       setIsTransferring(false);
@@ -1238,12 +1352,15 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
     if (!textToSend || !conn || sending) return;
     setSending(true);
     try {
-      await sendSigned('text', textToSend);
+      const delivery = await sendSigned('text', textToSend);
       addSent({ 
-        text: textToSend,
+        text: delivery?.queued ? `${textToSend} [Queued in Encrypted Offline Vault]` : textToSend,
         ttl: disappearingTtl > 0 ? disappearingTtl : undefined,
         burnAt: disappearingTtl > 0 ? Date.now() + (disappearingTtl * 1000) : undefined
       });
+      if (delivery?.queued) {
+        showNotification('Peer offline — message encrypted and queued for Tor background retry.', 'info');
+      }
     } catch (err) {
       showNotification('Failed to send message: ' + (err?.message ?? err), 'error');
     } finally {
@@ -1251,7 +1368,7 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
     }
   }, [conn, sending, sendSigned, addSent, disappearingTtl, showNotification]);
 
-  const handlePaste = useCallback((e) => {
+  const handlePaste = useCallback(async (e) => {
     const item = Array.from(e.clipboardData?.items || []).find(i => i.type.startsWith('image/'));
     if (!item) return;
     e.preventDefault();
@@ -1265,6 +1382,43 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
       showNotification(`Image is ${(blob.size / 1048576).toFixed(1)} MB; the limit is ${MAX_IMAGE_BYTES / 1048576} MB.`, 'error');
       return;
     }
+
+    const mimeSubtype = (blob.type || 'image/png').split('/')[1]?.toLowerCase() || 'png';
+    if (!['png', 'jpeg', 'jpg', 'gif', 'webp'].includes(mimeSubtype)) {
+      showNotification('Only PNG, JPEG, GIF and WebP images can be sent.', 'error');
+      return;
+    }
+
+    // Enforce MAX_CHAT_MESSAGE_BYTES (256 KiB): route images > 140 KB via CTP chunked file transfer
+    if (blob.size > MAX_INLINE_IMAGE_RAW_BYTES) {
+      if (!friendId || !keys?.pub) {
+        showNotification('Peer Tor address and loaded identity are required for CTP media transfer.', 'error');
+        return;
+      }
+      setSending(true);
+      try {
+        const rawArr = new Uint8Array(await blob.arrayBuffer());
+        const [stats, filename] = await invoke('send_clipboard_media_transfer', {
+          bytes: Array.from(rawArr),
+          ext: mimeSubtype === 'jpeg' ? 'jpg' : mimeSubtype,
+          targetOnion: friendId,
+          mode: transferMode,
+          circuits: transferMode === 'standard' ? 1 : (parseInt(transferCircuits, 10) || 2),
+        });
+        const sizeKb = Math.max(1, Math.round((stats?.total_bytes || blob.size) / 1024));
+        addSent({
+          text: `Sent large image via encrypted CTP (${filename}, ${sizeKb} KB · ${stats?.mode || transferMode})`,
+          ttl: disappearingTtl > 0 ? disappearingTtl : undefined,
+          burnAt: disappearingTtl > 0 ? Date.now() + (disappearingTtl * 1000) : undefined,
+        });
+      } catch (err) {
+        showNotification('Failed to transfer large image: ' + (err?.message ?? err), 'error');
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
+
     const reader = new FileReader();
     reader.onload = async (event) => {
       const base64data = event.target.result;
@@ -1287,7 +1441,7 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
       }
     };
     reader.readAsDataURL(blob);
-  }, [conn, showNotification, disappearingTtl, sendSigned, addSent]);
+  }, [conn, showNotification, disappearingTtl, sendSigned, addSent, friendId, keys?.pub, transferMode, transferCircuits]);
 
   return (
     <div className="chat-layout" style={{ minHeight: '560px', display: 'flex', flexDirection: 'column', borderRadius: '12px', overflow: 'hidden', border: '1px solid var(--panel-border)' }}>
@@ -1525,6 +1679,54 @@ function SecureChat({ keys, passphrase, showNotification, onionAddress, tor, tor
             </span>
           </div>
         </div>
+
+        {/* Incoming File Transfer Approval Requests */}
+        {pendingFileTransfers.length > 0 && (
+          <div className="pending-requests-container">
+            {pendingFileTransfers.map(req => {
+              const sizeStr = req.file_len >= 1024 * 1024
+                ? `${(req.file_len / (1024 * 1024)).toFixed(2)} MB`
+                : `${Math.max(1, Math.round((req.file_len || 0) / 1024))} KB`;
+              return (
+                <div key={req.transfer_id} className="connection-request-card">
+                  <div className="req-header">
+                    <div className="req-title">
+                      <ShieldAlert size={16} className="req-icon" />
+                      <span>Incoming Encrypted File Transfer</span>
+                    </div>
+                    <span className="req-badge">PGP Verified · {req.mode || 'STANDARD'}</span>
+                  </div>
+                  <div className="req-details">
+                    <div className="req-row">
+                      <span className="req-label">From:</span>
+                      <span className="req-val">{req.senderLabel}</span>
+                    </div>
+                    <div className="req-row">
+                      <span className="req-label">File:</span>
+                      <span className="req-val mono">{req.filename} ({sizeStr})</span>
+                    </div>
+                  </div>
+                  <div className="req-actions">
+                    <button
+                      className="btn-req-accept"
+                      onClick={() => handleRespondFileTransfer(req, true)}
+                      title="Verify and save incoming file to Downloads directory"
+                    >
+                      <Check size={14} /> Accept File
+                    </button>
+                    <button
+                      className="btn-req-decline"
+                      onClick={() => handleRespondFileTransfer(req, false)}
+                      title="Decline and abort transfer before disk allocation"
+                    >
+                      <X size={14} /> Decline
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
 
         {/* Incoming Connection Requests Banner */}
         {pendingRequests.length > 0 && (

@@ -10,8 +10,9 @@ import NodeStatusDrawer from './components/NodeStatusDrawer';
 import AppLockModal from './components/AppLockModal';
 import ActivationModal from './components/ActivationModal';
 import { applyTheme, loadTheme } from './themes';
-import { PREF_KEYS, readPref, writePref, torStartOptions } from './prefs';
+import { PREF_KEYS, readPref, writePref, torStartOptions, getSavedAdminOnionUrl } from './prefs';
 import { toHex, fromHex } from './hex';
+import { clearContactsMemory, loadEncryptedContactsState } from './contactsStore';
 
 const SecureFramebufferText = ({ text, style = {} }) => {
   const canvasRef = useRef(null);
@@ -76,7 +77,8 @@ function App() {
   useEffect(() => { applyTheme(theme); }, [theme]);
   
   const [passphrase, setPassphrase] = useState('');
-  const [vaultPath, setVaultPath] = useState('my_vault.kdbx');
+  const [vaultPassphrase, setVaultPassphrase] = useState('');
+  const [vaultPath, setVaultPath] = useState('my_vault.vault');
   const [vaultLocation, setVaultLocation] = useState('');
   const [userId, setUserId] = useState('');
   const [keys, setKeys] = useState(null);
@@ -106,8 +108,8 @@ function App() {
       timestamp: new Date().toLocaleTimeString(),
       level: 'SUCCESS',
       category: 'SECURITY',
-      message: 'Kernel Memory Armor engaged',
-      details: 'XOR Pad Masking & Anti-Debugger active'
+      message: 'Memory Guard engaged',
+      details: 'XOR Pad Masking & Process Anti-Debugger active'
     },
     {
       id: 3,
@@ -127,9 +129,9 @@ function App() {
     }
   ]);
 
-  // Mirror the live secrets into a ref so the (stable) addLog can scrub them.
+  // Mirror only non-secret public key + temporary form input into secretsRef for log scrubbing.
   const secretsRef = useRef([]);
-  secretsRef.current = [passphrase, keys?.priv, keys?.pub];
+  secretsRef.current = [passphrase, vaultPassphrase, keys?.pub];
 
   const addLog = useCallback((level, category, message, details = '') => {
     setLogs(prev => {
@@ -243,6 +245,29 @@ function App() {
         }
       }
     });
+    subscribe('tor-onion-ready', (event) => {
+      const addr = event.payload;
+      if (addr && typeof addr === 'string') {
+        setOnionAddress(addr);
+        setTorPhase('online');
+        addLog('SUCCESS', 'NETWORK', 'Onion service launched after activation; peers can reach you once published', addr);
+        showNotification('License activated! Your onion address is now online.', 'success');
+      }
+    });
+    subscribe('admin-broadcast', (event) => {
+      const msg = event.payload;
+      if (msg && typeof msg === 'string') {
+        showNotification(`Creator Broadcast: ${msg}`, 'info');
+        addLog('INFO', 'SECURITY', 'Creator Admin Broadcast', msg);
+      }
+    });
+    subscribe('offline-queue-flushed', (event) => {
+      const count = Number(event.payload || 0);
+      if (count > 0) {
+        showNotification(`Delivered ${count} queued encrypted offline ${count === 1 ? 'message' : 'messages'} over Tor.`, 'success');
+        addLog('SUCCESS', 'NETWORK', `Flushed ${count} offline queued message(s) over Tor`);
+      }
+    });
     return () => { cancelled = true; unlistens.forEach(fn => fn()); };
   }, [addLog, showNotification]);
 
@@ -255,20 +280,46 @@ function App() {
         }
       })
       .catch(console.error);
+
+    const savedDownloadDir = readPref(PREF_KEYS.downloadDir, '').trim();
+    if (savedDownloadDir) {
+      invoke('recv_file_transfer', { saveDir: savedDownloadDir }).catch(err => {
+        console.warn('Could not restore saved download directory:', err);
+      });
+    }
   }, []);
+
+  const engagePanicLock = useCallback((notifyLock = false) => {
+    setIsAppLocked(true);
+    setKeys(null);
+    setIsEphemeral(false);
+    setPassphrase('');
+    setVaultPassphrase('');
+    setVaultLocation('');
+    clearContactsMemory();
+    invoke('lock_node_session').catch(() => {});
+    if (notifyLock) {
+      showNotification('Node Panic Locked! Active keys wiped from RAM.', 'info');
+    }
+  }, [showNotification]);
 
   // Panic Lock keyboard shortcut: Ctrl+L or Cmd+L
   useEffect(() => {
     const handleKeyDown = (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'l') {
         e.preventDefault();
-        setIsAppLocked(true);
-        showNotification('Node Panic Locked! Passphrase required.', 'info');
+        engagePanicLock(true);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [showNotification]);
+  }, [engagePanicLock]);
+
+  useEffect(() => {
+    if (isAppLocked) {
+      clearContactsMemory();
+    }
+  }, [isAppLocked]);
 
   // Start Tor (or re-apply changed bridge settings). Safe to call again, even while connecting:
   // the backend keeps one node, and a newer call replaces an older one that is still waiting.
@@ -282,21 +333,19 @@ function App() {
     try {
       const address = await invoke('start_tor_node', { ...torStartOptions(), nextMethod: nextMethod === true });
       if (attempt !== torAttempt.current) return;
-      setOnionAddress(address);
-      setTorPhase('online');
-      addLog('SUCCESS', 'NETWORK', 'Onion service launched; peers can reach you once it is published', address);
-      showNotification('Connected to Tor. Your onion address is ready.', 'success');
+      if (address === 'UNLICENSED_ADMIN_ONLY') {
+        setOnionAddress('');
+        setTorPhase('online');
+        addLog('INFO', 'NETWORK', 'Tor circuits active (unactivated mode: Creator Admin .onion reachable)', '');
+        showNotification('Tor connected for Creator Admin activation.', 'info');
+      } else {
+        setOnionAddress(address);
+        setTorPhase('online');
+        addLog('SUCCESS', 'NETWORK', 'Onion service launched; peers can reach you once it is published', address);
+        showNotification('Connected to Tor. Your onion address is ready.', 'success');
+      }
       // Dispatch presence beacon over Tor now that circuits are active
-      let savedUrl;
-      try { 
-        savedUrl = localStorage.getItem('hermes_admin_url');
-        if (savedUrl && savedUrl.includes('2ehi57ok')) {
-          localStorage.removeItem('hermes_admin_url');
-          savedUrl = undefined;
-        }
-      } catch {}
-      const strictTor = readPref(PREF_KEYS.strictTor, 'true') === 'true';
-      invoke('send_presence_beacon', { adminUrl: savedUrl || undefined, strictTor }).catch(() => {});
+      invoke('send_presence_beacon', { adminUrl: getSavedAdminOnionUrl() }).catch(() => {});
     } catch (e) {
       if (attempt !== torAttempt.current) return; // replaced by a newer attempt
       const msg = e?.message ?? String(e);
@@ -315,18 +364,9 @@ function App() {
   const beaconTimer = useRef(null);
 
   useEffect(() => {
-    // Immediately send presence beacon so node registers in Creator Command Center (even before activation)
+    // Dispatch presence beacon over Tor only (never localhost/clearnet)
     const sendBeacon = () => {
-      let savedUrl;
-      try { 
-        savedUrl = localStorage.getItem('hermes_admin_url');
-        if (savedUrl && savedUrl.includes('2ehi57ok')) {
-          localStorage.removeItem('hermes_admin_url');
-          savedUrl = undefined;
-        }
-      } catch {}
-      const strictTor = readPref(PREF_KEYS.strictTor, 'true') === 'true';
-      invoke('send_presence_beacon', { adminUrl: savedUrl || undefined, strictTor }).catch(() => {});
+      invoke('send_presence_beacon', { adminUrl: getSavedAdminOnionUrl() }).catch(() => {});
     };
     sendBeacon();
     if (!beaconTimer.current) {
@@ -395,12 +435,13 @@ function App() {
       if (!passphrase) throw new Error("Please enter a Master Passphrase to secure your identity.");
       const algo = readPref(PREF_KEYS.algo, 'ecc');
       if (algo === 'rsa') showNotification('Generating an RSA-4096 key; this can take a while on slower machines...', 'success');
-      const res = await invoke('create_identity', { passphrase, userId: userId.trim() || 'Anonymous', algo });
-      setKeys({ pub: toHex(res[0]), priv: toHex(res[1]) });
+      const pubBytes = await invoke('create_identity', { passphrase, userId: userId.trim() || 'Anonymous', algo });
+      setPassphrase('');
+      setKeys({ pub: toHex(pubBytes) });
       setIsEphemeral(false);
-      showNotification('Permanent node identity created successfully!');
-      addLog('SUCCESS', 'CRYPTO', 'Permanent OpenPGP Node Identity generated', `Alias: ${userId || 'Anonymous'}`);
-      addLog('INFO', 'SECURITY', 'Private key is protected by your passphrase (OpenPGP S2K)');
+      showNotification('Permanent node identity created cleanly in Rust masked memory!');
+      addLog('SUCCESS', 'CRYPTO', 'Permanent OpenPGP Node Identity generated (MaskedMemory)', `Alias: ${userId || 'Anonymous'}`);
+      addLog('INFO', 'SECURITY', 'Private key sealed in Rust XOR-masked memory and protected by OpenPGP S2K');
     } catch (e) { 
       showNotification(e.toString(), 'error');
       addLog('ERROR', 'CRYPTO', 'Failed to generate permanent identity', e.toString());
@@ -409,11 +450,13 @@ function App() {
 
   const handleTempChat = async () => {
     try {
-      const res = await invoke('start_temporary_chat');
-      setKeys({ pub: toHex(res[0]), priv: toHex(res[1]) });
+      const pubBytes = await invoke('start_temporary_chat');
+      setPassphrase('');
+      setVaultPassphrase('');
+      setKeys({ pub: toHex(pubBytes) });
       setIsEphemeral(true);
-      showNotification('Temporary ephemeral session keys generated (RAM-Only)');
-      addLog('INFO', 'CRYPTO', 'Temporary ephemeral keypair generated (Memory-Only, Zero Disk Footprint)');
+      showNotification('Temporary ephemeral session keys generated (RAM-Only in Rust MaskedMemory)');
+      addLog('INFO', 'CRYPTO', 'Temporary ephemeral keypair generated (MaskedMemory-Only, Zero Disk Footprint)');
     } catch (e) { 
       showNotification(e.toString(), 'error'); 
       addLog('ERROR', 'CRYPTO', 'Failed to generate ephemeral keys', e.toString());
@@ -425,10 +468,11 @@ function App() {
       if (isEphemeral) {
         throw new Error("Ephemeral session keys exist strictly in volatile RAM. Saving to disk vault is prohibited to prevent forensic leaks.");
       }
-      if (!keys?.pub || !keys?.priv) throw new Error("No active cryptographic keys to save. Generate or create an identity first.");
-      if (!passphrase) throw new Error("Master Passphrase is required to encrypt the vault.");
-      const targetPath = vaultPath.trim() || 'my_vault.kdbx';
-      const savedTo = await invoke('save_vault', { pubKeyBytes: fromHex(keys.pub), privKeyBytes: fromHex(keys.priv), passphrase, path: targetPath });
+      if (!keys?.pub) throw new Error("No active cryptographic identity to save. Generate or create an identity first.");
+      if (!vaultPassphrase) throw new Error("Vault Passphrase is required to encrypt the vault.");
+      const targetPath = vaultPath.trim() || 'my_vault.vault';
+      const savedTo = await invoke('save_vault', { passphrase: vaultPassphrase, path: targetPath });
+      setVaultPassphrase('');
       setVaultLocation(savedTo);
       showNotification(`Vault encrypted and saved to ${savedTo}`, 'success');
       addLog('SUCCESS', 'VAULT', 'Identity keypair encrypted with Argon2/XChaCha20 and saved to disk', savedTo);
@@ -440,14 +484,15 @@ function App() {
 
   const handleLoadVault = async () => {
     try {
-      if (!passphrase) throw new Error("Master Passphrase is required to decrypt the vault.");
-      const targetPath = vaultPath.trim() || 'my_vault.kdbx';
-      const [pub, priv, loadedFrom] = await invoke('load_vault', { passphrase, path: targetPath });
-      setKeys({ pub: toHex(pub), priv: toHex(priv) });
+      if (!vaultPassphrase) throw new Error("Vault Passphrase is required to decrypt the vault.");
+      const targetPath = vaultPath.trim() || 'my_vault.vault';
+      const [pub, loadedFrom] = await invoke('load_vault', { passphrase: vaultPassphrase, path: targetPath });
+      setVaultPassphrase('');
+      setKeys({ pub: toHex(pub) });
       setIsEphemeral(false);
       setVaultLocation(loadedFrom);
-      showNotification(`Vault decrypted and loaded from ${loadedFrom}`, 'success');
-      addLog('SUCCESS', 'VAULT', 'Vault decrypted & identity keys restored to active memory', loadedFrom);
+      showNotification(`Vault decrypted and loaded into Rust MaskedMemory from ${loadedFrom}`, 'success');
+      addLog('SUCCESS', 'VAULT', 'Vault decrypted & identity sealed in Rust MaskedMemory', loadedFrom);
     } catch(e) {
       showNotification(e.toString(), 'error');
       addLog('ERROR', 'VAULT', 'Failed to decrypt vault file', e.toString());
@@ -470,9 +515,9 @@ function App() {
 
   const handleDecryptFile = async () => {
     try {
-      if (!keys?.priv) throw new Error("No private key active. Create or load an identity first.");
+      if (!keys?.pub) throw new Error("No identity active. Create or load an identity first.");
       if (!inFile.trim() || !outFile.trim()) throw new Error("Please specify both Input and Output file paths.");
-      const written = await invoke('decrypt_file', { inPath: inFile.trim(), outPath: outFile.trim(), privKeyBytes: fromHex(keys.priv), passphrase });
+      const written = await invoke('decrypt_file', { inPath: inFile.trim(), outPath: outFile.trim() });
       showNotification(`File decrypted successfully to ${written}`, 'success');
       addLog('SUCCESS', 'VAULT', 'File decrypted successfully', `Out: ${written}`);
     } catch (e) { 
@@ -523,7 +568,7 @@ function App() {
         <button className={`nav-btn ${activeTab === 'settings' ? 'active' : ''}`} onClick={() => setActiveTab('settings')}>
           <SettingsIcon size={18} /> Settings
         </button>
-        <button className="nav-btn" onClick={() => setIsAppLocked(true)} title="Panic Lock Node (Ctrl+L)" style={{ color: 'var(--warn, #f59e0b)' }}>
+        <button className="nav-btn" onClick={() => engagePanicLock(true)} title="Panic Lock Node (Ctrl+L)" style={{ color: 'var(--warn, #f59e0b)' }}>
           <Lock size={18} /> Lock Node
         </button>
 
@@ -533,7 +578,7 @@ function App() {
             <input 
               type="checkbox" 
               checked={keepAlive} 
-              onChange={e => setKeepAlive(e.target.checked)} 
+              onChange={e => handleSetKeepAlive(e.target.checked)} 
               style={{ accentColor: 'var(--accent)', width: '16px', height: '16px' }}
             />
           </label>
@@ -614,9 +659,9 @@ function App() {
               <span className="telemetry-subtext">Route: {tor?.via ?? '--'}</span>
             </div>
             <div className="telemetry-box">
-              <span className="telemetry-label"><Cpu size={14}/> Memory Armor</span>
-              <span className="telemetry-value" style={{color: 'var(--success)'}}>Active (Kernel Level)</span>
-              <span className="telemetry-subtext">VRAM Dithering Enabled</span>
+              <span className="telemetry-label"><Cpu size={14}/> Memory Guard</span>
+              <span className="telemetry-value" style={{color: 'var(--success)'}}>Active (Process XOR)</span>
+              <span className="telemetry-subtext">ZeroizeOnDrop Enabled</span>
             </div>
           </div>
         </div>
@@ -683,7 +728,6 @@ function App() {
 
               <TextCryptography 
                 keys={keys} 
-                passphrase={passphrase} 
                 showNotification={showNotification} 
                 addLog={addLog} 
               />
@@ -691,7 +735,7 @@ function App() {
                 <div className="result-box">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem', flexWrap: 'wrap', gap: '0.5rem' }}>
                     <p style={{color: 'var(--success)', margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem'}}>
-                      <Lock size={14}/> Cryptographic Keys (Hex):
+                      <Lock size={14}/> Cryptographic Identity Status:
                     </p>
                     {isEphemeral && (
                       <span style={{ fontSize: '0.7rem', padding: '2px 8px', borderRadius: '4px', background: 'var(--warn-wash)', color: 'var(--warn)', border: '1px solid var(--warn-line)', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
@@ -706,8 +750,8 @@ function App() {
                     </button>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginTop: '0.25rem' }}>
-                    <strong>Private:</strong> <SecureFramebufferText text={keys.priv.substring(0, 32) + "..."} />
-                    <span style={{fontSize: '0.7rem', color: 'var(--accent)'}}>[MEMORY MASKED]</span>
+                    <strong>Private:</strong> <SecureFramebufferText text="SEALED IN RUST MASKED MEMORY (NON-EXPORTABLE)" />
+                    <span style={{fontSize: '0.7rem', color: 'var(--accent)'}}>[ZERO UI CUSTODY]</span>
                   </div>
                 </div>
               )}
@@ -741,7 +785,7 @@ function App() {
                       color: keys?.pub ? (isEphemeral ? 'var(--warn)' : 'var(--success)') : 'var(--error)',
                       border: `1px solid ${keys?.pub ? (isEphemeral ? 'var(--warn-line)' : 'var(--success-line)') : 'var(--error-line)'}`
                     }}>
-                      {keys?.pub ? (isEphemeral ? '● EPHEMERAL IN-RAM' : '● IDENTITY LOADED IN MEMORY') : '○ NO ACTIVE IDENTITY'}
+                      {keys?.pub ? (isEphemeral ? '● EPHEMERAL IN-RAM' : '● IDENTITY SEALED IN RUST RAM') : '○ NO ACTIVE IDENTITY'}
                     </span>
                   </div>
                   {keys?.pub && (
@@ -755,18 +799,18 @@ function App() {
                   <label>Vault Passphrase</label>
                   <input 
                     type="password" 
-                    value={passphrase} 
-                    onChange={e => setPassphrase(e.target.value)} 
+                    value={vaultPassphrase} 
+                    onChange={e => setVaultPassphrase(e.target.value)} 
                     placeholder="Master Passphrase for Argon2 derivation" 
                   />
                 </div>
 
                 <div className="input-group">
-                  <label>Vault File Path (.kdbx / .vault)</label>
+                  <label>Vault File Path (.vault)</label>
                   <input 
                     value={vaultPath} 
                     onChange={e => setVaultPath(e.target.value)} 
-                    placeholder="C:\Users\Secret\my_vault.kdbx" 
+                    placeholder="C:\Users\Secret\my_vault.vault" 
                   />
                   <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
                     {vaultLocation ? `Last used: ${vaultLocation}` : "A bare file name is kept in Hermes' app data folder; use a full path to store it elsewhere."}
@@ -777,7 +821,7 @@ function App() {
                   <button 
                     onClick={handleSaveVault} 
                     disabled={isEphemeral || !keys?.pub}
-                    title={isEphemeral ? "Ephemeral keys cannot be saved to disk" : "Save identity keys to encrypted KDBX vault"}
+                    title={isEphemeral ? "Ephemeral keys cannot be saved to disk" : "Save identity keys to encrypted AVLT v2 vault"}
                     style={{ 
                       background: isEphemeral ? 'var(--tint-strong)' : 'var(--accent)', 
                       color: isEphemeral ? 'var(--text-secondary)' : 'var(--on-accent)',
@@ -826,7 +870,6 @@ function App() {
             <div style={{ display: activeTab === 'messaging' ? 'block' : 'none', height: '100%' }}>
               <SecureChat
                 keys={keys}
-                passphrase={passphrase}
                 showNotification={showNotification}
                 onionAddress={onionAddress}
                 tor={tor}
@@ -872,35 +915,30 @@ function App() {
         onClose={() => setIsDrawerOpen(false)}
         tor={tor}
         torPhase={torPhase}
-        onLockClient={() => setIsAppLocked(true)}
+        onLockClient={() => engagePanicLock(true)}
         showNotification={showNotification}
       />
 
       <AppLockModal
         isLocked={isAppLocked}
-        onUnlock={() => setIsAppLocked(false)}
+        onUnlock={() => {
+          setIsAppLocked(false);
+          loadEncryptedContactsState().catch(() => {});
+        }}
         showNotification={showNotification}
       />
 
       <ActivationModal
-        isOpen={isLicenseModalOpen}
+        isOpen={isLicenseModalOpen && !isAppLocked}
         licenseStatus={licenseStatus}
+        onClose={() => setIsLicenseModalOpen(false)}
         showNotification={showNotification}
         onActivated={(status) => {
           setLicenseStatus(status);
           setIsLicenseModalOpen(false);
-          // Immediately publish active license token to the Creator's onion link
-          let savedUrl;
-          try { 
-            savedUrl = localStorage.getItem('hermes_admin_url');
-            if (savedUrl && savedUrl.includes('2ehi57ok')) {
-              localStorage.removeItem('hermes_admin_url');
-              savedUrl = undefined;
-            }
-          } catch {}
-          const strictTor = readPref(PREF_KEYS.strictTor, 'true') === 'true';
-          invoke('send_presence_beacon', { adminUrl: savedUrl || undefined, strictTor }).catch(() => {});
-          if (!torStarted.current) {
+          // Immediately publish active license token to the Creator's onion link over Tor
+          invoke('send_presence_beacon', { adminUrl: getSavedAdminOnionUrl() }).catch(() => {});
+          if (!torStarted.current || torPhase === 'error') {
             torStarted.current = true;
             startTor();
           }

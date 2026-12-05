@@ -123,11 +123,11 @@ export default function NodeStatusDrawer({ isOpen, onClose, tor, torPhase, onLoc
             </div>
           </div>
 
-          {/* Section 3: Kernel Memory Armor & Anti-Forensics */}
+          {/* Section 3: Process Memory Guard & Anti-Forensics */}
           <div className="glass-card-section">
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600 }}>
               <Cpu size={15} color="var(--accent-ink, #38d6ac)" />
-              <span>Kernel Memory Armor & Anti-Forensics</span>
+              <span>Process Memory Guard & Anti-Forensics</span>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.75rem' }}>
               <div className="glass-chip" style={{ cursor: 'default' }}>

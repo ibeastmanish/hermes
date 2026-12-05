@@ -12,7 +12,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::licensing::cert::CREATOR_PUBLIC_KEY_HEX;
+use crate::licensing::cert::creator_public_key_hex;
 
 /// Incoming OTA update offer payload from Creator Admin Command Center
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +29,9 @@ pub struct OtaOffer {
     #[serde(default)]
     pub mandatory: bool,
 }
+
+/// Maximum allowed OTA binary download size (256 MiB).
+pub const MAX_OTA_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Verifies an OTA offer cryptographically before accepting
 pub fn verify_ota_offer(offer: &OtaOffer, local_version_code: u32) -> Result<(), String> {
@@ -54,7 +57,7 @@ pub fn verify_ota_offer(offer: &OtaOffer, local_version_code: u32) -> Result<(),
         .map_err(|_| "Signature must be 64 bytes".to_string())?;
     let signature = Signature::from_bytes(&sig_arr);
 
-    let pub_bytes = hex::decode(CREATOR_PUBLIC_KEY_HEX)
+    let pub_bytes = hex::decode(creator_public_key_hex())
         .map_err(|e| format!("Failed to decode Creator public key: {e}"))?;
     let pub_arr: [u8; 32] = pub_bytes
         .try_into()
@@ -75,6 +78,11 @@ pub fn verify_and_stage_binary(
     expected_sha256: &str,
     target_dir: &Path,
 ) -> Result<PathBuf, String> {
+    if (payload_bytes.len() as u64) > MAX_OTA_BINARY_BYTES {
+        return Err(format!(
+            "OTA payload exceeds maximum allowed size ({MAX_OTA_BINARY_BYTES} bytes)"
+        ));
+    }
     let mut hasher = Sha256::new();
     hasher.update(payload_bytes);
     let actual_sha = hex::encode(hasher.finalize());
@@ -86,7 +94,6 @@ pub fn verify_and_stage_binary(
         ));
     }
 
-    // Determine staging path (support bin/ subfolder or adjacent)
     let bin_dir = target_dir.join("bin");
     let stage_path = if bin_dir.exists() {
         bin_dir.join("hermes_update.exe")
@@ -94,8 +101,11 @@ pub fn verify_and_stage_binary(
         target_dir.join("hermes_update.exe")
     };
 
-    std::fs::write(&stage_path, payload_bytes)
-        .map_err(|e| format!("Failed to write staged update to {}: {e}", stage_path.display()))?;
+    let tmp_stage = stage_path.with_extension("exe.tmp");
+    std::fs::write(&tmp_stage, payload_bytes)
+        .map_err(|e| format!("Failed to write staged update to {}: {e}", tmp_stage.display()))?;
+    std::fs::rename(&tmp_stage, &stage_path)
+        .map_err(|e| format!("Failed to finalize staged update to {}: {e}", stage_path.display()))?;
 
     Ok(stage_path)
 }

@@ -16,14 +16,48 @@ export const PREF_KEYS = {
   transferCircuits: 'hermes_transfer_circuits', // '1' | '2' | '3' | '4'
   downloadDir: 'hermes_download_dir',           // custom save directory
   keepAlive: 'hermes_keep_alive',               // 'true' | 'false' (chat background persistence)
-  strictTor: 'hermes_strict_tor_beacon',        // 'true' | 'false' (strictly wait for Tor; disable localhost:9090 fallback)
+  strictTor: 'hermes_strict_tor_beacon',        // Tor-only admin routing is always enforced
 };
+
+export const DEFAULT_CREATOR_ADMIN_ONION_BASE = 'http://3x6czjdepeln4lp3edffs2fqkh75l4guuugfxom54uq5pvx5fkitiuqd.onion';
+export const DEFAULT_CREATOR_ADMIN_ONION_URL = `${DEFAULT_CREATOR_ADMIN_ONION_BASE}/api/presence/ping`;
+
+export function isValidAdminOnionUrl(raw) {
+  if (!raw || typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('2ehi57ok')) return false;
+  const noScheme = trimmed.replace(/^https?:\/\//i, '');
+  const hostPort = noScheme.split('/')[0] || '';
+  const host = hostPort.split(':')[0].toLowerCase();
+  if (!host.endsWith('.onion') || host === '.onion') return false;
+  return !host.includes('localhost') && !host.includes('127.0.0.1');
+}
+
+export function sanitizeAdminOnionUrl(raw) {
+  if (!isValidAdminOnionUrl(raw)) return DEFAULT_CREATOR_ADMIN_ONION_URL;
+  const trimmed = raw.trim();
+  const noScheme = trimmed.replace(/^https?:\/\//i, '');
+  return `http://${noScheme}`;
+}
+
+export function getSavedAdminOnionUrl() {
+  try {
+    const raw = localStorage.getItem('hermes_admin_url');
+    const clean = sanitizeAdminOnionUrl(raw);
+    if (raw !== null && raw !== clean) {
+      localStorage.setItem('hermes_admin_url', clean);
+    }
+    return clean;
+  } catch {
+    return DEFAULT_CREATOR_ADMIN_ONION_URL;
+  }
+}
 
 export const BUILTIN_BRIDGE_TYPES = ['obfs4', 'snowflake'];
 export const TRANSFER_MODES = ['standard', 'turbo', 'fountain'];
 
 export function isStrictTorBeacon() {
-  return readPref(PREF_KEYS.strictTor, 'true') === 'true';
+  return true;
 }
 
 export function readPref(key, fallback) {
@@ -36,7 +70,12 @@ export function readPref(key, fallback) {
 }
 
 export function writePref(key, value) {
-  try { localStorage.setItem(key, String(value)); } catch { /* not persisted */ }
+  try {
+    localStorage.setItem(key, String(value));
+    window.dispatchEvent(new CustomEvent('hermes_prefs_updated', {
+      detail: { key, value: String(value) },
+    }));
+  } catch { /* not persisted */ }
 }
 
 export function getTransferMode() {

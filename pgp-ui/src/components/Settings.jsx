@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Settings as SettingsIcon, Cpu, Key, Server, Palette, Check, Globe, RefreshCw, Zap, AlertTriangle, Shield, Copy, RotateCcw, Radio, Sparkles, ExternalLink, Lock } from 'lucide-react';
 import { THEMES } from '../themes';
-import { PREF_KEYS, readPref, writePref, builtinBridgeType } from '../prefs';
+import { PREF_KEYS, readPref, writePref, builtinBridgeType, DEFAULT_CREATOR_ADMIN_ONION_URL, getSavedAdminOnionUrl, sanitizeAdminOnionUrl } from '../prefs';
 import LicenseErrorBanner from './LicenseErrorBanner';
 
 const boxStyle = { background: 'var(--inset)', padding: '1.25rem', borderRadius: '8px', border: '1px solid var(--panel-border)' };
@@ -26,21 +26,10 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
   // License & Command Center State
   const [copiedHwid, setCopiedHwid] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
-  const [adminUrl, setAdminUrl] = useState(() => {
-    try {
-      const stored = localStorage.getItem('hermes_admin_url');
-      if (stored && !stored.includes('2ehi57ok')) {
-        return stored;
-      }
-      return 'http://3x6czjdepeln4lp3edffs2fqkh75l4guuugfxom54uq5pvx5fkitiuqd.onion/api/presence/ping';
-    } catch {
-      return 'http://3x6czjdepeln4lp3edffs2fqkh75l4guuugfxom54uq5pvx5fkitiuqd.onion/api/presence/ping';
-    }
-  });
+  const [adminUrl, setAdminUrl] = useState(getSavedAdminOnionUrl);
   const [pinging, setPinging] = useState(false);
   const [pingResult, setPingResult] = useState(null);
   const [regenerating, setRegenerating] = useState(false);
-  const [strictTor, setStrictTor] = useState(() => readPref(PREF_KEYS.strictTor, 'true') === 'true');
 
   const handleCopyHwid = async () => {
     if (!licenseStatus?.hwid) return;
@@ -72,7 +61,7 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
       const newStatus = await invoke('regenerate_node_hwid');
       if (setLicenseStatus) setLicenseStatus(newStatus);
       if (showNotification) showNotification(`Generated new test Node HWID: ${newStatus.hwid}`, 'success');
-      invoke('send_presence_beacon', { adminUrl: adminUrl.trim(), strictTor }).catch(() => {});
+      invoke('send_presence_beacon', { adminUrl: sanitizeAdminOnionUrl(adminUrl) }).catch(() => {});
       if (onOpenActivation) onOpenActivation();
     } catch (e) {
       if (showNotification) showNotification(`Failed to regenerate HWID: ${e}`, 'error');
@@ -87,7 +76,7 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
       const resetStatus = await invoke('reset_node_hwid');
       if (setLicenseStatus) setLicenseStatus(resetStatus);
       if (showNotification) showNotification(`Reset to native hardware HWID: ${resetStatus.hwid}`, 'success');
-      invoke('send_presence_beacon', { adminUrl: adminUrl.trim(), strictTor }).catch(() => {});
+      invoke('send_presence_beacon', { adminUrl: sanitizeAdminOnionUrl(adminUrl) }).catch(() => {});
       if (onOpenActivation) onOpenActivation();
     } catch (e) {
       if (showNotification) showNotification(`Failed to reset HWID: ${e}`, 'error');
@@ -99,17 +88,24 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
   const handlePingAdmin = async () => {
     setPinging(true);
     setPingResult(null);
+    const cleanUrl = sanitizeAdminOnionUrl(adminUrl);
+    if (cleanUrl !== adminUrl.trim()) {
+      setAdminUrl(cleanUrl);
+      try {
+        localStorage.setItem('hermes_admin_url', cleanUrl);
+      } catch {
+        // Ignore storage write errors in restricted contexts.
+      }
+    }
     try {
-      const res = await invoke('send_presence_beacon', { adminUrl: adminUrl.trim(), strictTor });
-      if (res.status === 'tor_failed' || res.status === 'tor_initializing') {
-        setPingResult({ success: false, message: res.message || res.error || 'Tor connection failed' });
-        if (showNotification) showNotification(res.message || 'Tor connection failed', 'warn');
+      const res = await invoke('send_presence_beacon', { adminUrl: cleanUrl });
+      if (res.status === 'tor_failed' || res.status === 'tor_initializing' || res.status === 'tor_connecting') {
+        const isConnecting = res.status === 'tor_connecting' || res.status === 'tor_initializing';
+        setPingResult({ success: isConnecting, message: res.message || res.error || 'Waiting for Tor circuit to admin onion service' });
+        if (showNotification) showNotification(res.message || 'Tor connection not ready', isConnecting ? 'info' : 'warn');
       } else {
-        const msg = res.status === 'tor_connecting'
-          ? 'Tor circuits establishing to onion service...'
-          : `Beacon delivered! Status: ${res.status || 'acknowledged'}`;
-        setPingResult({ success: true, message: msg });
-        if (showNotification) showNotification('Presence beacon dispatched to Creator Admin!', 'success');
+        setPingResult({ success: true, message: `Beacon delivered over Tor! Status: ${res.status || 'acknowledged'}` });
+        if (showNotification) showNotification('Presence beacon dispatched to Creator Admin over Tor!', 'success');
       }
     } catch (e) {
       setPingResult({ success: false, message: `Ping failed: ${e}` });
@@ -227,26 +223,30 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
                   <Cpu size={14} color="var(--accent)" /> Node Hardware ID (HWID)
                 </span>
                 <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    onClick={handleRegenerateHwid}
-                    disabled={regenerating}
-                    title="Generate new HWID for testing license issuance and activation"
-                    style={{ background: 'transparent', border: '1px solid var(--panel-border)', color: 'var(--text-secondary)', padding: '3px 8px', borderRadius: '5px', fontSize: '0.75rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
-                  >
-                    <RefreshCw size={12} className={regenerating ? 'spin' : ''} />
-                    <span>Regenerate Test ID</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleResetHwid}
-                    disabled={regenerating}
-                    title="Reset to native physical motherboard HWID"
-                    style={{ background: 'transparent', border: '1px solid var(--panel-border)', color: 'var(--text-secondary)', padding: '3px 8px', borderRadius: '5px', fontSize: '0.75rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
-                  >
-                    <RotateCcw size={12} />
-                    <span>Reset to Native</span>
-                  </button>
+                  {import.meta.env.DEV && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleRegenerateHwid}
+                        disabled={regenerating}
+                        title="Generate new HWID for testing license issuance and activation"
+                        style={{ background: 'transparent', border: '1px solid var(--panel-border)', color: 'var(--text-secondary)', padding: '3px 8px', borderRadius: '5px', fontSize: '0.75rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
+                      >
+                        <RefreshCw size={12} className={regenerating ? 'spin' : ''} />
+                        <span>Regenerate Test ID</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleResetHwid}
+                        disabled={regenerating}
+                        title="Reset to native physical motherboard HWID"
+                        style={{ background: 'transparent', border: '1px solid var(--panel-border)', color: 'var(--text-secondary)', padding: '3px 8px', borderRadius: '5px', fontSize: '0.75rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
+                      >
+                        <RotateCcw size={12} />
+                        <span>Reset to Native</span>
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={handleCopyHwid}
@@ -327,8 +327,28 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
                   type="text"
                   value={adminUrl}
                   onChange={e => {
-                    setAdminUrl(e.target.value);
-                    try { localStorage.setItem('hermes_admin_url', e.target.value); } catch {}
+                    const nextVal = e.target.value;
+                    setAdminUrl(nextVal);
+                    const clean = sanitizeAdminOnionUrl(nextVal);
+                    if (clean === nextVal.trim()) {
+                      try {
+                        localStorage.setItem('hermes_admin_url', clean);
+                      } catch {
+                        // Ignore storage write errors in restricted contexts.
+                      }
+                    }
+                  }}
+                  onBlur={e => {
+                    const clean = sanitizeAdminOnionUrl(e.target.value);
+                    if (clean !== e.target.value.trim() && e.target.value.trim() !== '') {
+                      if (showNotification) showNotification('Only Tor .onion endpoints are allowed for Creator Admin.', 'error');
+                    }
+                    setAdminUrl(clean);
+                    try {
+                      localStorage.setItem('hermes_admin_url', clean);
+                    } catch {
+                      // Ignore storage write errors in restricted contexts.
+                    }
                   }}
                   placeholder="http://<onion-address>.onion/api/presence/ping"
                   style={{ ...fieldStyle, flex: 1, fontFamily: 'var(--font-mono)', fontSize: '0.8rem' }}
@@ -344,30 +364,22 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
                 </button>
               </div>
 
-              {/* Quick Presets for Dev testing */}
+              {/* Tor Onion Preset */}
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>Presets:</span>
+                <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>Transport:</span>
                 <button
                   type="button"
                   onClick={() => {
-                    const url = 'http://3x6czjdepeln4lp3edffs2fqkh75l4guuugfxom54uq5pvx5fkitiuqd.onion/api/presence/ping';
-                    setAdminUrl(url);
-                    try { localStorage.setItem('hermes_admin_url', url); } catch {}
+                    setAdminUrl(DEFAULT_CREATOR_ADMIN_ONION_URL);
+                    try {
+                      localStorage.setItem('hermes_admin_url', DEFAULT_CREATOR_ADMIN_ONION_URL);
+                    } catch {
+                      // Ignore storage write errors in restricted contexts.
+                    }
                   }}
                   style={{ background: 'transparent', border: '1px solid var(--panel-border)', color: 'var(--accent)', borderRadius: '4px', padding: '2px 8px', fontSize: '0.72rem', cursor: 'pointer' }}
                 >
-                  Tor Onion Service
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const url = 'http://127.0.0.1:9090/api/presence/ping';
-                    setAdminUrl(url);
-                    try { localStorage.setItem('hermes_admin_url', url); } catch {}
-                  }}
-                  style={{ background: 'transparent', border: '1px solid var(--panel-border)', color: 'var(--accent)', borderRadius: '4px', padding: '2px 8px', fontSize: '0.72rem', cursor: 'pointer' }}
-                >
-                  Local Dev (127.0.0.1:9090)
+                  Reset Default .onion Endpoint
                 </button>
               </div>
 
@@ -377,28 +389,16 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
                 </div>
               )}
 
-              {/* Strict Tor Routing Toggle */}
+              {/* Tor-Only Enforcement Notice */}
               <div style={{ marginTop: '0.85rem', paddingTop: '0.75rem', borderTop: '1px solid var(--panel-border)' }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', userSelect: 'none' }}>
-                  <input
-                    type="checkbox"
-                    checked={strictTor}
-                    onChange={e => {
-                      const val = e.target.checked;
-                      setStrictTor(val);
-                      writePref(PREF_KEYS.strictTor, val);
-                      if (showNotification) {
-                        showNotification(val ? 'Strict Tor routing active: localhost fallback disabled.' : 'Local dev bridge fallback enabled (127.0.0.1:9090).', 'info');
-                      }
-                    }}
-                    style={toggleStyle}
-                  />
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <Lock size={14} color="var(--accent)" />
                   <span style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-primary)' }}>
-                    Strict Tor Routing (Disable 127.0.0.1:9090 Localhost Fallback)
+                    Tor-Only Admin Portal Transport Enforced
                   </span>
-                </label>
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', display: 'block', marginTop: '3px', marginLeft: '26px', lineHeight: 1.4 }}>
-                  When enabled, presence beacons strictly route through Tor hidden services. If Tor circuits are not yet established, it will not fall back to 127.0.0.1:9090.
+                </div>
+                <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', display: 'block', marginTop: '3px', marginLeft: '22px', lineHeight: 1.4 }}>
+                  All admin portal requests, presence beacons, CRL syncs, and OTA downloads strictly route over Tor v3 hidden services (.onion). Localhost and clearnet connections are permanently disabled.
                 </span>
               </div>
             </div>
@@ -537,14 +537,18 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
                 {/* Standard */}
                 <div
                   role="radio"
+                  tabIndex={0}
                   aria-checked={transferMode === 'standard'}
                   onClick={() => changed(setTransferMode)('standard')}
+                  onKeyDown={(e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); changed(setTransferMode)('standard'); } }}
                   style={{
                     padding: '12px',
                     borderRadius: '8px',
                     cursor: 'pointer',
                     background: transferMode === 'standard' ? 'var(--accent-wash)' : 'var(--surface-2)',
                     border: `1px solid ${transferMode === 'standard' ? 'var(--accent)' : 'var(--panel-border)'}`,
+                    outline: 'none',
+                    transition: 'all 0.15s ease'
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
@@ -559,14 +563,18 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
                 {/* Turbo */}
                 <div
                   role="radio"
+                  tabIndex={0}
                   aria-checked={transferMode === 'turbo'}
                   onClick={() => changed(setTransferMode)('turbo')}
+                  onKeyDown={(e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); changed(setTransferMode)('turbo'); } }}
                   style={{
                     padding: '12px',
                     borderRadius: '8px',
                     cursor: 'pointer',
                     background: transferMode === 'turbo' ? 'var(--accent-wash)' : 'var(--surface-2)',
                     border: `1px solid ${transferMode === 'turbo' ? 'var(--accent)' : 'var(--panel-border)'}`,
+                    outline: 'none',
+                    transition: 'all 0.15s ease'
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
@@ -581,14 +589,18 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
                 {/* Fountain */}
                 <div
                   role="radio"
+                  tabIndex={0}
                   aria-checked={transferMode === 'fountain'}
                   onClick={() => changed(setTransferMode)('fountain')}
+                  onKeyDown={(e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); changed(setTransferMode)('fountain'); } }}
                   style={{
                     padding: '12px',
                     borderRadius: '8px',
                     cursor: 'pointer',
                     background: transferMode === 'fountain' ? 'var(--accent-wash)' : 'var(--surface-2)',
                     border: `1px solid ${transferMode === 'fountain' ? 'var(--accent)' : 'var(--panel-border)'}`,
+                    outline: 'none',
+                    transition: 'all 0.15s ease'
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
@@ -633,6 +645,8 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
                       key={num}
                       type="button"
                       disabled={disabled}
+                      aria-pressed={selected}
+                      aria-label={`${num} ${num === 1 ? 'Circuit' : 'Circuits'}`}
                       onClick={() => changed(setTransferCircuits)(String(num))}
                       style={{
                         flex: 1,
@@ -668,6 +682,19 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
                 type="text"
                 value={downloadDir}
                 onChange={e => changed(setDownloadDir)(e.target.value)}
+                onBlur={async (e) => {
+                  const trimmed = e.target.value.trim();
+                  try {
+                    const resolved = await invoke('recv_file_transfer', { saveDir: trimmed || null });
+                    if (showNotification && trimmed) {
+                      showNotification(`Download directory set to ${resolved}`, 'success');
+                    }
+                  } catch (err) {
+                    if (showNotification) {
+                      showNotification(`Invalid download directory: ${err}`, 'error');
+                    }
+                  }
+                }}
                 placeholder="Downloads (default folder in user home directory)"
                 style={fieldStyle}
               />
@@ -698,12 +725,22 @@ export default function Settings({ keepAlive, setKeepAlive, theme, setTheme, onR
               </label>
             </div>
 
-            <div className="input-group">
+            <div className="input-group" style={{ marginBottom: '1rem' }}>
               <label>Local Proxy Port</label>
               <input type="text" value="None (Tor runs inside Hermes)" disabled style={{ ...fieldStyle, opacity: 0.7 }} />
               <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
                 Hermes embeds Tor, so no SOCKS port is opened for other programs to use.
               </span>
+            </div>
+
+            <div className="input-group" style={{ marginBottom: 0 }}>
+              <label>Active v3 Onion Address</label>
+              <input
+                type="text"
+                readOnly
+                value={onionAddress || (torPhase === 'online' ? 'Admin-only mode (activate license to launch P2P onion service)' : 'Not initialized yet')}
+                style={{ ...fieldStyle, opacity: 0.85, fontFamily: 'var(--font-mono)', fontSize: '0.8rem' }}
+              />
             </div>
 
           </div>

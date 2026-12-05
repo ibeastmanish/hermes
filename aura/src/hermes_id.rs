@@ -134,14 +134,16 @@ pub fn onion_address_from_pubkey(pubkey: &[u8; 32]) -> String {
 }
 
 /// Computes the 32-byte cryptographic bundle commitment hash using SHA3-256.
-/// Formula: SHA3-256("hermes-id-v2" || pgp_fingerprint || noise_static_pubkey || client_auth_pubkey)
+/// Formula: SHA3-256("hermes-id-v2" || onion_pk || pgp_fingerprint || noise_static_pubkey || client_auth_pubkey)
 pub fn compute_bundle_commitment(
+    onion_pk: &[u8; 32],
     pgp_fingerprint: &[u8],
     noise_static_pubkey: &[u8; 32],
     client_auth_pubkey: &[u8; 32],
 ) -> [u8; 32] {
     let mut hasher = Sha3_256::new();
     hasher.update(b"hermes-id-v2");
+    hasher.update(onion_pk);
     hasher.update(pgp_fingerprint);
     hasher.update(noise_static_pubkey);
     hasher.update(client_auth_pubkey);
@@ -165,32 +167,16 @@ pub fn bundle_commitment_sas(commitment: &[u8; 32]) -> String {
     format!("{}-{}-{}-{}", &hex_str[0..4], &hex_str[4..8], &hex_str[8..12], &hex_str[12..16])
 }
 
-/// Derives a mathematically valid Curve25519 keypair from a seed or secret context.
-pub fn derive_curve25519_keypair(label: &[u8], seed: &[u8]) -> ([u8; 32], [u8; 32]) {
-    use sha3::{Digest, Sha3_256};
-    use tor_llcrypto::pk::curve25519::{PublicKey as Curve25519PublicKey, StaticSecret};
-
-    let mut h = Sha3_256::new();
-    h.update(b"hermes-curve25519-kdf-v2:");
-    h.update(label);
-    h.update(seed);
-    let digest = h.finalize();
-    let mut raw_scalar = [0u8; 32];
-    raw_scalar.copy_from_slice(&digest);
-
-    let secret = StaticSecret::from(raw_scalar);
-    let public = Curve25519PublicKey::from(&secret);
-    (*secret.as_bytes(), *public.as_bytes())
-}
-
-/// Generates a fresh random Curve25519 keypair using CSPRNG.
+/// Generates a fresh random Curve25519 keypair using OS CSPRNG (`OsRng`).
 pub fn generate_curve25519_keypair() -> ([u8; 32], [u8; 32]) {
     use rand::RngCore;
     use tor_llcrypto::pk::curve25519::{PublicKey as Curve25519PublicKey, StaticSecret};
+    use zeroize::Zeroize;
 
     let mut raw_scalar = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut raw_scalar);
+    rand::rngs::OsRng.fill_bytes(&mut raw_scalar);
     let secret = StaticSecret::from(raw_scalar);
+    raw_scalar.zeroize();
     let public = Curve25519PublicKey::from(&secret);
     (*secret.as_bytes(), *public.as_bytes())
 }
@@ -234,12 +220,14 @@ pub fn create_hermes_id(
     noise_static_pubkey: &[u8; 32],
     client_auth_pubkey: &[u8; 32],
 ) -> Result<String> {
-    let commitment = compute_bundle_commitment(pgp_fingerprint, noise_static_pubkey, client_auth_pubkey);
+    let onion_pk = onion_pubkey_from_address(onion)?;
+    let commitment = compute_bundle_commitment(&onion_pk, pgp_fingerprint, noise_static_pubkey, client_auth_pubkey);
     format_hermes_id(onion, client_auth_pubkey, &commitment)
 }
 
 /// Computes the canonical 97-byte Hermes ID directly from PGP public key bytes and onion address.
-/// Derives mathematically valid Curve25519 public keys if explicit keys are not supplied.
+/// Uses explicit node Curve25519 public keys when supplied, or fresh CSPRNG Curve25519 keys when omitted
+/// (never derives keys deterministically from public PGP fingerprints).
 pub fn create_hermes_id_from_pgp(
     onion: &str,
     pgp_pubkey_bytes: &[u8],
@@ -251,7 +239,7 @@ pub fn create_hermes_id_from_pgp(
     let client_auth: [u8; 32] = match client_auth_opt {
         Some(k) => *k,
         None => {
-            let (_sk, pk) = derive_curve25519_keypair(b"client-auth", &pgp_fp);
+            let (_sk, pk) = generate_curve25519_keypair();
             pk
         }
     };
@@ -259,7 +247,7 @@ pub fn create_hermes_id_from_pgp(
     let noise_pub: [u8; 32] = match noise_pub_opt {
         Some(k) => *k,
         None => {
-            let (_sk, pk) = derive_curve25519_keypair(b"noise-static", &pgp_fp);
+            let (_sk, pk) = generate_curve25519_keypair();
             pk
         }
     };
@@ -423,23 +411,37 @@ mod tests {
         assert_eq!(parsed.version, HERMES_ID_VERSION);
         assert_eq!(parsed.client_auth_pub_key_hex.as_deref(), Some(hex::encode(client_auth).as_str()));
 
-        let expected_commitment = compute_bundle_commitment(&pgp_fp, &noise_pk, &client_auth);
+        let expected_commitment = compute_bundle_commitment(&onion_pk, &pgp_fp, &noise_pk, &client_auth);
         assert_eq!(parsed.commitment_hex.as_deref(), Some(hex::encode(expected_commitment).as_str()));
     }
 
     #[test]
     fn test_bundle_commitment_reproducible() {
+        let onion_pk = [0x01u8; 32];
         let pgp_fp = [0x11u8; 32];
         let noise_pk = [0x22u8; 32];
         let client_auth = [0x33u8; 32];
 
-        let c1 = compute_bundle_commitment(&pgp_fp, &noise_pk, &client_auth);
-        let c2 = compute_bundle_commitment(&pgp_fp, &noise_pk, &client_auth);
+        let c1 = compute_bundle_commitment(&onion_pk, &pgp_fp, &noise_pk, &client_auth);
+        let c2 = compute_bundle_commitment(&onion_pk, &pgp_fp, &noise_pk, &client_auth);
         assert_eq!(c1, c2);
 
         let client_auth_alt = [0x44u8; 32];
-        let c3 = compute_bundle_commitment(&pgp_fp, &noise_pk, &client_auth_alt);
+        let c3 = compute_bundle_commitment(&onion_pk, &pgp_fp, &noise_pk, &client_auth_alt);
         assert_ne!(c1, c3);
+
+        // Changing onion_pk must invalidate the commitment to prevent rendezvous substitution
+        let onion_alt = [0x99u8; 32];
+        let c4 = compute_bundle_commitment(&onion_alt, &pgp_fp, &noise_pk, &client_auth);
+        assert_ne!(c1, c4);
+
+        // Generating Hermes ID without explicit keys uses CSPRNG rather than deterministic PGP derivation
+        let id_pub = [0x55u8; 32];
+        let id = crate::create_identity("p", "csprng@hermes.test", "ecc").unwrap();
+        let onion = onion_address_from_pubkey(&id_pub);
+        let h1 = create_hermes_id_from_pgp(&onion, &id.public_key.bytes, None, None).unwrap();
+        let h2 = create_hermes_id_from_pgp(&onion, &id.public_key.bytes, None, None).unwrap();
+        assert_ne!(h1, h2, "Unbound Curve25519 keys must come from CSPRNG, not deterministic PGP FP");
     }
 
     #[test]
