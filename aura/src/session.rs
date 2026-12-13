@@ -36,6 +36,21 @@ pub const FRAME_TYPE_PONG: u8 = 0x03;
 /// Transport frame type: Graceful session termination.
 pub const FRAME_TYPE_CLOSE: u8 = 0x04;
 
+/// Transport frame type: Intermediate fragment of an encrypted payload > 65500 B.
+pub const FRAME_TYPE_DATA_FRAG: u8 = 0x05;
+
+/// Transport frame type: Final fragment of a multi-frame encrypted payload.
+pub const FRAME_TYPE_DATA_FRAG_END: u8 = 0x06;
+
+/// Transport frame type: Explicit bilateral symmetric TransportState rekey notification.
+pub const FRAME_TYPE_REKEY: u8 = 0x07;
+
+/// Maximum plaintext per single Noise AEAD frame (leaves room for 1B inner frame_type + 16B Poly1305 tag within 65535B Noise limit).
+pub const NOISE_MAX_FRAME_PLAINTEXT: usize = 65500;
+
+/// Automatic outgoing frame interval at which `EstablishedSession` rotates symmetric transport keys.
+pub const AUTO_REKEY_INTERVAL_FRAMES: u64 = 512;
+
 /// Represents an unpacked frame from a long-lived Noise session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransportFrame {
@@ -47,7 +62,6 @@ pub struct TransportFrame {
 /// A 32-byte static Noise keypair for Curve25519 with automatic zeroization and XOR-masked memory protection.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct NoiseStaticKeypair {
-    pub private: [u8; 32],
     #[zeroize(skip)]
     pub public: [u8; 32],
     pub masked_private: MaskedMemory,
@@ -57,20 +71,18 @@ impl NoiseStaticKeypair {
     /// Generates a new random Curve25519 static keypair using `snow`.
     pub fn generate() -> Result<Self> {
         let builder = snow::Builder::new(NOISE_PATTERN.parse()?);
-        let keypair = builder.generate_keypair()?;
-        let mut private = [0u8; 32];
+        let mut keypair = builder.generate_keypair()?;
         let mut public = [0u8; 32];
-        private.copy_from_slice(&keypair.private);
         public.copy_from_slice(&keypair.public);
-        let masked_private = MaskedMemory::new(&private);
-        Ok(Self { private, public, masked_private })
+        let masked_private = MaskedMemory::new(&keypair.private);
+        keypair.private.zeroize();
+        Ok(Self { public, masked_private })
     }
 
-    /// Creates a keypair from raw private and public byte slices.
+    /// Creates a keypair from raw private and public byte slices, masking the private key immediately.
     pub fn from_bytes(private_bytes: &[u8; 32], public_bytes: &[u8; 32]) -> Self {
         let masked_private = MaskedMemory::new(private_bytes);
         Self {
-            private: *private_bytes,
             public: *public_bytes,
             masked_private,
         }
@@ -111,7 +123,7 @@ pub fn verify_noise_static_key(
 
 /// Encodes the authentication payload carried inside Noise handshake Message 2 and Message 3:
 /// `[PGP Fingerprint (32B) || Signature Len (4B u32 BE) || Detached Signature (SB)]`
-fn pack_handshake_auth_payload(
+pub fn pack_handshake_auth_payload(
     pgp_privkey: &PrivateKey,
     passphrase: &str,
     pgp_fingerprint: &[u8; 32],
@@ -128,33 +140,46 @@ fn pack_handshake_auth_payload(
     Ok(payload)
 }
 
-/// Unpacks and verifies the authentication payload received in Noise handshake Message 2 or Message 3.
-fn unpack_and_verify_handshake_payload(
-    payload: &[u8],
-    remote_noise_static_pub: &[u8; 32],
-    verified_contacts: &[PublicKey],
-    expected_fingerprint: Option<&[u8; 32]>,
-) -> Result<VerifiedPeer> {
+/// Unpacked raw handshake auth header `[PGP Fingerprint (32B) || Signature]` prior to contact lookup.
+#[derive(Clone, Debug)]
+pub struct RawHandshakeAuth {
+    pub pgp_fingerprint: [u8; 32],
+    pub signature: Vec<u8>,
+}
+
+fn parse_handshake_auth_payload(payload: &[u8]) -> Result<RawHandshakeAuth> {
     if payload.len() < 36 {
         bail!("Noise handshake authentication payload too short (must be >= 36 bytes)");
     }
-
-    let mut peer_fp = [0u8; 32];
-    peer_fp.copy_from_slice(&payload[0..32]);
-
-    if let Some(expected_fp) = expected_fingerprint {
-        if !constant_time_eq(&peer_fp, expected_fp) {
-            bail!("Peer PGP fingerprint mismatch during Noise handshake");
-        }
-    }
+    let mut pgp_fingerprint = [0u8; 32];
+    pgp_fingerprint.copy_from_slice(&payload[0..32]);
 
     let sig_len = u32::from_be_bytes([payload[32], payload[33], payload[34], payload[35]]) as usize;
     if payload.len() < 36 + sig_len {
         bail!("Noise handshake signature truncated in payload");
     }
-    let signature = &payload[36..36 + sig_len];
 
-    // Find contact by fingerprint
+    Ok(RawHandshakeAuth {
+        pgp_fingerprint,
+        signature: payload[36..36 + sig_len].to_vec(),
+    })
+}
+
+/// Checks `raw_auth` against `verified_contacts` (returning `Ok(None)` only when the claimed
+/// fingerprint does not belong to any pinned contact; failing if an expected fingerprint mismatches
+/// or a pinned contact's OpenPGP signature fails verification).
+fn verify_handshake_auth_with_contacts(
+    raw_auth: &RawHandshakeAuth,
+    remote_noise_static_pub: &[u8; 32],
+    verified_contacts: &[PublicKey],
+    expected_fingerprint: Option<&[u8; 32]>,
+) -> Result<Option<VerifiedPeer>> {
+    if let Some(expected_fp) = expected_fingerprint {
+        if !constant_time_eq(&raw_auth.pgp_fingerprint, expected_fp) {
+            bail!("Peer PGP fingerprint mismatch during Noise handshake");
+        }
+    }
+
     use sequoia_openpgp::cert::Cert;
     use sequoia_openpgp::parse::Parse;
 
@@ -162,26 +187,44 @@ fn unpack_and_verify_handshake_payload(
     for contact in verified_contacts {
         if let Ok(cert) = Cert::from_bytes(&contact.bytes) {
             let fp = cert_fingerprint_32(&cert);
-            if constant_time_eq(&fp, &peer_fp) {
+            if constant_time_eq(&fp, &raw_auth.pgp_fingerprint) {
                 matched_contact = Some(contact);
                 break;
             }
         }
     }
 
-    let contact_pubkey = matched_contact
-        .ok_or_else(|| anyhow!("Noise handshake received from unknown/unverified contact"))?;
+    let Some(contact_pubkey) = matched_contact else {
+        return Ok(None);
+    };
 
-    let valid = verify_noise_static_key(remote_noise_static_pub, signature, contact_pubkey)
+    let valid = verify_noise_static_key(remote_noise_static_pub, &raw_auth.signature, contact_pubkey)
         .context("Failed verifying peer's signed Noise static key with PGP certificate")?;
     if !valid {
         bail!("Invalid OpenPGP signature over Noise static public key");
     }
 
-    Ok(VerifiedPeer {
-        pgp_fingerprint: peer_fp,
+    Ok(Some(VerifiedPeer {
+        pgp_fingerprint: raw_auth.pgp_fingerprint,
         noise_static_pub: *remote_noise_static_pub,
-    })
+    }))
+}
+
+/// Unpacks and verifies the authentication payload received in Noise handshake Message 2 or Message 3.
+fn unpack_and_verify_handshake_payload(
+    payload: &[u8],
+    remote_noise_static_pub: &[u8; 32],
+    verified_contacts: &[PublicKey],
+    expected_fingerprint: Option<&[u8; 32]>,
+) -> Result<VerifiedPeer> {
+    let raw_auth = parse_handshake_auth_payload(payload)?;
+    verify_handshake_auth_with_contacts(
+        &raw_auth,
+        remote_noise_static_pub,
+        verified_contacts,
+        expected_fingerprint,
+    )?
+    .ok_or_else(|| anyhow!("Noise handshake received from unknown/unverified contact"))
 }
 
 /// State machine for initiating a Noise XX handshake.
@@ -194,8 +237,9 @@ impl NoiseInitiator {
     /// Creates a new Noise initiator with a local Curve25519 static keypair.
     pub fn new(static_key: &NoiseStaticKeypair) -> Result<Self> {
         let builder = snow::Builder::new(NOISE_PATTERN.parse()?);
+        let sk = static_key.unmask_private();
         let state = builder
-            .local_private_key(&static_key.private)
+            .local_private_key(&sk)
             .build_initiator()?;
         Ok(Self {
             state,
@@ -236,6 +280,43 @@ impl NoiseInitiator {
         )
     }
 
+    /// Step 2 (Hermes ID onboarding): Processes Message 2 when responder's full OpenPGP certificate
+    /// is not yet pinned locally, authenticating `(onion_pk, pgp_fingerprint, remote_noise_static, client_auth_pubkey)`
+    /// against the SHA3-256 Hermes ID `bundle_commitment` before sending Message 3.
+    pub fn read_message_2_with_commitment(
+        &mut self,
+        msg_2: &[u8],
+        expected_onion_pk: &[u8; 32],
+        expected_client_auth_pub: &[u8; 32],
+        expected_bundle_commitment: &[u8; 32],
+    ) -> Result<(RawHandshakeAuth, [u8; 32])> {
+        let mut payload = vec![0u8; MAX_NOISE_MSG_LEN];
+        let payload_len = self.state.read_message(msg_2, &mut payload)?;
+        let remote_static_slice = self
+            .state
+            .get_remote_static()
+            .ok_or_else(|| anyhow!("Remote static key missing after Noise Message 2"))?;
+
+        if remote_static_slice.len() != 32 {
+            bail!("Invalid remote static key length: expected 32 bytes");
+        }
+        let mut remote_static = [0u8; 32];
+        remote_static.copy_from_slice(remote_static_slice);
+
+        let raw_auth = parse_handshake_auth_payload(&payload[..payload_len])?;
+        let computed = crate::hermes_id::compute_bundle_commitment(
+            expected_onion_pk,
+            &raw_auth.pgp_fingerprint,
+            &remote_static,
+            expected_client_auth_pub,
+        );
+        if !constant_time_eq(&computed, expected_bundle_commitment) {
+            bail!("Peer Noise Message 2 failed Hermes ID bundle commitment check");
+        }
+
+        Ok((raw_auth, remote_static))
+    }
+
     /// Step 3: Generates Handshake Message 3 (`-> s, se`) carrying the initiator's signed static key,
     /// transitioning into an `EstablishedSession`.
     pub fn write_message_3(
@@ -267,10 +348,7 @@ impl NoiseInitiator {
         let transport = self.state.into_transport_mode()?;
         Ok((
             msg_len,
-            EstablishedSession {
-                transport,
-                remote_static_pub,
-            },
+            EstablishedSession::from_transport(transport, remote_static_pub),
         ))
     }
 }
@@ -286,8 +364,9 @@ impl NoiseResponder {
     /// Creates a new Noise responder with a local Curve25519 static keypair.
     pub fn new(static_key: &NoiseStaticKeypair) -> Result<Self> {
         let builder = snow::Builder::new(NOISE_PATTERN.parse()?);
+        let sk = static_key.unmask_private();
         let state = builder
-            .local_private_key(&static_key.private)
+            .local_private_key(&sk)
             .build_responder()?;
         Ok(Self {
             state,
@@ -349,11 +428,29 @@ impl NoiseResponder {
     /// Step 3: Processes Handshake Message 3 (`-> s, se`), verifies initiator's PGP signature,
     /// and transitions into an `EstablishedSession`.
     pub fn read_message_3(
-        mut self,
+        self,
         msg_3: &[u8],
         verified_contacts: &[PublicKey],
         expected_fingerprint: Option<&[u8; 32]>,
     ) -> Result<(VerifiedPeer, EstablishedSession)> {
+        let (peer_trust, session) = self.read_message_3_or_onboarding(msg_3, verified_contacts, expected_fingerprint)?;
+        match peer_trust {
+            NoiseResponderPeer::Trusted(peer) => Ok((peer, session)),
+            NoiseResponderPeer::Onboarding { .. } => {
+                bail!("Noise handshake received from unknown/unverified contact")
+            }
+        }
+    }
+
+    /// Step 3 (node listener): Processes Message 3 against `verified_contacts`. Unknown peers
+    /// return `NoiseResponderPeer::Onboarding` so the node can restrict them strictly to a single
+    /// self-authenticated onboarding `connect_request` payload.
+    pub fn read_message_3_or_onboarding(
+        mut self,
+        msg_3: &[u8],
+        verified_contacts: &[PublicKey],
+        expected_fingerprint: Option<&[u8; 32]>,
+    ) -> Result<(NoiseResponderPeer, EstablishedSession)> {
         let mut payload = vec![0u8; MAX_NOISE_MSG_LEN];
         let payload_len = self.state.read_message(msg_3, &mut payload)?;
 
@@ -365,25 +462,42 @@ impl NoiseResponder {
             .state
             .get_remote_static()
             .ok_or_else(|| anyhow!("Remote static key missing on responder"))?;
+        if remote_static_slice.len() != 32 {
+            bail!("Invalid remote static key length: expected 32 bytes");
+        }
         let mut remote_static_pub = [0u8; 32];
         remote_static_pub.copy_from_slice(remote_static_slice);
 
-        let peer = unpack_and_verify_handshake_payload(
-            &payload[..payload_len],
+        let raw_auth = parse_handshake_auth_payload(&payload[..payload_len])?;
+        let peer_trust = match verify_handshake_auth_with_contacts(
+            &raw_auth,
             &remote_static_pub,
             verified_contacts,
             expected_fingerprint,
-        )?;
+        )? {
+            Some(verified) => NoiseResponderPeer::Trusted(verified),
+            None => NoiseResponderPeer::Onboarding {
+                raw_auth,
+                noise_static_pub: remote_static_pub,
+            },
+        };
 
         let transport = self.state.into_transport_mode()?;
         Ok((
-            peer,
-            EstablishedSession {
-                transport,
-                remote_static_pub,
-            },
+            peer_trust,
+            EstablishedSession::from_transport(transport, remote_static_pub),
         ))
     }
+}
+
+/// Authentication status of a peer completing a Noise_XX responder handshake.
+#[derive(Clone, Debug)]
+pub enum NoiseResponderPeer {
+    Trusted(VerifiedPeer),
+    Onboarding {
+        raw_auth: RawHandshakeAuth,
+        noise_static_pub: [u8; 32],
+    },
 }
 
 /// An active, authenticated Noise session operating in transport mode.
@@ -391,9 +505,22 @@ impl NoiseResponder {
 pub struct EstablishedSession {
     transport: snow::TransportState,
     remote_static_pub: [u8; 32],
+    frames_sent: u64,
+    frames_recv: u64,
+    rekey_count: u64,
 }
 
 impl EstablishedSession {
+    fn from_transport(transport: snow::TransportState, remote_static_pub: [u8; 32]) -> Self {
+        Self {
+            transport,
+            remote_static_pub,
+            frames_sent: 0,
+            frames_recv: 0,
+            rekey_count: 0,
+        }
+    }
+
     /// Encrypts an outgoing message using the ratcheting transport cipher.
     /// `out_buf` must be at least `plaintext.len() + NOISE_TAG_LEN` bytes.
     pub fn encrypt_message(&mut self, plaintext: &[u8], out_buf: &mut [u8]) -> Result<usize> {
@@ -411,19 +538,42 @@ impl EstablishedSession {
         &self.remote_static_pub
     }
 
-    /// Writes an encrypted, bucket-padded frame over an async stream.
-    pub async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
+    /// Returns count of bilateral/unilateral transport key rotations performed on this session.
+    pub fn rekey_count(&self) -> u64 {
+        self.rekey_count
+    }
+
+    /// Encrypts an explicit `FRAME_TYPE_REKEY` wire frame and rotates the outgoing cipher state.
+    pub fn encode_rekey_wire(&mut self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.append_single_frame_wire(&mut out, FRAME_TYPE_REKEY, &[])?;
+        self.transport.rekey_outgoing();
+        self.rekey_count += 1;
+        Ok(out)
+    }
+
+    /// Explicitly triggers Noise transport key rotation (`FRAME_TYPE_REKEY`) and rotates the outgoing cipher state.
+    pub async fn rekey<W: tokio::io::AsyncWrite + Unpin>(&mut self, writer: &mut W) -> Result<usize> {
+        use tokio::io::AsyncWriteExt;
+        let wire = self.encode_rekey_wire()?;
+        writer.write_all(&wire).await?;
+        writer.flush().await?;
+        Ok(wire.len())
+    }
+
+    /// Encodes a single AEAD-encrypted, 498-byte Tor-cell quantized Noise frame (`<= NOISE_MAX_FRAME_PLAINTEXT` bytes)
+    /// into `out_buf` synchronously (without holding locks across `.await`).
+    fn append_single_frame_wire(
         &mut self,
-        writer: &mut W,
+        out_buf: &mut Vec<u8>,
         frame_type: u8,
         plaintext: &[u8],
     ) -> Result<usize> {
         use rand::RngCore;
-        use tokio::io::AsyncWriteExt;
         use crate::mesh_engine::calculate_padded_size;
 
-        if plaintext.len() > crate::mesh_engine::MAX_CHAT_MESSAGE_BYTES {
-            bail!("Payload exceeds maximum message size");
+        if plaintext.len() > NOISE_MAX_FRAME_PLAINTEXT {
+            bail!("Single Noise frame plaintext {} exceeds {NOISE_MAX_FRAME_PLAINTEXT}", plaintext.len());
         }
 
         // Authenticate frame_type inside Noise AEAD payload to prevent silent drop tampering
@@ -446,22 +596,98 @@ impl EstablishedSession {
         header[5..9].copy_from_slice(&(enc_len as u32).to_le_bytes());
         header[9..13].copy_from_slice(&(padded_size as u32).to_le_bytes());
 
-        writer.write_all(&header).await?;
-        writer.write_all(&enc_buf[..enc_len]).await?;
+        out_buf.reserve(total_wire_size);
+        out_buf.extend_from_slice(&header);
+        out_buf.extend_from_slice(&enc_buf[..enc_len]);
 
         if pad_len > 0 {
-            let mut pad_chunk = [0u8; 4096];
-            let mut remaining = pad_len;
-            while remaining > 0 {
-                let to_write = remaining.min(pad_chunk.len());
-                rand::rngs::OsRng.fill_bytes(&mut pad_chunk[..to_write]);
-                writer.write_all(&pad_chunk[..to_write]).await?;
-                remaining -= to_write;
+            let old_len = out_buf.len();
+            out_buf.resize(old_len + pad_len, 0);
+            rand::rngs::OsRng.fill_bytes(&mut out_buf[old_len..old_len + pad_len]);
+        }
+        self.frames_sent += 1;
+
+        Ok(total_wire_size)
+    }
+
+    /// Synchronously encodes an encrypted, bucket-padded frame (segmenting payloads `> 65500 B` up to
+    /// `MAX_CHAT_MESSAGE_BYTES` via `FRAME_TYPE_DATA_FRAG` and appending `FRAME_TYPE_REKEY` every
+    /// `AUTO_REKEY_INTERVAL_FRAMES` outgoing frames).
+    pub fn encode_frame_wire(&mut self, frame_type: u8, plaintext: &[u8]) -> Result<Vec<u8>> {
+        if plaintext.len() > crate::mesh_engine::MAX_CHAT_MESSAGE_BYTES {
+            bail!("Payload exceeds maximum message size");
+        }
+
+        let mut out_buf = Vec::new();
+        if plaintext.len() <= NOISE_MAX_FRAME_PLAINTEXT {
+            self.append_single_frame_wire(&mut out_buf, frame_type, plaintext)?;
+        } else {
+            if frame_type != FRAME_TYPE_DATA {
+                bail!("Only FRAME_TYPE_DATA supports multi-frame fragmentation");
+            }
+            let chunks: Vec<&[u8]> = plaintext.chunks(NOISE_MAX_FRAME_PLAINTEXT).collect();
+            let last_idx = chunks.len().saturating_sub(1);
+            for (idx, chunk) in chunks.into_iter().enumerate() {
+                let ftype = if idx == last_idx {
+                    FRAME_TYPE_DATA_FRAG_END
+                } else {
+                    FRAME_TYPE_DATA_FRAG
+                };
+                self.append_single_frame_wire(&mut out_buf, ftype, chunk)?;
             }
         }
-        writer.flush().await?;
 
-        Ok(13 + padded_size)
+        if frame_type != FRAME_TYPE_REKEY
+            && self.frames_sent > 0
+            && self.frames_sent % AUTO_REKEY_INTERVAL_FRAMES == 0
+        {
+            self.append_single_frame_wire(&mut out_buf, FRAME_TYPE_REKEY, &[])?;
+            self.transport.rekey_outgoing();
+            self.rekey_count += 1;
+        }
+
+        Ok(out_buf)
+    }
+
+    /// Writes an encrypted, bucket-padded frame over an async stream.
+    /// Automatically segments payloads `> 65500 B` (up to `MAX_CHAT_MESSAGE_BYTES`) via `FRAME_TYPE_DATA_FRAG`
+    /// and automatically triggers continuous Noise `rekey()` every `AUTO_REKEY_INTERVAL_FRAMES` outgoing frames.
+    pub async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        frame_type: u8,
+        plaintext: &[u8],
+    ) -> Result<usize> {
+        use tokio::io::AsyncWriteExt;
+        let wire = self.encode_frame_wire(frame_type, plaintext)?;
+        writer.write_all(&wire).await?;
+        writer.flush().await?;
+        Ok(wire.len())
+    }
+
+    /// Synchronously decrypts and verifies a raw frame read via `read_raw_noise_wire_frame`.
+    pub fn decrypt_raw_wire_frame(&mut self, raw: RawNoiseWireFrame) -> Result<TransportFrame> {
+        let mut dec_buf = vec![0u8; raw.cipher_buf.len()];
+        let dec_len = self.decrypt_message(&raw.cipher_buf, &mut dec_buf)?;
+        if dec_len < 1 {
+            bail!("Decrypted frame is empty");
+        }
+        let auth_frame_type = dec_buf[0];
+        if auth_frame_type != raw.wire_frame_type {
+            bail!(
+                "AEAD authentication failure: frame type mismatch (wire={:#04x}, authenticated={:#04x})",
+                raw.wire_frame_type,
+                auth_frame_type
+            );
+        }
+        let payload = dec_buf[1..dec_len].to_vec();
+        self.frames_recv += 1;
+
+        Ok(TransportFrame {
+            frame_type: auth_frame_type,
+            payload,
+            wire_bytes: 13 + raw.padded_size,
+        })
     }
 
     /// Reads and decrypts a padded frame from an async stream with standard chunk idle timeout.
@@ -473,98 +699,182 @@ impl EstablishedSession {
         self.read_frame_with_timeouts(reader, chunk_idle_timeout, None).await
     }
 
-    /// Reads and decrypts a padded frame with dual-tier timeout (chunk idle + size-scaled overall deadline).
+    /// Reads and decrypts a padded frame (transparently handling `FRAME_TYPE_REKEY` key rotation
+    /// and `FRAME_TYPE_DATA_FRAG` / `FRAME_TYPE_DATA_FRAG_END` multi-frame reassembly up to `MAX_CHAT_MESSAGE_BYTES`).
     pub async fn read_frame_with_timeouts<R: tokio::io::AsyncRead + Unpin>(
         &mut self,
         reader: &mut R,
         chunk_idle_timeout: Duration,
         custom_overall_deadline: Option<Duration>,
     ) -> Result<Option<TransportFrame>> {
-        use tokio::io::AsyncReadExt;
-
-        let mut header = [0u8; 13];
-        // Read first byte to detect clean EOF
-        let first_byte_res = tokio::time::timeout(chunk_idle_timeout, reader.read(&mut header[0..1])).await;
-        let n = match first_byte_res {
-            Ok(Ok(0)) => return Ok(None),
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => bail!("Idle timeout waiting for frame header"),
-        };
-        if n == 0 {
-            return Ok(None);
-        }
-
-        // Read remainder of header
-        tokio::time::timeout(chunk_idle_timeout, reader.read_exact(&mut header[1..13]))
-            .await
-            .map_err(|_| anyhow!("Timeout reading frame header"))??;
-
-        if header[0..4] != NOISE_FRAME_MAGIC {
-            bail!("Invalid transport frame magic: expected HNFR, got {:?}", &header[0..4]);
-        }
-        let wire_frame_type = header[4];
-        let enc_len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
-        let padded_size = u32::from_le_bytes(header[9..13].try_into().unwrap()) as usize;
-
-        // Ciphertext must contain at least 1B frame_type + 16B Poly1305 MAC tag
-        if enc_len < NOISE_TAG_LEN + 1 || enc_len > crate::mesh_engine::MAX_CHAT_MESSAGE_BYTES + NOISE_TAG_LEN + 1 {
-            bail!("Invalid ciphertext length in frame: {enc_len}");
-        }
-        if padded_size < enc_len || padded_size > (crate::mesh_engine::MAX_CHAT_MESSAGE_BYTES + NOISE_TAG_LEN + 1) * 2 {
-            bail!("Invalid padded size in frame: {padded_size}");
-        }
-
-        // Dual-tier timeout: compute size-scaled overall deadline matching mesh_engine
-        let overall_deadline = custom_overall_deadline
-            .unwrap_or_else(|| crate::mesh_engine::calculate_overall_deadline(padded_size));
-
-        let read_body = async {
-            let mut cipher_buf = vec![0u8; enc_len];
-            tokio::time::timeout(chunk_idle_timeout, reader.read_exact(&mut cipher_buf))
-                .await
-                .map_err(|_| anyhow!("Timeout reading ciphertext"))??;
-
-            // Drain padding without heap allocation
-            let pad_len = padded_size - enc_len;
-            if pad_len > 0 {
-                let mut drain_buf = [0u8; 4096];
-                let mut remaining = pad_len;
-                while remaining > 0 {
-                    let to_read = remaining.min(drain_buf.len());
-                    let n = tokio::time::timeout(chunk_idle_timeout, reader.read(&mut drain_buf[..to_read]))
-                        .await
-                        .map_err(|_| anyhow!("Timeout draining padding"))??;
-                    if n == 0 {
-                        bail!("Unexpected EOF while draining padding");
-                    }
-                    remaining -= n;
+        let mut assembler = FragmentAssembler::default();
+        loop {
+            let Some(raw) = read_raw_noise_wire_frame(reader, chunk_idle_timeout, custom_overall_deadline).await? else {
+                if assembler.is_assembling() {
+                    bail!("Unexpected EOF before receiving final DATA_FRAG_END frame");
                 }
+                return Ok(None);
+            };
+            if let Some(frame) = assembler.process_raw_frame(self, raw)? {
+                return Ok(Some(frame));
             }
+        }
+    }
+}
 
-            Ok(cipher_buf)
-        };
+/// Raw encrypted Noise transport frame read off the wire before AEAD decryption.
+#[derive(Clone, Debug)]
+pub struct RawNoiseWireFrame {
+    pub wire_frame_type: u8,
+    pub cipher_buf: Vec<u8>,
+    pub padded_size: usize,
+}
 
-        let cipher_buf = tokio::time::timeout(overall_deadline, read_body)
+/// Reads the next raw `HNFR` frame asynchronously without holding any `EstablishedSession` mutex.
+pub async fn read_raw_noise_wire_frame<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    chunk_idle_timeout: Duration,
+    custom_overall_deadline: Option<Duration>,
+) -> Result<Option<RawNoiseWireFrame>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut header = [0u8; 13];
+    let first_byte_res = tokio::time::timeout(chunk_idle_timeout, reader.read(&mut header[0..1])).await;
+    let n = match first_byte_res {
+        Ok(Ok(0)) => return Ok(None),
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => bail!("Idle timeout waiting for frame header"),
+    };
+    if n == 0 {
+        return Ok(None);
+    }
+
+    tokio::time::timeout(chunk_idle_timeout, reader.read_exact(&mut header[1..13]))
+        .await
+        .map_err(|_| anyhow!("Timeout reading frame header"))??;
+
+    if header[0..4] != NOISE_FRAME_MAGIC {
+        bail!("Invalid transport frame magic: expected HNFR, got {:?}", &header[0..4]);
+    }
+    let wire_frame_type = header[4];
+    let enc_len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+    let padded_size = u32::from_le_bytes(header[9..13].try_into().unwrap()) as usize;
+
+    if enc_len < NOISE_TAG_LEN + 1 || enc_len > NOISE_MAX_FRAME_PLAINTEXT + NOISE_TAG_LEN + 1 {
+        bail!("Invalid ciphertext length in frame: {enc_len}");
+    }
+    if padded_size < enc_len || padded_size > (NOISE_MAX_FRAME_PLAINTEXT + NOISE_TAG_LEN + 1) * 2 {
+        bail!("Invalid padded size in frame: {padded_size}");
+    }
+
+    let overall_deadline = custom_overall_deadline
+        .unwrap_or_else(|| crate::mesh_engine::calculate_overall_deadline(padded_size));
+
+    let read_body = async {
+        let mut cipher_buf = vec![0u8; enc_len];
+        tokio::time::timeout(chunk_idle_timeout, reader.read_exact(&mut cipher_buf))
             .await
-            .map_err(|_| anyhow!("Overall stream deadline exceeded"))??;
+            .map_err(|_| anyhow!("Timeout reading ciphertext"))??;
 
-        let mut dec_buf = vec![0u8; enc_len];
-        let dec_len = self.decrypt_message(&cipher_buf, &mut dec_buf)?;
-        if dec_len < 1 {
-            bail!("Decrypted frame is empty");
+        let pad_len = padded_size - enc_len;
+        if pad_len > 0 {
+            let mut drain_buf = [0u8; 4096];
+            let mut remaining = pad_len;
+            while remaining > 0 {
+                let to_read = remaining.min(drain_buf.len());
+                let n = tokio::time::timeout(chunk_idle_timeout, reader.read(&mut drain_buf[..to_read]))
+                    .await
+                    .map_err(|_| anyhow!("Timeout draining padding"))??;
+                if n == 0 {
+                    bail!("Unexpected EOF while draining padding");
+                }
+                remaining -= n;
+            }
         }
-        let auth_frame_type = dec_buf[0];
-        if auth_frame_type != wire_frame_type {
-            bail!("AEAD authentication failure: frame type mismatch (wire={:#04x}, authenticated={:#04x})", wire_frame_type, auth_frame_type);
-        }
-        let payload = dec_buf[1..dec_len].to_vec();
 
-        Ok(Some(TransportFrame {
-            frame_type: auth_frame_type,
-            payload,
-            wire_bytes: 13 + padded_size,
-        }))
+        Ok::<Vec<u8>, anyhow::Error>(cipher_buf)
+    };
+
+    let cipher_buf = tokio::time::timeout(overall_deadline, read_body)
+        .await
+        .map_err(|_| anyhow!("Overall stream deadline exceeded"))??;
+
+    Ok(Some(RawNoiseWireFrame {
+        wire_frame_type,
+        cipher_buf,
+        padded_size,
+    }))
+}
+
+/// Stateful reassembler for fragmented Noise `FRAME_TYPE_DATA_FRAG` streams and transparent `FRAME_TYPE_REKEY`.
+#[derive(Default)]
+pub struct FragmentAssembler {
+    assembled: Vec<u8>,
+    total_wire: usize,
+    assembling: bool,
+}
+
+impl FragmentAssembler {
+    pub fn is_assembling(&self) -> bool {
+        self.assembling
+    }
+
+    pub fn process_raw_frame(
+        &mut self,
+        session: &mut EstablishedSession,
+        raw: RawNoiseWireFrame,
+    ) -> Result<Option<TransportFrame>> {
+        let frame = session.decrypt_raw_wire_frame(raw)?;
+        self.total_wire += frame.wire_bytes;
+        match frame.frame_type {
+            FRAME_TYPE_REKEY => {
+                session.transport.rekey_incoming();
+                session.rekey_count += 1;
+                Ok(None)
+            }
+            FRAME_TYPE_DATA_FRAG => {
+                self.assembling = true;
+                if self.assembled.len() + frame.payload.len() > crate::mesh_engine::MAX_CHAT_MESSAGE_BYTES {
+                    bail!("Fragmented Noise payload exceeds MAX_CHAT_MESSAGE_BYTES");
+                }
+                self.assembled.extend_from_slice(&frame.payload);
+                Ok(None)
+            }
+            FRAME_TYPE_DATA_FRAG_END => {
+                if !self.assembling {
+                    bail!("Unexpected FRAME_TYPE_DATA_FRAG_END without preceding fragments");
+                }
+                if self.assembled.len() + frame.payload.len() > crate::mesh_engine::MAX_CHAT_MESSAGE_BYTES {
+                    bail!("Fragmented Noise payload exceeds MAX_CHAT_MESSAGE_BYTES");
+                }
+                self.assembled.extend_from_slice(&frame.payload);
+                let payload = std::mem::take(&mut self.assembled);
+                let wire_bytes = self.total_wire;
+                self.total_wire = 0;
+                self.assembling = false;
+                Ok(Some(TransportFrame {
+                    frame_type: FRAME_TYPE_DATA,
+                    payload,
+                    wire_bytes,
+                }))
+            }
+            _ => {
+                if self.assembling {
+                    bail!(
+                        "Unexpected frame type {:#04x} interleaved inside fragmented data message",
+                        frame.frame_type
+                    );
+                }
+                let wire_bytes = self.total_wire;
+                self.total_wire = 0;
+                Ok(Some(TransportFrame {
+                    frame_type: frame.frame_type,
+                    payload: frame.payload,
+                    wire_bytes,
+                }))
+            }
+        }
     }
 }
 
@@ -631,7 +941,7 @@ pub async fn handshake_as_initiator<S: tokio::io::AsyncRead + tokio::io::AsyncWr
     let mut initiator = NoiseInitiator::new(static_key)?;
 
     // Step 1: -> e
-    let mut msg1_buf = [0u8; MAX_NOISE_MSG_LEN];
+    let mut msg1_buf = vec![0u8; MAX_NOISE_MSG_LEN];
     let msg1_len = initiator.write_message_1(&mut msg1_buf)?;
     send_handshake_message(stream, 1, &msg1_buf[..msg1_len]).await?;
 
@@ -640,11 +950,53 @@ pub async fn handshake_as_initiator<S: tokio::io::AsyncRead + tokio::io::AsyncWr
     let responder_peer = initiator.read_message_2(&msg2, contacts, expected_fingerprint)?;
 
     // Step 3: -> s, se
-    let mut msg3_buf = [0u8; MAX_NOISE_MSG_LEN];
+    let mut msg3_buf = vec![0u8; MAX_NOISE_MSG_LEN];
     let (msg3_len, session) = initiator.write_message_3(pgp_privkey, passphrase, pgp_fingerprint, &mut msg3_buf)?;
     send_handshake_message(stream, 3, &msg3_buf[..msg3_len]).await?;
 
     Ok((responder_peer, session))
+}
+
+/// Executes the full 3-way Noise_XX handshake as a responder over an async stream.
+/// Executes the full 3-way Noise_XX handshake as a responder over an async stream,
+/// optionally reusing a precomputed OpenPGP handshake authentication payload (`NoiseResponder::with_precomputed_auth`)
+/// to prevent unauthenticated probers from triggering OpenPGP private-key signing CPU DoS.
+pub async fn handshake_as_responder_with_precomputed_auth<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    static_key: &NoiseStaticKeypair,
+    pgp_privkey: &PrivateKey,
+    passphrase: &str,
+    pgp_fingerprint: &[u8; 32],
+    precomputed_auth: Option<&[u8]>,
+    contacts: &[PublicKey],
+    expected_fingerprint: Option<&[u8; 32]>,
+) -> Result<(VerifiedPeer, EstablishedSession)> {
+    // Step 1: -> e
+    let msg1 = read_handshake_message(stream, 1, Duration::from_secs(30)).await?;
+    let mut responder = match precomputed_auth {
+        Some(auth) => NoiseResponder::with_precomputed_auth(static_key, auth.to_vec())?,
+        None => {
+            let auth = pack_handshake_auth_payload(
+                pgp_privkey,
+                passphrase,
+                pgp_fingerprint,
+                &static_key.public,
+            )?;
+            NoiseResponder::with_precomputed_auth(static_key, auth)?
+        }
+    };
+    responder.read_message_1(&msg1)?;
+
+    // Step 2: <- e, ee, s, es
+    let mut msg2_buf = vec![0u8; MAX_NOISE_MSG_LEN];
+    let msg2_len = responder.write_message_2(pgp_privkey, passphrase, pgp_fingerprint, &mut msg2_buf)?;
+    send_handshake_message(stream, 2, &msg2_buf[..msg2_len]).await?;
+
+    // Step 3: -> s, se
+    let msg3 = read_handshake_message(stream, 3, Duration::from_secs(30)).await?;
+    let (initiator_peer, session) = responder.read_message_3(&msg3, contacts, expected_fingerprint)?;
+
+    Ok((initiator_peer, session))
 }
 
 /// Executes the full 3-way Noise_XX handshake as a responder over an async stream.
@@ -657,21 +1009,87 @@ pub async fn handshake_as_responder<S: tokio::io::AsyncRead + tokio::io::AsyncWr
     contacts: &[PublicKey],
     expected_fingerprint: Option<&[u8; 32]>,
 ) -> Result<(VerifiedPeer, EstablishedSession)> {
+    handshake_as_responder_with_precomputed_auth(
+        stream,
+        static_key,
+        pgp_privkey,
+        passphrase,
+        pgp_fingerprint,
+        None,
+        contacts,
+        expected_fingerprint,
+    )
+    .await
+}
+
+/// Executes a Noise_XX initiator handshake authenticating an onboarding responder against its
+/// out-of-band Hermes ID `(onion_pk, client_auth_pub, bundle_commitment)` before OpenPGP certs are exchanged.
+pub async fn handshake_as_initiator_for_commitment<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    static_key: &NoiseStaticKeypair,
+    pgp_privkey: &PrivateKey,
+    passphrase: &str,
+    pgp_fingerprint: &[u8; 32],
+    expected_onion_pk: &[u8; 32],
+    expected_client_auth_pub: &[u8; 32],
+    expected_bundle_commitment: &[u8; 32],
+) -> Result<(RawHandshakeAuth, [u8; 32], EstablishedSession)> {
+    let mut initiator = NoiseInitiator::new(static_key)?;
+
     // Step 1: -> e
-    let msg1 = read_handshake_message(stream, 1, Duration::from_secs(30)).await?;
-    let mut responder = NoiseResponder::new(static_key)?;
-    responder.read_message_1(&msg1)?;
+    let mut msg1_buf = vec![0u8; MAX_NOISE_MSG_LEN];
+    let msg1_len = initiator.write_message_1(&mut msg1_buf)?;
+    send_handshake_message(stream, 1, &msg1_buf[..msg1_len]).await?;
 
     // Step 2: <- e, ee, s, es
-    let mut msg2_buf = [0u8; MAX_NOISE_MSG_LEN];
+    let msg2 = read_handshake_message(stream, 2, Duration::from_secs(30)).await?;
+    let (responder_auth, responder_noise_pub) = initiator.read_message_2_with_commitment(
+        &msg2,
+        expected_onion_pk,
+        expected_client_auth_pub,
+        expected_bundle_commitment,
+    )?;
+
+    // Step 3: -> s, se
+    let mut msg3_buf = vec![0u8; MAX_NOISE_MSG_LEN];
+    let (msg3_len, session) = initiator.write_message_3(pgp_privkey, passphrase, pgp_fingerprint, &mut msg3_buf)?;
+    send_handshake_message(stream, 3, &msg3_buf[..msg3_len]).await?;
+
+    Ok((responder_auth, responder_noise_pub, session))
+}
+
+/// Executes a Noise_XX responder handshake for `TorMeshNode`, reusing `precomputed_auth` and
+/// distinguishing pinned contacts (`Trusted`) from unknown onboarding callers (`Onboarding`).
+pub async fn handshake_as_responder_for_node<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    static_key: &NoiseStaticKeypair,
+    pgp_privkey: &PrivateKey,
+    passphrase: &str,
+    pgp_fingerprint: &[u8; 32],
+    precomputed_auth: Option<&[u8]>,
+    contacts: &[PublicKey],
+) -> Result<(NoiseResponderPeer, EstablishedSession)> {
+    let msg1 = read_handshake_message(stream, 1, Duration::from_secs(30)).await?;
+    let mut responder = match precomputed_auth {
+        Some(auth) => NoiseResponder::with_precomputed_auth(static_key, auth.to_vec())?,
+        None => {
+            let auth = pack_handshake_auth_payload(
+                pgp_privkey,
+                passphrase,
+                pgp_fingerprint,
+                &static_key.public,
+            )?;
+            NoiseResponder::with_precomputed_auth(static_key, auth)?
+        }
+    };
+    responder.read_message_1(&msg1)?;
+
+    let mut msg2_buf = vec![0u8; MAX_NOISE_MSG_LEN];
     let msg2_len = responder.write_message_2(pgp_privkey, passphrase, pgp_fingerprint, &mut msg2_buf)?;
     send_handshake_message(stream, 2, &msg2_buf[..msg2_len]).await?;
 
-    // Step 3: -> s, se
     let msg3 = read_handshake_message(stream, 3, Duration::from_secs(30)).await?;
-    let (initiator_peer, session) = responder.read_message_3(&msg3, contacts, expected_fingerprint)?;
-
-    Ok((initiator_peer, session))
+    responder.read_message_3_or_onboarding(&msg3, contacts, None)
 }
 
 
@@ -833,8 +1251,9 @@ mod tests {
     #[test]
     fn test_noise_keypair_generation_and_zeroize() {
         let kp = NoiseStaticKeypair::generate().expect("Failed generating keypair");
+        let unmasked = kp.unmask_private();
         assert_ne!(kp.public, [0u8; 32]);
-        assert_ne!(kp.private, [0u8; 32]);
+        assert_ne!(unmasked.as_slice(), &[0u8; 32]);
     }
 
     #[test]
@@ -842,7 +1261,7 @@ mod tests {
         let id = create_identity("pass", "alice@aura.local", "ecc").unwrap();
         let noise_kp = NoiseStaticKeypair::generate().unwrap();
 
-        let sig = sign_noise_static_key(&noise_kp.public, &id.private_key, "pass").unwrap();
+        let sig = sign_noise_static_key(&noise_kp.public, &id.unmask_private_key(), "pass").unwrap();
         assert!(verify_noise_static_key(&noise_kp.public, &sig, &id.public_key).unwrap());
 
         // Tampered key fails verification
@@ -874,7 +1293,7 @@ mod tests {
         // 3. Message 2: Bob -> Alice (carries Bob's signed static Noise key)
         let mut msg2_buf = [0u8; MAX_NOISE_MSG_LEN];
         let msg2_len = bob_resp
-            .write_message_2(&bob_pgp.private_key, "pass_b", &bob_fp, &mut msg2_buf)
+            .write_message_2(&bob_pgp.unmask_private_key(), "pass_b", &bob_fp, &mut msg2_buf)
             .unwrap();
 
         let alice_verified_peer = alice_init
@@ -890,7 +1309,7 @@ mod tests {
         // 4. Message 3: Alice -> Bob (carries Alice's signed static Noise key)
         let mut msg3_buf = [0u8; MAX_NOISE_MSG_LEN];
         let (msg3_len, mut alice_session) = alice_init
-            .write_message_3(&alice_pgp.private_key, "pass_a", &alice_fp, &mut msg3_buf)
+            .write_message_3(&alice_pgp.unmask_private_key(), "pass_a", &alice_fp, &mut msg3_buf)
             .unwrap();
 
         let (bob_verified_peer, mut bob_session) = bob_resp
@@ -949,7 +1368,7 @@ mod tests {
         // Eve responds signed with Eve's key, but Alice only trusts Bob
         let mut msg2_buf = [0u8; MAX_NOISE_MSG_LEN];
         let msg2_len = eve_resp
-            .write_message_2(&eve_pgp.private_key, "pass_e", &eve_fp, &mut msg2_buf)
+            .write_message_2(&eve_pgp.unmask_private_key(), "pass_e", &eve_fp, &mut msg2_buf)
             .unwrap();
 
         let result = alice_init.read_message_2(
@@ -1011,7 +1430,7 @@ mod tests {
             let (_bob_peer, mut session) = handshake_as_initiator(
                 &mut alice_stream,
                 &alice_noise,
-                &alice_pgp.private_key,
+                &alice_pgp.unmask_private_key(),
                 "pass_a",
                 &alice_fp,
                 &[bob_pgp.public_key.clone()],
@@ -1035,7 +1454,7 @@ mod tests {
             let (_alice_peer, mut session) = handshake_as_responder(
                 &mut bob_stream,
                 &bob_noise,
-                &bob_pgp.private_key,
+                &bob_pgp.unmask_private_key(),
                 "pass_b",
                 &bob_fp,
                 &[alice_pgp.public_key.clone()],
@@ -1083,7 +1502,7 @@ mod tests {
             let (bob_peer, mut session) = handshake_as_initiator(
                 &mut alice_stream,
                 &alice_noise,
-                &alice_pgp.private_key,
+                &alice_pgp.unmask_private_key(),
                 "pass_a",
                 &alice_fp,
                 &[bob_pgp.public_key.clone()],
@@ -1125,7 +1544,7 @@ mod tests {
             let (alice_peer, mut session) = handshake_as_responder(
                 &mut bob_stream,
                 &bob_noise,
-                &bob_pgp.private_key,
+                &bob_pgp.unmask_private_key(),
                 "pass_b",
                 &bob_fp,
                 &[alice_pgp.public_key.clone()],
@@ -1188,7 +1607,7 @@ mod tests {
             let (_bob_peer, mut session) = handshake_as_initiator(
                 &mut alice_stream,
                 &alice_noise,
-                &alice_pgp.private_key,
+                &alice_pgp.unmask_private_key(),
                 "pass_a",
                 &alice_fp,
                 &[bob_pgp.public_key.clone()],
@@ -1213,7 +1632,7 @@ mod tests {
             let (_alice_peer, mut session) = handshake_as_responder(
                 &mut bob_stream,
                 &bob_noise,
-                &bob_pgp.private_key,
+                &bob_pgp.unmask_private_key(),
                 "pass_b",
                 &bob_fp,
                 &[alice_pgp.public_key.clone()],
@@ -1251,7 +1670,7 @@ mod tests {
             let (_bob_peer, mut session) = handshake_as_initiator(
                 &mut alice_stream,
                 &alice_noise,
-                &alice_pgp.private_key,
+                &alice_pgp.unmask_private_key(),
                 "pass_a",
                 &alice_fp,
                 &[bob_pgp.public_key.clone()],
@@ -1276,7 +1695,7 @@ mod tests {
             let (_alice_peer, mut session) = handshake_as_responder(
                 &mut bob_stream,
                 &bob_noise,
-                &bob_pgp.private_key,
+                &bob_pgp.unmask_private_key(),
                 "pass_b",
                 &bob_fp,
                 &[alice_pgp.public_key.clone()],
@@ -1315,7 +1734,7 @@ mod tests {
             let (_bob_peer, mut session) = handshake_as_initiator(
                 &mut alice_stream,
                 &alice_noise,
-                &alice_pgp.private_key,
+                &alice_pgp.unmask_private_key(),
                 "pass_a",
                 &alice_fp,
                 &[bob_pgp.public_key.clone()],
@@ -1337,7 +1756,7 @@ mod tests {
             let (_alice_peer, mut session) = handshake_as_responder(
                 &mut bob_stream,
                 &bob_noise,
-                &bob_pgp.private_key,
+                &bob_pgp.unmask_private_key(),
                 "pass_b",
                 &bob_fp,
                 &[alice_pgp.public_key.clone()],
@@ -1370,7 +1789,7 @@ mod tests {
             let (_bob_peer, _session) = handshake_as_initiator(
                 &mut alice_stream,
                 &alice_noise,
-                &alice_pgp.private_key,
+                &alice_pgp.unmask_private_key(),
                 "pass_a",
                 &alice_fp,
                 &[bob_pgp.public_key.clone()],
@@ -1404,7 +1823,7 @@ mod tests {
             let (_alice_peer, mut session) = handshake_as_responder(
                 &mut bob_stream,
                 &bob_noise,
-                &bob_pgp.private_key,
+                &bob_pgp.unmask_private_key(),
                 "pass_b",
                 &bob_fp,
                 &[alice_pgp.public_key.clone()],
@@ -1427,6 +1846,167 @@ mod tests {
         };
 
         tokio::join!(alice_task, bob_task);
+    }
+
+    #[tokio::test]
+    async fn test_noise_frame_fragmentation_and_rekey_and_commitment_onboarding() {
+        let alice_pgp = create_identity("pass_a", "alice@aura.local", "ecc").unwrap();
+        let bob_pgp = create_identity("pass_b", "bob@aura.local", "ecc").unwrap();
+        let alice_fp = public_key_fingerprint(&alice_pgp.public_key).unwrap();
+        let bob_fp = public_key_fingerprint(&bob_pgp.public_key).unwrap();
+        let alice_noise = NoiseStaticKeypair::generate().unwrap();
+        let bob_noise = NoiseStaticKeypair::generate().unwrap();
+        let bob_onion_pk = [0x77u8; 32];
+        let bob_client_auth = [0x5Au8; 32];
+        let bob_commitment = crate::hermes_id::compute_bundle_commitment(
+            &bob_onion_pk,
+            &bob_fp,
+            &bob_noise.public,
+            &bob_client_auth,
+        );
+
+        // 1. Test large >65500B payload fragmentation + explicit rekey + automatic rekey across duplex
+        {
+            let (mut s_a, mut s_b) = tokio::io::duplex(512 * 1024);
+            let mut large_payload = vec![0u8; 200 * 1024];
+            for (i, b) in large_payload.iter_mut().enumerate() {
+                *b = ((i * 7 + (i >> 5)) & 0xFF) as u8;
+            }
+            let expected_large = large_payload.clone();
+
+            let alice_fut = async {
+                let (_peer, mut session) = handshake_as_initiator(
+                    &mut s_a,
+                    &alice_noise,
+                    &alice_pgp.unmask_private_key(),
+                    "pass_a",
+                    &alice_fp,
+                    &[bob_pgp.public_key.clone()],
+                    Some(&bob_fp),
+                )
+                .await
+                .unwrap();
+
+                session.write_frame(&mut s_a, FRAME_TYPE_DATA, &large_payload).await.unwrap();
+                assert!(session.frames_sent > 1, "200 KiB payload must span multiple Noise fragments");
+                session.rekey(&mut s_a).await.unwrap();
+                session.write_frame(&mut s_a, FRAME_TYPE_DATA, b"post-rekey-secret").await.unwrap();
+                assert_eq!(session.rekey_count, 1);
+            };
+
+            let bob_fut = async {
+                let (_peer, mut session) = handshake_as_responder_with_precomputed_auth(
+                    &mut s_b,
+                    &bob_noise,
+                    &bob_pgp.unmask_private_key(),
+                    "pass_b",
+                    &bob_fp,
+                    None,
+                    &[alice_pgp.public_key.clone()],
+                    Some(&alice_fp),
+                )
+                .await
+                .unwrap();
+
+                let f1 = session.read_frame(&mut s_b, Duration::from_secs(5)).await.unwrap().unwrap();
+                assert_eq!(f1.frame_type, FRAME_TYPE_DATA);
+                assert_eq!(f1.payload, expected_large);
+
+                let f2 = session.read_frame(&mut s_b, Duration::from_secs(5)).await.unwrap().unwrap();
+                assert_eq!(f2.frame_type, FRAME_TYPE_DATA);
+                assert_eq!(f2.payload, b"post-rekey-secret");
+                assert_eq!(session.rekey_count, 1);
+            };
+
+            tokio::join!(alice_fut, bob_fut);
+        }
+
+        // 2. Test Hermes ID commitment onboarding when responder is not yet in initiator's contacts & vice versa
+        {
+            let (mut s_a, mut s_b) = tokio::io::duplex(64 * 1024);
+            let precomputed_bob = pack_handshake_auth_payload(
+                &bob_pgp.unmask_private_key(),
+                "pass_b",
+                &bob_fp,
+                &bob_noise.public,
+            )
+            .unwrap();
+
+            let alice_fut = async {
+                let (raw_auth, noise_pub, mut session) = handshake_as_initiator_for_commitment(
+                    &mut s_a,
+                    &alice_noise,
+                    &alice_pgp.unmask_private_key(),
+                    "pass_a",
+                    &alice_fp,
+                    &bob_onion_pk,
+                    &bob_client_auth,
+                    &bob_commitment,
+                )
+                .await
+                .unwrap();
+                assert_eq!(raw_auth.pgp_fingerprint, bob_fp);
+                assert_eq!(noise_pub, bob_noise.public);
+                session.write_frame(&mut s_a, FRAME_TYPE_DATA, b"onboarding_hello").await.unwrap();
+            };
+
+            let bob_fut = async {
+                let (peer_trust, mut session) = handshake_as_responder_for_node(
+                    &mut s_b,
+                    &bob_noise,
+                    &bob_pgp.unmask_private_key(),
+                    "pass_b",
+                    &bob_fp,
+                    Some(&precomputed_bob),
+                    &[], // Alice not yet in Bob's contacts
+                )
+                .await
+                .unwrap();
+
+                match peer_trust {
+                    NoiseResponderPeer::Onboarding { raw_auth, noise_static_pub } => {
+                        assert_eq!(raw_auth.pgp_fingerprint, alice_fp);
+                        assert_eq!(noise_static_pub, alice_noise.public);
+                    }
+                    NoiseResponderPeer::Trusted(_) => panic!("Expected Onboarding for unknown caller"),
+                }
+
+                let frame = session.read_frame(&mut s_b, Duration::from_secs(5)).await.unwrap().unwrap();
+                assert_eq!(frame.payload, b"onboarding_hello");
+            };
+
+            tokio::join!(alice_fut, bob_fut);
+        }
+
+        // 3. Wrong bundle commitment MUST be rejected BEFORE Message 3
+        {
+            let (mut s_a, mut s_b) = tokio::io::duplex(64 * 1024);
+            let bad_commitment = [0xFFu8; 32];
+            let alice_priv = alice_pgp.unmask_private_key();
+            let bob_priv = bob_pgp.unmask_private_key();
+            let alice_fut = handshake_as_initiator_for_commitment(
+                &mut s_a,
+                &alice_noise,
+                &alice_priv,
+                "pass_a",
+                &alice_fp,
+                &bob_onion_pk,
+                &bob_client_auth,
+                &bad_commitment,
+            );
+            let bob_fut = handshake_as_responder_for_node(
+                &mut s_b,
+                &bob_noise,
+                &bob_priv,
+                "pass_b",
+                &bob_fp,
+                None,
+                &[],
+            );
+            let (r_a, r_b) = tokio::join!(alice_fut, bob_fut);
+            assert!(r_a.is_err(), "Wrong bundle commitment must reject handshake");
+            assert!(r_b.is_err());
+        }
     }
 }
 

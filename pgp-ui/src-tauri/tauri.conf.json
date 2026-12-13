@@ -20,7 +20,6 @@
         "height": 750,
         "resizable": true,
         "fullscreen": false,
-        "devtools": true,
         "visible": true,
         "center": true
       }

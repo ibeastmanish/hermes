@@ -4,6 +4,7 @@ use arti_client::config::{BridgeConfigBuilder, CfgPath, PtTransportName, Reconfi
 use arti_client::{TorClient, TorClientConfig};
 use futures::StreamExt;
 use rand::RngCore;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -20,7 +21,16 @@ use tor_rtcompat::PreferredRuntime;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::ReadBuf;
-use crate::transfer::{StandardEngine, TransferProgress, TransferManifest, TransferStats, CTP_MANIFEST_MAGIC, CTP_FRAME_MAGIC};
+use crate::session::{
+    verify_noise_static_key, EstablishedSession, FragmentAssembler, MurmurConfig, MurmurEngine,
+    NoiseResponderPeer, NoiseStaticKeypair, FRAME_TYPE_CLOSE, FRAME_TYPE_COVER, FRAME_TYPE_DATA,
+    FRAME_TYPE_PING, NOISE_HANDSHAKE_MAGIC,
+};
+use crate::transfer::{
+    receive_circuit_join_stream, receive_incoming_transfer_with_hub, IncomingParallelTransferHub,
+    IncomingTransferDecision, TransferApprovalCallback, TransferManifest, TransferProgress,
+    TransferStats, CTP_FRAME_MAGIC, CTP_MANIFEST_MAGIC,
+};
 
 /// Magic identifier for padded Hermes wire frames ("HPAD").
 pub const PADDING_MAGIC: [u8; 4] = *b"HPAD";
@@ -84,6 +94,9 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixedStream<
 /// Incoming transfer event emitted across the multiplexer.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum IncomingTransferEvent {
+    Request {
+        manifest: crate::transfer::TransferManifest,
+    },
     Progress(TransferProgress),
     Received {
         manifest: TransferManifest,
@@ -93,13 +106,242 @@ pub enum IncomingTransferEvent {
     Error(String),
 }
 
-/// Inspects the first 4 bytes of an incoming stream and routes between chat frames and chunked file transfer.
+/// Authenticated local OpenPGP + Noise credentials installed when an identity is unlocked.
+/// Sensitive OpenPGP key material and passphrase are held masked in RAM via `MaskedMemory`.
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub struct NoiseNodeIdentity {
+    pgp_privkey_masked: crate::MaskedMemory,
+    #[zeroize(skip)]
+    pub pgp_pubkey: crate::PublicKey,
+    passphrase_masked: crate::MaskedMemory,
+    #[zeroize(skip)]
+    pub pgp_fingerprint: [u8; 32],
+    pub precomputed_auth: Vec<u8>,
+}
+
+impl NoiseNodeIdentity {
+    /// Constructs a masked `NoiseNodeIdentity` without leaving plaintext secret material at rest in fields.
+    pub fn new(
+        mut pgp_privkey: crate::PrivateKey,
+        pgp_pubkey: crate::PublicKey,
+        passphrase: &str,
+        pgp_fingerprint: [u8; 32],
+        precomputed_auth: Vec<u8>,
+    ) -> Self {
+        let pgp_privkey_masked = crate::MaskedMemory::new(&pgp_privkey.bytes);
+        zeroize::Zeroize::zeroize(&mut pgp_privkey);
+        let passphrase_masked = crate::MaskedMemory::new(passphrase.as_bytes());
+        Self {
+            pgp_privkey_masked,
+            pgp_pubkey,
+            passphrase_masked,
+            pgp_fingerprint,
+            precomputed_auth,
+        }
+    }
+
+    pub fn unmask_pgp_privkey(&self) -> zeroize::Zeroizing<crate::PrivateKey> {
+        let mut raw = self.pgp_privkey_masked.unmask();
+        let moved = std::mem::take(&mut *raw);
+        zeroize::Zeroizing::new(crate::PrivateKey { bytes: moved })
+    }
+
+    pub fn unmask_passphrase(&self) -> zeroize::Zeroizing<String> {
+        let mut raw = self.passphrase_masked.unmask();
+        let moved = std::mem::take(&mut *raw);
+        let s = String::from_utf8(moved).unwrap_or_default();
+        zeroize::Zeroizing::new(s)
+    }
+}
+
+/// Shared runtime services passed into every accepted Tor hidden-service stream.
+#[derive(Clone)]
+pub struct MultiplexContext {
+    pub tx: mpsc::Sender<Vec<u8>>,
+    pub transfer_tx: mpsc::Sender<IncomingTransferEvent>,
+    pub download_dir: Arc<Mutex<PathBuf>>,
+    pub bytes_recv: Arc<AtomicU64>,
+    pub bytes_sent: Arc<AtomicU64>,
+    pub authorized_contacts: Arc<tokio::sync::RwLock<Vec<crate::PublicKey>>>,
+    pub pending_approvals: Arc<
+        Mutex<
+            HashMap<
+                [u8; 8],
+                tokio::sync::oneshot::Sender<IncomingTransferDecision>,
+            >,
+        >,
+    >,
+    pub transfer_hub: Arc<IncomingParallelTransferHub>,
+    pub noise_static_key: NoiseStaticKeypair,
+    pub noise_identity: Arc<tokio::sync::RwLock<Option<NoiseNodeIdentity>>>,
+    pub murmur: Arc<MurmurEngine>,
+    pub noise_sessions: Arc<tokio::sync::Mutex<HashMap<[u8; 32], mpsc::Sender<Vec<u8>>>>>,
+}
+
+/// Drives an authenticated bidirectional Noise transport session (`Trusted` contact) with
+/// cancellation-safe raw frame reads, asynchronous writes, and background Murmur cover frames.
+async fn drive_established_noise_session<S>(
+    stream: S,
+    session: EstablishedSession,
+    inbound_tx: mpsc::Sender<Vec<u8>>,
+    mut outbound_rx: mpsc::Receiver<Vec<u8>>,
+    bytes_sent: Arc<AtomicU64>,
+    bytes_recv: Arc<AtomicU64>,
+    murmur: Arc<MurmurEngine>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let session_arc = Arc::new(tokio::sync::Mutex::new(session));
+
+    let sess_rd = Arc::clone(&session_arc);
+    let bytes_recv_rd = Arc::clone(&bytes_recv);
+    let murmur_rd = Arc::clone(&murmur);
+    let reader_fut = async move {
+        let mut assembler = FragmentAssembler::default();
+        loop {
+            let raw = match crate::session::read_raw_noise_wire_frame(
+                &mut rd,
+                Duration::from_secs(180),
+                None,
+            )
+            .await
+            {
+                Ok(Some(r)) => r,
+                Ok(None) | Err(_) => break,
+            };
+
+            let processed = {
+                let mut guard = sess_rd.lock().await;
+                assembler.process_raw_frame(&mut guard, raw)
+            };
+            let Ok(Some(frame)) = processed else {
+                continue;
+            };
+
+            if murmur_rd.handle_incoming_frame(&frame) {
+                bytes_recv_rd.fetch_add(frame.wire_bytes as u64, Ordering::Relaxed);
+                continue;
+            }
+            match frame.frame_type {
+                FRAME_TYPE_DATA => {
+                    bytes_recv_rd.fetch_add(frame.wire_bytes as u64, Ordering::Relaxed);
+                    if inbound_tx.send(frame.payload).await.is_err() {
+                        break;
+                    }
+                }
+                FRAME_TYPE_CLOSE => break,
+                FRAME_TYPE_PING => {}
+                _ => {}
+            }
+        }
+    };
+
+    let sess_wr = Arc::clone(&session_arc);
+    let bytes_sent_wr = Arc::clone(&bytes_sent);
+    let murmur_wr = Arc::clone(&murmur);
+    let writer_fut = async move {
+        let murmur_enabled = murmur_wr.config.enabled;
+        let mut next_cover = if murmur_enabled {
+            Box::pin(tokio::time::sleep(murmur_wr.next_interval()))
+        } else {
+            Box::pin(tokio::time::sleep(Duration::from_secs(86400 * 365)))
+        };
+        loop {
+            enum OutOp {
+                Data(Vec<u8>),
+                Cover,
+                Closed,
+            }
+            let op = tokio::select! {
+                maybe_msg = outbound_rx.recv() => {
+                    match maybe_msg {
+                        Some(msg) => OutOp::Data(msg),
+                        None => OutOp::Closed,
+                    }
+                }
+                _ = &mut next_cover, if murmur_enabled => OutOp::Cover,
+            };
+            match op {
+                OutOp::Closed => break,
+                OutOp::Data(msg) => {
+                    let wire = {
+                        let mut guard = sess_wr.lock().await;
+                        guard.encode_frame_wire(FRAME_TYPE_DATA, &msg)
+                    };
+                    let Ok(bytes) = wire else { break };
+                    if wr.write_all(&bytes).await.is_err() || wr.flush().await.is_err() {
+                        break;
+                    }
+                    bytes_sent_wr.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                }
+                OutOp::Cover => {
+                    next_cover
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + murmur_wr.next_interval());
+                    let dummy = murmur_wr.generate_dummy_payload();
+                    let wire = {
+                        let mut guard = sess_wr.lock().await;
+                        guard.encode_frame_wire(FRAME_TYPE_COVER, &dummy)
+                    };
+                    let Ok(bytes) = wire else { break };
+                    if wr.write_all(&bytes).await.is_err() || wr.flush().await.is_err() {
+                        break;
+                    }
+                    bytes_sent_wr.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    murmur_wr.metrics.lock().unwrap().record_sent(bytes.len(), now_ms);
+                }
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = reader_fut => {},
+        _ = writer_fut => {},
+    }
+}
+
+/// Inspects the first 4 bytes of an incoming stream and routes between padded chat (`HPAD`),
+/// Noise_XX transport/onboarding (`HN01`), transfer manifests (`HCMF`), and parallel circuit joins (`HCTP`).
 pub async fn handle_multiplexed_stream<S>(
-    mut stream: S,
+    stream: S,
     tx: &mpsc::Sender<Vec<u8>>,
     transfer_tx: &mpsc::Sender<IncomingTransferEvent>,
     download_dir: &Path,
     bytes_recv: &Arc<AtomicU64>,
+    authorized_contacts: &Arc<tokio::sync::RwLock<Vec<crate::PublicKey>>>,
+    pending_approvals: &Arc<Mutex<HashMap<[u8; 8], tokio::sync::oneshot::Sender<IncomingTransferDecision>>>>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let Ok(noise_static_key) = NoiseStaticKeypair::generate() else {
+        return;
+    };
+    let ctx = MultiplexContext {
+        tx: tx.clone(),
+        transfer_tx: transfer_tx.clone(),
+        download_dir: Arc::new(Mutex::new(download_dir.to_path_buf())),
+        bytes_recv: Arc::clone(bytes_recv),
+        bytes_sent: Arc::new(AtomicU64::new(0)),
+        authorized_contacts: Arc::clone(authorized_contacts),
+        pending_approvals: Arc::clone(pending_approvals),
+        transfer_hub: Arc::new(IncomingParallelTransferHub::new()),
+        noise_static_key,
+        noise_identity: Arc::new(tokio::sync::RwLock::new(None)),
+        murmur: Arc::new(MurmurEngine::new(MurmurConfig::default())),
+        noise_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+    };
+    handle_multiplexed_stream_with_ctx(stream, &ctx).await;
+}
+
+/// Full-featured incoming stream dispatcher wired to TorMeshNode's Noise responder, Murmur engine, and TransferHub.
+pub async fn handle_multiplexed_stream_with_ctx<S>(
+    mut stream: S,
+    ctx: &MultiplexContext,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -111,21 +353,170 @@ pub async fn handle_multiplexed_stream<S>(
 
     if magic == PADDING_MAGIC {
         if let Ok((payload, wire_bytes)) = read_framed_message(&mut prefixed).await {
-            bytes_recv.fetch_add(wire_bytes as u64, Ordering::Relaxed);
-            let _ = tx.send(payload).await;
+            ctx.bytes_recv.fetch_add(wire_bytes as u64, Ordering::Relaxed);
+            let _ = ctx.tx.send(payload).await;
         }
-    } else if magic == CTP_MANIFEST_MAGIC || magic == CTP_FRAME_MAGIC {
-        let progress_tx = transfer_tx.clone();
+    } else if magic == CTP_FRAME_MAGIC {
+        if let Err(e) = receive_circuit_join_stream(prefixed, &ctx.transfer_hub).await {
+            let _ = ctx.transfer_tx.send(IncomingTransferEvent::Error(e.to_string())).await;
+        }
+    } else if magic == CTP_MANIFEST_MAGIC {
+        let contacts_snapshot = ctx.authorized_contacts.read().await.clone();
+        if contacts_snapshot.is_empty() {
+            let _ = ctx
+                .transfer_tx
+                .send(IncomingTransferEvent::Error(
+                    "Rejected incoming file transfer: no verified contacts registered".to_string(),
+                ))
+                .await;
+            return;
+        }
+
+        let req_tx = ctx.transfer_tx.clone();
+        let approvals = Arc::clone(&ctx.pending_approvals);
+        let gate: TransferApprovalCallback = Box::new(move |manifest: &TransferManifest| {
+            let manifest_clone = manifest.clone();
+            let tid = manifest.transfer_id;
+            let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+            {
+                let mut map = approvals.lock().unwrap();
+                map.insert(tid, resp_tx);
+            }
+            Box::pin(async move {
+                if req_tx
+                    .send(IncomingTransferEvent::Request { manifest: manifest_clone })
+                    .await
+                    .is_err()
+                {
+                    approvals.lock().unwrap().remove(&tid);
+                    return IncomingTransferDecision::Decline;
+                }
+                let decision = match tokio::time::timeout(
+                    crate::transfer::MANIFEST_APPROVAL_TIMEOUT,
+                    resp_rx,
+                )
+                .await
+                {
+                    Ok(Ok(d)) => d,
+                    _ => IncomingTransferDecision::Decline,
+                };
+                approvals.lock().unwrap().remove(&tid);
+                decision
+            })
+        });
+
+        let progress_tx = ctx.transfer_tx.clone();
         let cb = move |p: TransferProgress| {
             let _ = progress_tx.try_send(IncomingTransferEvent::Progress(p));
         };
-        match StandardEngine::execute_recv(&mut prefixed, download_dir, None, Some(cb)).await {
+        let target_dir = ctx.download_dir.lock().unwrap().clone();
+        match receive_incoming_transfer_with_hub(
+            prefixed,
+            &target_dir,
+            None,
+            Some(&contacts_snapshot),
+            Some(gate),
+            Some(cb),
+            Some(&ctx.transfer_hub),
+        )
+        .await
+        {
             Ok((manifest, path, stats)) => {
-                bytes_recv.fetch_add(stats.total_bytes, Ordering::Relaxed);
-                let _ = transfer_tx.send(IncomingTransferEvent::Received { manifest, path, stats }).await;
+                ctx.bytes_recv.fetch_add(stats.total_bytes, Ordering::Relaxed);
+                let _ = ctx
+                    .transfer_tx
+                    .send(IncomingTransferEvent::Received { manifest, path, stats })
+                    .await;
             }
             Err(e) => {
-                let _ = transfer_tx.send(IncomingTransferEvent::Error(e.to_string())).await;
+                let _ = ctx.transfer_tx.send(IncomingTransferEvent::Error(e.to_string())).await;
+            }
+        }
+    } else if magic == NOISE_HANDSHAKE_MAGIC {
+        let Some(node_id) = ctx.noise_identity.read().await.clone() else {
+            return;
+        };
+        let contacts = ctx.authorized_contacts.read().await.clone();
+        let node_priv = node_id.unmask_pgp_privkey();
+        let node_pass = node_id.unmask_passphrase();
+        let Ok((peer_trust, mut session)) = crate::session::handshake_as_responder_for_node(
+            &mut prefixed,
+            &ctx.noise_static_key,
+            &node_priv,
+            &node_pass,
+            &node_id.pgp_fingerprint,
+            Some(&node_id.precomputed_auth),
+            &contacts,
+        )
+        .await
+        else {
+            return;
+        };
+
+        match peer_trust {
+            NoiseResponderPeer::Trusted(verified_peer) => {
+                let peer_fp = verified_peer.pgp_fingerprint;
+                let (out_tx, out_rx) = mpsc::channel(64);
+                {
+                    ctx.noise_sessions.lock().await.insert(peer_fp, out_tx);
+                }
+                drive_established_noise_session(
+                    prefixed,
+                    session,
+                    ctx.tx.clone(),
+                    out_rx,
+                    Arc::clone(&ctx.bytes_sent),
+                    Arc::clone(&ctx.bytes_recv),
+                    Arc::clone(&ctx.murmur),
+                )
+                .await;
+                ctx.noise_sessions.lock().await.remove(&peer_fp);
+            }
+            NoiseResponderPeer::Onboarding {
+                raw_auth,
+                noise_static_pub,
+            } => {
+                // Unknown peer: strictly permit a single self-authenticated `connect_request` payload.
+                let Ok(Ok(Some(frame))) = tokio::time::timeout(
+                    Duration::from_secs(20),
+                    session.read_frame(&mut prefixed, Duration::from_secs(15)),
+                )
+                .await
+                else {
+                    return;
+                };
+                if frame.frame_type != FRAME_TYPE_DATA {
+                    return;
+                }
+                ctx.bytes_recv.fetch_add(frame.wire_bytes as u64, Ordering::Relaxed);
+
+                let local_pubkey = node_id.pgp_pubkey.clone();
+                let payload_bytes = frame.payload;
+                let rewrapped = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
+                    let val: serde_json::Value = serde_json::from_slice(&payload_bytes).ok()?;
+                    if val.get("type").and_then(|v| v.as_str()) != Some("connect_request") {
+                        return None;
+                    }
+                    let pub_hex = val.get("pubHex").and_then(|v| v.as_str())?;
+                    let pub_bytes = hex::decode(pub_hex.trim()).ok()?;
+                    let sender_pk = crate::PublicKey { bytes: pub_bytes };
+                    let actual_fp = crate::public_key_fingerprint(&sender_pk).ok()?;
+                    if !crate::constant_time_eq(&actual_fp, &raw_auth.pgp_fingerprint) {
+                        return None;
+                    }
+                    if !verify_noise_static_key(&noise_static_pub, &raw_auth.signature, &sender_pk).unwrap_or(false) {
+                        return None;
+                    }
+                    crate::encrypt_message(&payload_bytes, &[local_pubkey]).ok()
+                })
+                .await
+                .ok()
+                .flatten();
+
+                if let Some(encrypted_for_ui) = rewrapped {
+                    let _ = ctx.tx.send(encrypted_for_ui).await;
+                }
+                let _ = session.write_frame(&mut prefixed, FRAME_TYPE_CLOSE, &[]).await;
             }
         }
     }
@@ -171,8 +562,8 @@ pub fn calculate_padded_size(payload_len: usize) -> usize {
 
 /// Port peers connect to on each other's onion service.
 const PEER_PORT: u16 = 80;
-/// Largest chat message we accept or send (4 MiB, supporting high-density texts, logs, and media payloads).
-pub const MAX_CHAT_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Largest chat message we accept or send (256 KiB, matching Wire Protocol spec & Slowloris DoS bounds).
+pub const MAX_CHAT_MESSAGE_BYTES: usize = 256 * 1024;
 /// Deprecated alias for `MAX_CHAT_MESSAGE_BYTES`, preserved for backwards compatibility.
 pub const MAX_MESSAGE_BYTES: usize = MAX_CHAT_MESSAGE_BYTES;
 /// Read chunk size (8 KiB) to prevent unbounded memory pre-allocation.
@@ -231,6 +622,15 @@ fn pt_search_dirs() -> Vec<PathBuf> {
         dirs.push(exe_dir.join("../../pgp-ui/src-tauri/binaries"));
         dirs.push(exe_dir.join("../src-tauri/binaries"));
     }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.clone());
+        dirs.push(cwd.join("binaries"));
+        dirs.push(cwd.join("src-tauri").join("binaries"));
+        dirs.push(cwd.join("pgp-ui").join("src-tauri").join("binaries"));
+        dirs.push(cwd.join("..").join("pgp-software").join("pgp-ui").join("src-tauri").join("binaries"));
+        dirs.push(cwd.join("target").join("debug"));
+        dirs.push(cwd.join("target").join("release"));
+    }
     if cfg!(debug_assertions) {
         dirs.push(PathBuf::from("src-tauri/binaries"));
         dirs.push(PathBuf::from("pgp-ui/src-tauri/binaries"));
@@ -252,7 +652,10 @@ fn pt_search_dirs() -> Vec<PathBuf> {
 
 fn find_lyrebird() -> Result<PathBuf> {
     let base_name = format!("lyrebird{}", std::env::consts::EXE_SUFFIX);
-    let mut names = vec![base_name];
+    let mut names = vec![
+        base_name,
+        format!("lyrebird-{}{}", std::env::consts::ARCH, std::env::consts::EXE_SUFFIX),
+    ];
     #[cfg(target_os = "macos")]
     {
         names.push("lyrebird-aarch64-apple-darwin".to_string());
@@ -680,6 +1083,17 @@ pub struct TorMeshNode {
     transfer_rx: Mutex<Option<mpsc::Receiver<IncomingTransferEvent>>>,
     pub download_dir: Arc<Mutex<PathBuf>>,
     pub stream_semaphore: Arc<tokio::sync::Semaphore>,
+    authorized_contacts: Arc<tokio::sync::RwLock<Vec<crate::PublicKey>>>,
+    pending_transfer_approvals: Arc<Mutex<HashMap<[u8; 8], tokio::sync::oneshot::Sender<IncomingTransferDecision>>>>,
+    transfer_hub: Arc<IncomingParallelTransferHub>,
+    noise_static_key: NoiseStaticKeypair,
+    noise_identity: Arc<tokio::sync::RwLock<Option<NoiseNodeIdentity>>>,
+    murmur: Arc<MurmurEngine>,
+    noise_sessions: Arc<tokio::sync::Mutex<HashMap<[u8; 32], mpsc::Sender<Vec<u8>>>>>,
+    client_auth_pubkey: [u8; 32],
+    client_auth_secret: crate::MaskedMemory,
+    last_circuit_hops: Mutex<Vec<CircuitHopInfo>>,
+    proxy_onion_services: Mutex<HashMap<String, (String, Arc<tor_hsservice::RunningOnionService>)>>,
 }
 
 impl TorMeshNode {
@@ -703,6 +1117,16 @@ impl TorMeshNode {
         let bytes_sent = Arc::new(AtomicU64::new(0));
         let bytes_recv = Arc::new(AtomicU64::new(0));
         let stream_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STREAMS));
+        let authorized_contacts = Arc::new(tokio::sync::RwLock::new(Vec::new()));
+        let pending_transfer_approvals = Arc::new(Mutex::new(HashMap::new()));
+        let transfer_hub = Arc::new(IncomingParallelTransferHub::new());
+        let noise_static_key = NoiseStaticKeypair::generate()?;
+        let noise_identity = Arc::new(tokio::sync::RwLock::new(None));
+        let murmur = Arc::new(MurmurEngine::new(MurmurConfig::default()));
+        let noise_sessions = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let (mut client_auth_sk, client_auth_pubkey) = crate::hermes_id::generate_curve25519_keypair();
+        let client_auth_secret = crate::MaskedMemory::new(&client_auth_sk);
+        zeroize::Zeroize::zeroize(&mut client_auth_sk);
 
         Ok(Self {
             client,
@@ -715,15 +1139,441 @@ impl TorMeshNode {
             bytes_recv,
             onion_address: Mutex::new(None),
             onion_service: Mutex::new(None),
-            contact_onion_services: Mutex::new(std::collections::HashMap::new()),
-            contact_isolation_tokens: Mutex::new(std::collections::HashMap::new()),
+            contact_onion_services: Mutex::new(HashMap::new()),
+            contact_isolation_tokens: Mutex::new(HashMap::new()),
             incoming_tx: tx,
             incoming_rx: Mutex::new(Some(rx)),
             transfer_tx: t_tx,
             transfer_rx: Mutex::new(Some(t_rx)),
             download_dir,
             stream_semaphore,
+            authorized_contacts,
+            pending_transfer_approvals,
+            transfer_hub,
+            noise_static_key,
+            noise_identity,
+            murmur,
+            noise_sessions,
+            client_auth_pubkey,
+            client_auth_secret,
+            last_circuit_hops: Mutex::new(Vec::new()),
+            proxy_onion_services: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn multiplex_context(&self) -> MultiplexContext {
+        MultiplexContext {
+            tx: self.incoming_tx.clone(),
+            transfer_tx: self.transfer_tx.clone(),
+            download_dir: Arc::clone(&self.download_dir),
+            bytes_recv: Arc::clone(&self.bytes_recv),
+            bytes_sent: Arc::clone(&self.bytes_sent),
+            authorized_contacts: Arc::clone(&self.authorized_contacts),
+            pending_approvals: Arc::clone(&self.pending_transfer_approvals),
+            transfer_hub: Arc::clone(&self.transfer_hub),
+            noise_static_key: self.noise_static_key.clone(),
+            noise_identity: Arc::clone(&self.noise_identity),
+            murmur: Arc::clone(&self.murmur),
+            noise_sessions: Arc::clone(&self.noise_sessions),
+        }
+    }
+
+    /// Spawns the shared rendezvous stream accept loop used by primary and per-contact onion services.
+    fn spawn_rendezvous_loop<R>(&self, mut rend_requests: R)
+    where
+        R: futures::Stream<Item = tor_hsservice::RendRequest> + Unpin + Send + 'static,
+    {
+        let ctx = self.multiplex_context();
+        let stream_semaphore = self.stream_semaphore.clone();
+        tokio::spawn(async move {
+            while let Some(rend_request) = rend_requests.next().await {
+                let ctx = ctx.clone();
+                let stream_semaphore = stream_semaphore.clone();
+                tokio::spawn(async move {
+                    let Ok(mut stream_requests) = rend_request.accept().await else {
+                        return;
+                    };
+                    while let Some(stream_request) = stream_requests.next().await {
+                        let Ok(permit) = stream_semaphore.clone().try_acquire_owned() else {
+                            continue;
+                        };
+                        let ctx = ctx.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let connected = tor_cell::relaycell::msg::Connected::new_empty();
+                            let Ok(stream) = stream_request.accept(connected).await else {
+                                return;
+                            };
+                            handle_multiplexed_stream_with_ctx(stream, &ctx).await;
+                        });
+                    }
+                });
+            }
+        });
+    }
+
+    /// Returns the local 32-byte Noise_XX X25519 static public key used in Hermes ID bundle commitments.
+    pub fn noise_static_public_key(&self) -> [u8; 32] {
+        self.noise_static_key.public
+    }
+
+    /// Installs the unlocked OpenPGP identity so incoming `HN01` Noise handshakes can sign Message 2
+    /// without repeated OpenPGP signing on prober streams.
+    pub async fn set_noise_identity(
+        &self,
+        pgp_privkey: crate::PrivateKey,
+        pgp_pubkey: crate::PublicKey,
+        passphrase: &str,
+    ) -> Result<()> {
+        let static_pub = self.noise_static_key.public;
+        let pass_zero = zeroize::Zeroizing::new(passphrase.to_string());
+        let node_id = tokio::task::spawn_blocking(move || -> Result<NoiseNodeIdentity> {
+            let pgp_fingerprint = crate::public_key_fingerprint(&pgp_pubkey)?;
+            let precomputed_auth = crate::session::pack_handshake_auth_payload(
+                &pgp_privkey,
+                &pass_zero,
+                &pgp_fingerprint,
+                &static_pub,
+            )?;
+            Ok(NoiseNodeIdentity::new(
+                pgp_privkey,
+                pgp_pubkey,
+                &pass_zero,
+                pgp_fingerprint,
+                precomputed_auth,
+            ))
+        })
+        .await
+        .map_err(|e| anyhow!("Noise identity task panicked: {e}"))??;
+
+        *self.noise_identity.write().await = Some(node_id);
+        Ok(())
+    }
+
+    /// Clears active Noise identity credentials and closes active Noise session channels (Panic Lock / session lock).
+    pub async fn clear_noise_identity(&self) {
+        *self.noise_identity.write().await = None;
+        self.noise_sessions.lock().await.clear();
+    }
+
+    /// Returns a snapshot of live Murmur cover-traffic metrics.
+    pub fn murmur_metrics(&self) -> crate::session::MurmurMetrics {
+        self.murmur.metrics.lock().unwrap().clone()
+    }
+
+    /// Returns this node's 32-byte Curve25519 Restricted Discovery public key (from OS CSPRNG).
+    pub fn client_auth_public_key(&self) -> [u8; 32] {
+        self.client_auth_pubkey
+    }
+
+    /// Registers a client-auth X25519 private key in Arti's `KeyMgr` so this node can decrypt
+    /// Restricted Discovery descriptors when dialing `peer_onion` (never places our private key on remote HS).
+    /// When `our_client_auth_secret` is `None`, uses this node's masked local X25519 client-auth secret.
+    pub fn register_peer_client_auth_secret(
+        &self,
+        peer_onion: &str,
+        our_client_auth_secret: Option<&[u8; 32]>,
+    ) -> Result<[u8; 32]> {
+        use arti_client::KeystoreSelector;
+        use tor_hscrypto::pk::{HsClientDescEncSecretKey, HsId};
+        use tor_llcrypto::pk::curve25519::StaticSecret as Curve25519StaticSecret;
+        use zeroize::Zeroize;
+
+        let target = normalize_onion(peer_onion)?;
+        let hsid: HsId = target
+            .parse()
+            .map_err(|e| anyhow!("Invalid onion HsId '{target}': {e}"))?;
+
+        let mut secret_bytes = [0u8; 32];
+        match our_client_auth_secret {
+            Some(sk) => secret_bytes.copy_from_slice(sk),
+            None => {
+                let unmasked = self.client_auth_secret.unmask();
+                if unmasked.len() != 32 {
+                    bail!("Internal masked client-auth key invalid length");
+                }
+                secret_bytes.copy_from_slice(&unmasked);
+            }
+        }
+        let secret = Curve25519StaticSecret::from(secret_bytes);
+        secret_bytes.zeroize();
+        let desc_sk = HsClientDescEncSecretKey::from(secret);
+
+        let desc_pk = self
+            .client
+            .insert_service_discovery_key(KeystoreSelector::Primary, hsid, desc_sk)
+            .map_err(|e| anyhow!("Failed storing Tor client-auth secret key for {target}: {e}"))?;
+        Ok(desc_pk.to_bytes())
+    }
+
+    /// Removes the stored Tor client-auth secret keypair for `peer_onion` from Arti's `KeyMgr`.
+    pub fn remove_peer_client_auth_secret(&self, peer_onion: &str) -> Result<bool> {
+        use arti_client::KeystoreSelector;
+        use tor_hscrypto::pk::HsId;
+
+        let target = normalize_onion(peer_onion)?;
+        let hsid: HsId = target
+            .parse()
+            .map_err(|e| anyhow!("Invalid onion HsId '{target}': {e}"))?;
+        let removed = self
+            .client
+            .remove_service_discovery_key(KeystoreSelector::Primary, hsid)
+            .map_err(|e| anyhow!("Failed removing Tor client-auth secret key for {target}: {e}"))?;
+        Ok(removed.is_some())
+    }
+
+    /// Captures genuine circuit hops from an active `arti_client::DataStream`'s tunnel into `last_circuit_hops`.
+    fn record_observed_tunnel(&self, stream: &arti_client::DataStream, rtt_ms: u32) {
+        use tor_linkspec::HasAddrs;
+        use tor_linkspec::HasRelayIds;
+        use tor_proto::client::stream::ClientStreamCtrl;
+
+        let Some(ctrl) = stream.client_stream_ctrl() else {
+            return;
+        };
+        let Some(tunnel) = ctrl.tunnel() else {
+            return;
+        };
+        let paths = tunnel.all_paths();
+        let Some(path) = paths.first() else {
+            return;
+        };
+
+        let maybe_netdir = self
+            .client
+            .dirmgr()
+            .ok()
+            .and_then(|dir| dir.netdir(Timeliness::Timely).ok());
+        let is_bridge = !self.route.lock().unwrap().bridges.is_empty();
+        let transport_desc = self.route.lock().unwrap().describe();
+
+        let mut hops = Vec::new();
+        for (idx, entry) in path.hops().iter().enumerate() {
+            let Some(chan_target) = entry.as_chan_target() else {
+                continue;
+            };
+            let hop_number = idx + 1;
+            let matched_relay = maybe_netdir.as_ref().and_then(|nd| {
+                chan_target
+                    .rsa_identity()
+                    .and_then(|rsa| nd.relays().find(|r| r.rsa_id() == rsa))
+            });
+
+            if let Some(relay) = matched_relay {
+                let (code, name) = Self::extract_relay_geo(&relay);
+                let role = match idx {
+                    0 => "Guard",
+                    1 => "Middle",
+                    _ => "Rendezvous",
+                };
+                hops.push(CircuitHopInfo {
+                    hop_index: hop_number,
+                    role: role.to_string(),
+                    nickname: Some(relay.rs().nickname().to_string()),
+                    fingerprint: relay.rsa_id().to_string(),
+                    ip_redacted: None,
+                    country_code: code,
+                    country_name: name,
+                    rtt_ms: (idx == 0 && rtt_ms > 0).then_some(rtt_ms),
+                    flags: Self::extract_relay_flags(&relay),
+                    version: relay.rs().version.as_ref().map(|v| v.to_string()),
+                    protocol: "ntor-v3 Observed Circuit".to_string(),
+                });
+            } else if idx == 0 && is_bridge {
+                hops.push(CircuitHopInfo {
+                    hop_index: 1,
+                    role: "Bridge".to_string(),
+                    nickname: Some(format!("Bridge ({transport_desc})")),
+                    fingerprint: chan_target
+                        .rsa_identity()
+                        .map(|r| r.to_string())
+                        .unwrap_or_default(),
+                    ip_redacted: None,
+                    country_code: "TOR".to_string(),
+                    country_name: "Pluggable Transport".to_string(),
+                    rtt_ms: (rtt_ms > 0).then_some(rtt_ms),
+                    flags: vec!["Bridge".to_string(), "Encrypted".to_string()],
+                    version: None,
+                    protocol: "ntor-v3 + Pluggable Transport".to_string(),
+                });
+            } else {
+                let mut code = "??".to_string();
+                let mut name = "Tor Relay".to_string();
+                for addr in chan_target.addrs() {
+                    if let std::net::SocketAddr::V4(v4) = addr {
+                        if let Some(c) = crate::geoip::lookup_ipv4_country(*v4.ip()) {
+                            name = crate::geoip::country_code_to_name(&c);
+                            code = c;
+                        }
+                        break;
+                    }
+                }
+                let role = if idx == 0 {
+                    "Guard"
+                } else if idx == 1 {
+                    "Middle"
+                } else {
+                    "Rendezvous"
+                };
+                hops.push(CircuitHopInfo {
+                    hop_index: hop_number,
+                    role: role.to_string(),
+                    nickname: None,
+                    fingerprint: chan_target
+                        .rsa_identity()
+                        .map(|r| r.to_string())
+                        .unwrap_or_default(),
+                    ip_redacted: None,
+                    country_code: code,
+                    country_name: name,
+                    rtt_ms: (idx == 0 && rtt_ms > 0).then_some(rtt_ms),
+                    flags: Vec::new(),
+                    version: None,
+                    protocol: "ntor-v3 Observed Circuit".to_string(),
+                });
+            }
+        }
+
+        if !hops.is_empty() {
+            *self.last_circuit_hops.lock().unwrap() = hops;
+        }
+    }
+
+    /// Sends an onboarding `connect_request` over an authenticated Noise_XX (`HN01`) Tor channel
+    /// pinned to the peer's Hermes ID `(onion_pk, expected_client_auth_pub, expected_bundle_commitment)`.
+    pub async fn send_noise_connect_request(
+        &self,
+        target_onion: &str,
+        expected_client_auth_pub: &[u8; 32],
+        expected_bundle_commitment: &[u8; 32],
+        payload: &[u8],
+    ) -> Result<()> {
+        if payload.is_empty() || payload.len() > MAX_CHAT_MESSAGE_BYTES {
+            bail!("Payload exceeds Noise message size limits");
+        }
+        let expected_onion_pk = crate::hermes_id::onion_pubkey_from_address(target_onion)?;
+        let node_id = self
+            .noise_identity
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("Local OpenPGP identity must be unlocked before sending a Noise_XX connect request"))?;
+
+        let token = self.get_or_create_isolation_token(target_onion);
+        let mut stream = self.open_peer_stream_isolated(target_onion, Some(&token)).await?;
+
+        let node_priv = node_id.unmask_pgp_privkey();
+        let node_pass = node_id.unmask_passphrase();
+        let (_raw_auth, _peer_noise_pub, mut session) = crate::session::handshake_as_initiator_for_commitment(
+            &mut stream,
+            &self.noise_static_key,
+            &node_priv,
+            &node_pass,
+            &node_id.pgp_fingerprint,
+            &expected_onion_pk,
+            expected_client_auth_pub,
+            expected_bundle_commitment,
+        )
+        .await?;
+
+        let wire = session.write_frame(&mut stream, FRAME_TYPE_DATA, payload).await?;
+        let close_wire = session.write_frame(&mut stream, FRAME_TYPE_CLOSE, &[]).await.unwrap_or(0);
+        let _ = stream.shutdown().await;
+        self.bytes_sent.fetch_add((wire + close_wire) as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Sends a message to a pinned contact over a persistent bidirectional Noise_XX (`HN01`) + Murmur channel,
+    /// opening and registering the background session if none is active yet.
+    pub async fn send_noise_message_isolated(
+        &self,
+        target_onion: &str,
+        expected_peer_pubkey: &crate::PublicKey,
+        isolation_token: Option<&arti_client::IsolationToken>,
+        payload: &[u8],
+    ) -> Result<()> {
+        if payload.is_empty() || payload.len() > MAX_CHAT_MESSAGE_BYTES {
+            bail!("Message exceeds Noise limit");
+        }
+        let expected_fp = crate::public_key_fingerprint(expected_peer_pubkey)?;
+
+        if let Some(existing_tx) = self.noise_sessions.lock().await.get(&expected_fp).cloned() {
+            if existing_tx.send(payload.to_vec()).await.is_ok() {
+                return Ok(());
+            }
+            self.noise_sessions.lock().await.remove(&expected_fp);
+        }
+
+        let node_id = self
+            .noise_identity
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("Local OpenPGP identity must be unlocked before dialing a Noise_XX session"))?;
+        let contacts = self.authorized_contacts.read().await.clone();
+        let mut peer_list = contacts;
+        peer_list.push(expected_peer_pubkey.clone());
+
+        let mut stream = self.open_peer_stream_isolated(target_onion, isolation_token).await?;
+        let node_priv = node_id.unmask_pgp_privkey();
+        let node_pass = node_id.unmask_passphrase();
+        let (verified_peer, session) = crate::session::handshake_as_initiator(
+            &mut stream,
+            &self.noise_static_key,
+            &node_priv,
+            &node_pass,
+            &node_id.pgp_fingerprint,
+            &peer_list,
+            Some(&expected_fp),
+        )
+        .await?;
+
+        let (out_tx, out_rx) = mpsc::channel(64);
+        out_tx
+            .send(payload.to_vec())
+            .await
+            .map_err(|_| anyhow!("Failed queuing Noise payload"))?;
+        self.noise_sessions
+            .lock()
+            .await
+            .insert(verified_peer.pgp_fingerprint, out_tx);
+
+        let tx_in = self.incoming_tx.clone();
+        let bytes_sent = Arc::clone(&self.bytes_sent);
+        let bytes_recv = Arc::clone(&self.bytes_recv);
+        let murmur = Arc::clone(&self.murmur);
+        let sessions_map = Arc::clone(&self.noise_sessions);
+        let fp = verified_peer.pgp_fingerprint;
+        tokio::spawn(async move {
+            drive_established_noise_session(stream, session, tx_in, out_rx, bytes_sent, bytes_recv, murmur).await;
+            sessions_map.lock().await.remove(&fp);
+        });
+
+        Ok(())
+    }
+
+    /// Replace the allowlist of peer public keys authorized for incoming transfers and authenticated frames.
+    pub async fn set_authorized_contacts(&self, contacts: Vec<crate::PublicKey>) {
+        let mut guard = self.authorized_contacts.write().await;
+        *guard = contacts;
+    }
+
+    /// Resolve a pending incoming file transfer approval request (`Accept` or `Decline`).
+    pub fn resolve_transfer_request(&self, transfer_id: &[u8; 8], accept: bool) -> Result<()> {
+        let sender = self
+            .pending_transfer_approvals
+            .lock()
+            .unwrap()
+            .remove(transfer_id)
+            .ok_or_else(|| anyhow::anyhow!("No pending incoming transfer found for id {}", hex::encode(transfer_id)))?;
+        let decision = if accept {
+            crate::transfer::IncomingTransferDecision::Accept
+        } else {
+            crate::transfer::IncomingTransferDecision::Decline
+        };
+        sender
+            .send(decision)
+            .map_err(|_| anyhow::anyhow!("Incoming transfer approval receiver already closed"))
     }
 
     /// Switch to `bridge_lines` (empty = direct) on the running client.
@@ -866,11 +1716,15 @@ impl TorMeshNode {
 
     pub fn status(&self) -> TorStatus {
         let boot = self.client.bootstrap_status();
-        let maybe_netdir = self
-            .client
-            .dirmgr()
-            .ok()
-            .and_then(|dir| dir.netdir(Timeliness::Timely).ok());
+        let is_ready = self.is_bootstrapped();
+        let maybe_netdir = if is_ready {
+            self.client
+                .dirmgr()
+                .ok()
+                .and_then(|dir| dir.netdir(Timeliness::Timely).ok())
+        } else {
+            None
+        };
         let relays = maybe_netdir.as_ref().map(|netdir| netdir.relays().count());
         let rtt = self.last_rtt_ms.load(Ordering::Relaxed);
         let circuits_failing = self.circuit_check.load(Ordering::SeqCst) == 2;
@@ -878,99 +1732,31 @@ impl TorMeshNode {
             circuits_failing.then(|| "The directory is downloaded, but no Tor circuit can be built through these bridges".to_string())
         });
 
-        let mut circuit_hops = Vec::new();
-        if self.is_bootstrapped() {
-            let is_bridge = !self.route.lock().unwrap().bridges.is_empty();
-            let rtt_val = (rtt > 0).then_some(rtt);
-            let mut used_fingerprints = std::collections::HashSet::new();
-
-            if is_bridge {
+        let circuit_hops = if is_ready {
+            let observed = self.last_circuit_hops.lock().unwrap().clone();
+            if !observed.is_empty() {
+                observed
+            } else if !self.route.lock().unwrap().bridges.is_empty() {
                 let transport = self.route.lock().unwrap().describe();
-                circuit_hops.push(CircuitHopInfo {
+                vec![CircuitHopInfo {
                     hop_index: 1,
                     role: "Bridge".into(),
                     nickname: Some(format!("Bridge ({transport})")),
-                    fingerprint: "".into(),
+                    fingerprint: String::new(),
                     ip_redacted: None,
                     country_code: "TOR".into(),
                     country_name: "Pluggable Transport".into(),
-                    rtt_ms: rtt_val,
+                    rtt_ms: (rtt > 0).then_some(rtt),
                     flags: vec!["Bridge".into(), "Obfuscated".into(), "Encrypted".into()],
                     version: None,
-                    protocol: "ntor-v3 + Lyrebird Transport".into(),
-                });
+                    protocol: "ntor-v3 + Pluggable Transport".into(),
+                }]
+            } else {
+                Vec::new()
             }
-
-            if let Some(ref netdir) = maybe_netdir {
-                if !is_bridge {
-                    if let Some(guard_relay) = netdir.relays().find(|r| r.rs().is_flagged_guard()) {
-                        let (code, name) = Self::extract_relay_geo(&guard_relay);
-                        let fp = guard_relay.rsa_id().to_string();
-                        used_fingerprints.insert(fp.clone());
-                        circuit_hops.push(CircuitHopInfo {
-                            hop_index: 1,
-                            role: "Guard".into(),
-                            nickname: Some(guard_relay.rs().nickname().to_string()),
-                            fingerprint: fp,
-                            ip_redacted: None,
-                            country_code: code,
-                            country_name: name,
-                            rtt_ms: rtt_val,
-                            flags: Self::extract_relay_flags(&guard_relay),
-                            version: guard_relay.rs().version.as_ref().map(|v| v.to_string()),
-                            protocol: "ntor-v3 Forward Secret".into(),
-                        });
-                    }
-                }
-
-                let mut middle_iter = netdir.relays().filter(|r| {
-                    !used_fingerprints.contains(&r.rsa_id().to_string())
-                        && !r.rs().is_flagged_guard()
-                        && !r.rs().is_flagged_hsdir()
-                });
-                if let Some(middle_relay) = middle_iter.next() {
-                    let (code, name) = Self::extract_relay_geo(&middle_relay);
-                    let fp = middle_relay.rsa_id().to_string();
-                    used_fingerprints.insert(fp.clone());
-                    circuit_hops.push(CircuitHopInfo {
-                        hop_index: 2,
-                        role: "Middle".into(),
-                        nickname: Some(middle_relay.rs().nickname().to_string()),
-                        fingerprint: fp,
-                        ip_redacted: None,
-                        country_code: code,
-                        country_name: name,
-                        rtt_ms: None,
-                        flags: Self::extract_relay_flags(&middle_relay),
-                        version: middle_relay.rs().version.as_ref().map(|v| v.to_string()),
-                        protocol: "ntor-v3 Circuit Hop".into(),
-                    });
-                }
-
-                let mut rend_iter = netdir.relays().filter(|r| {
-                    !used_fingerprints.contains(&r.rsa_id().to_string())
-                        && (r.rs().is_flagged_hsdir() || r.rs().is_flagged_v2dir())
-                });
-                if let Some(rend_relay) = rend_iter.next() {
-                    let (code, name) = Self::extract_relay_geo(&rend_relay);
-                    let fp = rend_relay.rsa_id().to_string();
-                    used_fingerprints.insert(fp.clone());
-                    circuit_hops.push(CircuitHopInfo {
-                        hop_index: 3,
-                        role: "RendezvousPoint".into(),
-                        nickname: Some(rend_relay.rs().nickname().to_string()),
-                        fingerprint: fp,
-                        ip_redacted: None,
-                        country_code: code,
-                        country_name: name,
-                        rtt_ms: None,
-                        flags: Self::extract_relay_flags(&rend_relay),
-                        version: rend_relay.rs().version.as_ref().map(|v| v.to_string()),
-                        protocol: "Tor v3 Rendezvous Point".into(),
-                    });
-                }
-            }
-        }
+        } else {
+            Vec::new()
+        };
 
         TorStatus {
             percent: (boot.as_frac() * 100.0).round().clamp(0.0, 100.0) as u32,
@@ -988,7 +1774,8 @@ impl TorMeshNode {
         }
     }
 
-    fn onion_state(&self) -> Option<String> {
+    /// The state of our onion service ("Reachable", "Publishing", "Broken", etc.)
+    pub fn onion_state(&self) -> Option<String> {
         use tor_hsservice::status::State;
         let svc = self.onion_service.lock().unwrap().clone()?;
         let status = svc.status();
@@ -1056,7 +1843,7 @@ impl TorMeshNode {
             .map_err(|e| anyhow!("Onion service config failed: {e}"))?;
 
         let launch_res = self.client.launch_onion_service(svc_config.clone());
-        let (onion_svc, mut rend_requests) = match launch_res {
+        let (onion_svc, rend_requests) = match launch_res {
             Ok(Some(pair)) => pair,
             Ok(None) => bail!("Onion service is disabled in the Tor config"),
             Err(e) => {
@@ -1092,38 +1879,96 @@ impl TorMeshNode {
         let addr = onion_id.display_unredacted().to_string();
         *self.onion_address.lock().unwrap() = Some(addr.clone());
         *self.onion_service.lock().unwrap() = Some(onion_svc);
+        self.spawn_rendezvous_loop(rend_requests);
 
-        let tx = self.incoming_tx.clone();
-        let transfer_tx = self.transfer_tx.clone();
-        let download_dir = self.download_dir.clone();
-        let bytes_recv = self.bytes_recv.clone();
-        let stream_semaphore = self.stream_semaphore.clone();
+        Ok(addr)
+    }
 
-        // Each rendezvous request carries streams; each stream is multiplexed between chat and file transfer.
+    /// Launch a Tor v3 Onion Service that proxies all incoming streams to a local TCP port.
+    /// Stores the handle under `proxy_onion_services` so it never overwrites the primary P2P identity.
+    pub async fn start_hidden_service_proxy(
+        &self,
+        local_target_port: u16,
+        nickname_str: &str,
+    ) -> Result<String> {
+        use safelog::DisplayRedacted;
+        use tor_hsservice::config::OnionServiceConfigBuilder;
+
+        let nickname = nickname_str.to_string().try_into()?;
+        let mut builder = OnionServiceConfigBuilder::default();
+        builder.nickname(nickname);
+        #[cfg(feature = "hs-pow-full")]
+        builder.enable_pow(true);
+
+        let svc_config = builder
+            .build()
+            .map_err(|e| anyhow!("Onion service config failed: {e}"))?;
+
+        let launch_res = self.client.launch_onion_service(svc_config.clone());
+        let (onion_svc, mut rend_requests) = match launch_res {
+            Ok(Some(pair)) => pair,
+            Ok(None) => bail!("Onion service is disabled in the Tor config"),
+            Err(e) => {
+                let err_msg = format!("{e:#}");
+                if err_msg.contains("corrupted data in persistent state")
+                    || err_msg.contains("KeystoreCorrupted")
+                    || err_msg.contains("reading on-disk state")
+                {
+                    if let Some(arti) = &self.dirs.arti {
+                        let hss_dir = arti.join("state").join("hss").join(nickname_str);
+                        if hss_dir.is_dir() {
+                            let _ = std::fs::remove_file(hss_dir.join("iptpub.json"));
+                            let _ = std::fs::remove_file(hss_dir.join("ipts.json"));
+                            let _ = std::fs::remove_dir_all(hss_dir.join("iptreplay"));
+                        }
+                    }
+                    self.client
+                        .launch_onion_service(svc_config)
+                        .map_err(|retry_err| anyhow!("Onion service launch failed after cache repair: {retry_err:#}"))?
+                        .ok_or_else(|| anyhow!("Onion service is disabled in the Tor config"))?
+                } else {
+                    bail!("Onion service launch failed: {e:#}");
+                }
+            }
+        };
+
+        let onion_id = onion_svc
+            .onion_address()
+            .ok_or_else(|| anyhow!("No onion address was generated"))?;
+        let addr = onion_id.display_unredacted().to_string();
+
+        self.proxy_onion_services
+            .lock()
+            .unwrap()
+            .insert(nickname_str.to_string(), (addr.clone(), onion_svc));
+
+        let stream_semaphore = Arc::clone(&self.stream_semaphore);
         tokio::spawn(async move {
+            use futures::StreamExt;
             while let Some(rend_request) = rend_requests.next().await {
-                let tx = tx.clone();
-                let transfer_tx = transfer_tx.clone();
-                let download_dir = download_dir.clone();
-                let bytes_recv = bytes_recv.clone();
-                let stream_semaphore = stream_semaphore.clone();
+                let sem = Arc::clone(&stream_semaphore);
                 tokio::spawn(async move {
                     let Ok(mut stream_requests) = rend_request.accept().await else { return };
                     while let Some(stream_request) = stream_requests.next().await {
-                        let Ok(permit) = stream_semaphore.clone().try_acquire_owned() else {
-                            // Capacity reached: drop stream immediately without accepting or panicking
+                        let Ok(permit) = sem.clone().try_acquire_owned() else {
                             continue;
                         };
-                        let tx = tx.clone();
-                        let transfer_tx = transfer_tx.clone();
-                        let download_dir = download_dir.clone();
-                        let bytes_recv = bytes_recv.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             let connected = tor_cell::relaycell::msg::Connected::new_empty();
-                            let Ok(stream) = stream_request.accept(connected).await else { return };
-                            let target_dir = download_dir.lock().unwrap().clone();
-                            handle_multiplexed_stream(stream, &tx, &transfer_tx, &target_dir, &bytes_recv).await;
+                            let Ok(mut tor_stream) = stream_request.accept(connected).await else { return };
+                            if let Ok(Ok(mut local_stream)) = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                tokio::net::TcpStream::connect(("127.0.0.1", local_target_port)),
+                            )
+                            .await
+                            {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(300),
+                                    tokio::io::copy_bidirectional(&mut tor_stream, &mut local_stream),
+                                )
+                                .await;
+                            }
                         });
                     }
                 });
@@ -1133,7 +1978,15 @@ impl TorMeshNode {
         Ok(addr)
     }
 
-    /// Open a stream to a peer's onion service with optional circuit isolation, recording the round-trip time.
+    /// Stops and drops the primary onion service handle cleanly (so keystore files are released before purging).
+    pub fn stop_hidden_service(&self) {
+        *self.onion_service.lock().unwrap() = None;
+        *self.onion_address.lock().unwrap() = None;
+        self.contact_onion_services.lock().unwrap().clear();
+        self.proxy_onion_services.lock().unwrap().clear();
+    }
+
+    /// Open a stream to a peer's onion service with optional circuit isolation, recording real RTT and tunnel hops.
     pub async fn open_peer_stream_isolated(
         &self,
         target_onion: &str,
@@ -1162,6 +2015,7 @@ impl TorMeshNode {
             .with_context(|| format!("Could not reach {target} over Tor"))?;
         let rtt = started.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
         self.last_rtt_ms.store(rtt, Ordering::Relaxed);
+        self.record_observed_tunnel(&stream, rtt);
         Ok(stream)
     }
 
@@ -1178,6 +2032,187 @@ impl TorMeshNode {
     /// Check that a peer's onion service is reachable using a contact-isolated circuit.
     pub async fn connect_peer_isolated(&self, target_onion: &str, token: &arti_client::IsolationToken) -> Result<()> {
         self.open_peer_stream_isolated(target_onion, Some(token)).await.map(drop)
+    }
+
+    /// Reads an HTTP/1.1 response with header/body OOM bounds and Slowloris idle/rate guards.
+    async fn read_http_stream_response<R: tokio::io::AsyncRead + Unpin>(
+        stream: &mut R,
+        timeout_duration: Duration,
+        target: &str,
+    ) -> Result<Vec<u8>> {
+        Self::read_http_stream_response_bounded(
+            stream,
+            timeout_duration,
+            Duration::from_secs(15),
+            Duration::from_secs(5),
+            256,
+            target,
+        )
+        .await
+    }
+
+    async fn read_http_stream_response_bounded<R: tokio::io::AsyncRead + Unpin>(
+        stream: &mut R,
+        total_timeout: Duration,
+        idle_timeout: Duration,
+        rate_grace: Duration,
+        min_bytes_per_sec: usize,
+        target: &str,
+    ) -> Result<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+
+        const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+        const MAX_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
+        const MAX_HTTP_RESPONSE_BYTES: usize = MAX_HTTP_BODY_BYTES + MAX_HTTP_HEADER_BYTES;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_length: Option<usize> = None;
+
+        let started = tokio::time::Instant::now();
+        let deadline = started + total_timeout;
+
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let wait_for = remaining.min(idle_timeout);
+
+            let n = match tokio::time::timeout(wait_for, stream.read(&mut chunk)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => return Err(e).context("Failed reading HTTP response"),
+                Err(_) => {
+                    bail!("Timed out reading HTTP response from {target} (Slowloris/idle stall)");
+                }
+            };
+
+            if buf.len().saturating_add(n) > MAX_HTTP_RESPONSE_BYTES {
+                bail!("HTTP response from {target} exceeds 256 MiB safety cap");
+            }
+            buf.extend_from_slice(&chunk[..n]);
+
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if pos > MAX_HTTP_HEADER_BYTES {
+                        bail!("HTTP header from {target} exceeds {MAX_HTTP_HEADER_BYTES} bytes");
+                    }
+                    header_end = Some(pos);
+                    let header_str = String::from_utf8_lossy(&buf[..pos]);
+                    for line in header_str.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.to_ascii_lowercase().starts_with("content-length:") {
+                            if let Some((_, len_str)) = trimmed.split_once(':') {
+                                let cl = len_str
+                                    .trim()
+                                    .parse::<usize>()
+                                    .map_err(|_| anyhow!("Invalid Content-Length header from {target}"))?;
+                                if cl > MAX_HTTP_BODY_BYTES {
+                                    bail!("HTTP Content-Length {cl} from {target} exceeds 256 MiB cap");
+                                }
+                                content_length = Some(cl);
+                            }
+                        }
+                    }
+                } else if buf.len() > MAX_HTTP_HEADER_BYTES {
+                    bail!("HTTP header from {target} exceeded {MAX_HTTP_HEADER_BYTES} bytes without terminator");
+                }
+            }
+
+            if let Some(pos) = header_end {
+                let body_received = buf.len() - (pos + 4);
+                if let Some(cl) = content_length {
+                    if body_received >= cl {
+                        break;
+                    }
+                }
+            }
+
+            let elapsed = started.elapsed();
+            if elapsed >= rate_grace {
+                let min_expected = ((elapsed.as_secs_f64() * min_bytes_per_sec as f64) as usize).max(min_bytes_per_sec);
+                if buf.len() < min_expected {
+                    bail!("HTTP stream from {target} below minimum throughput threshold ({} B in {:?})", buf.len(), elapsed);
+                }
+            }
+        }
+
+        let pos = header_end.ok_or_else(|| anyhow!("Malformed HTTP response from {target}: missing header terminator"))?;
+        let header_str = String::from_utf8_lossy(&buf[..pos]);
+        let first_line = header_str.lines().next().unwrap_or_default();
+        if !first_line.contains("200") {
+            bail!("HTTP error from {target}: {first_line}");
+        }
+
+        let body = if let Some(cl) = content_length {
+            if buf.len() < pos + 4 + cl {
+                bail!("Truncated HTTP body from {target}: got {} of {cl} bytes", buf.len().saturating_sub(pos + 4));
+            }
+            buf[pos + 4..pos + 4 + cl].to_vec()
+        } else {
+            buf[pos + 4..].to_vec()
+        };
+
+        Ok(body)
+    }
+
+    /// Sends an HTTP/1.1 POST request to a remote Onion Service over Tor and returns the response body bytes.
+    pub async fn post_onion_http(
+        &self,
+        target_onion: &str,
+        port: u16,
+        path: &str,
+        json_body: &[u8],
+    ) -> Result<Vec<u8>> {
+        use tokio::io::AsyncWriteExt;
+
+        let target = normalize_onion(target_onion)?;
+        let connect_fut = self.client.connect((target.as_str(), port));
+        let mut stream = tokio::time::timeout(Duration::from_secs(35), connect_fut)
+            .await
+            .map_err(|_| anyhow!("Connection to {target}:{port} timed out"))?
+            .with_context(|| format!("Could not reach {target}:{port} over Tor"))?;
+
+        let clean_path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+        let req = format!(
+            "POST {clean_path} HTTP/1.1\r\nHost: {target}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            json_body.len()
+        );
+
+        stream.write_all(req.as_bytes()).await.context("Failed writing HTTP request headers")?;
+        stream.write_all(json_body).await.context("Failed writing HTTP request body")?;
+        stream.flush().await.context("Failed flushing HTTP request")?;
+
+        Self::read_http_stream_response(&mut stream, Duration::from_secs(20), &target).await
+    }
+
+    /// Sends an HTTP/1.1 GET request to a remote Onion Service over Tor and returns the response body bytes.
+    pub async fn get_onion_http(
+        &self,
+        target_onion: &str,
+        port: u16,
+        path: &str,
+    ) -> Result<Vec<u8>> {
+        use tokio::io::AsyncWriteExt;
+
+        let target = normalize_onion(target_onion)?;
+        let connect_fut = self.client.connect((target.as_str(), port));
+        let mut stream = tokio::time::timeout(Duration::from_secs(35), connect_fut)
+            .await
+            .map_err(|_| anyhow!("Connection to {target}:{port} timed out"))?
+            .with_context(|| format!("Could not reach {target}:{port} over Tor"))?;
+
+        let clean_path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+        let req = format!(
+            "GET {clean_path} HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n"
+        );
+
+        stream.write_all(req.as_bytes()).await.context("Failed writing HTTP GET headers")?;
+        stream.flush().await.context("Failed flushing HTTP GET")?;
+
+        Self::read_http_stream_response(&mut stream, Duration::from_secs(120), &target).await
     }
 
     /// Sends a direct message over the Tor circuit to a remote Onion Service with traffic padding
@@ -1288,7 +2323,7 @@ impl TorMeshNode {
             .build()
             .map_err(|e| anyhow!("Contact onion service config failed: {e}"))?;
 
-        let (onion_svc, mut rend_requests) = self
+        let (onion_svc, rend_requests) = self
             .client
             .launch_onion_service(svc_config)
             .map_err(|e| anyhow!("Contact onion service launch failed: {e}"))?
@@ -1303,41 +2338,7 @@ impl TorMeshNode {
             .lock()
             .unwrap()
             .insert(contact_id.to_string(), (addr.clone(), onion_svc));
-
-        let tx = self.incoming_tx.clone();
-        let transfer_tx = self.transfer_tx.clone();
-        let download_dir = self.download_dir.clone();
-        let bytes_recv = self.bytes_recv.clone();
-        let stream_semaphore = self.stream_semaphore.clone();
-
-        tokio::spawn(async move {
-            while let Some(rend_request) = rend_requests.next().await {
-                let tx = tx.clone();
-                let transfer_tx = transfer_tx.clone();
-                let download_dir = download_dir.clone();
-                let bytes_recv = bytes_recv.clone();
-                let stream_semaphore = stream_semaphore.clone();
-                tokio::spawn(async move {
-                    let Ok(mut stream_requests) = rend_request.accept().await else { return };
-                    while let Some(stream_request) = stream_requests.next().await {
-                        let Ok(permit) = stream_semaphore.clone().try_acquire_owned() else {
-                            continue;
-                        };
-                        let tx = tx.clone();
-                        let transfer_tx = transfer_tx.clone();
-                        let download_dir = download_dir.clone();
-                        let bytes_recv = bytes_recv.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            let connected = tor_cell::relaycell::msg::Connected::new_empty();
-                            let Ok(stream) = stream_request.accept(connected).await else { return };
-                            let target_dir = download_dir.lock().unwrap().clone();
-                            handle_multiplexed_stream(stream, &tx, &transfer_tx, &target_dir, &bytes_recv).await;
-                        });
-                    }
-                });
-            }
-        });
+        self.spawn_rendezvous_loop(rend_requests);
 
         Ok(addr)
     }
@@ -1916,6 +2917,8 @@ mod tests {
         let (transfer_tx, _transfer_rx) = mpsc::channel(10);
         let temp_dir = std::env::temp_dir();
         let bytes_recv = Arc::new(AtomicU64::new(0));
+        let authorized_contacts = Arc::new(tokio::sync::RwLock::new(Vec::new()));
+        let pending_approvals = Arc::new(Mutex::new(std::collections::HashMap::new()));
 
         let chat_payload = b"Hello Hermes Chat!";
         let client_task = tokio::spawn(async move {
@@ -1930,7 +2933,16 @@ mod tests {
             }
         });
 
-        handle_multiplexed_stream(server, &tx, &transfer_tx, &temp_dir, &bytes_recv).await;
+        handle_multiplexed_stream(
+            server,
+            &tx,
+            &transfer_tx,
+            &temp_dir,
+            &bytes_recv,
+            &authorized_contacts,
+            &pending_approvals,
+        )
+        .await;
         client_task.await.unwrap();
 
         let received = rx.recv().await.expect("Should route to chat incoming_tx");
@@ -1946,11 +2958,22 @@ mod tests {
         let (transfer_tx1, mut transfer_rx1) = mpsc::channel(10);
         let temp_dir = std::env::temp_dir();
         let bytes_recv1 = Arc::new(AtomicU64::new(0));
+        let authorized_contacts1 = Arc::new(tokio::sync::RwLock::new(Vec::new()));
+        let pending_approvals1 = Arc::new(Mutex::new(std::collections::HashMap::new()));
 
         let c1 = tokio::spawn(async move {
             client1.write_all(b"UNKN123456").await.unwrap();
         });
-        handle_multiplexed_stream(server1, &tx1, &transfer_tx1, &temp_dir, &bytes_recv1).await;
+        handle_multiplexed_stream(
+            server1,
+            &tx1,
+            &transfer_tx1,
+            &temp_dir,
+            &bytes_recv1,
+            &authorized_contacts1,
+            &pending_approvals1,
+        )
+        .await;
         c1.await.unwrap();
         assert!(rx1.try_recv().is_err());
         assert!(transfer_rx1.try_recv().is_err());
@@ -1961,9 +2984,372 @@ mod tests {
         let (tx2, mut rx2) = mpsc::channel(10);
         let (transfer_tx2, mut transfer_rx2) = mpsc::channel(10);
         let bytes_recv2 = Arc::new(AtomicU64::new(0));
+        let authorized_contacts2 = Arc::new(tokio::sync::RwLock::new(Vec::new()));
+        let pending_approvals2 = Arc::new(Mutex::new(std::collections::HashMap::new()));
 
-        handle_multiplexed_stream(server2, &tx2, &transfer_tx2, &temp_dir, &bytes_recv2).await;
+        handle_multiplexed_stream(
+            server2,
+            &tx2,
+            &transfer_tx2,
+            &temp_dir,
+            &bytes_recv2,
+            &authorized_contacts2,
+            &pending_approvals2,
+        )
+        .await;
         assert!(rx2.try_recv().is_err());
         assert!(transfer_rx2.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_handle_multiplexed_stream_file_requires_contact_and_approval() {
+        let sender = crate::create_identity("s_pass", "alice@test.local", "ecc").unwrap();
+        let tid = [0x42; 8];
+        let mut manifest = TransferManifest {
+            transfer_id: tid,
+            filename: "secret.txt".to_string(),
+            file_len: 128,
+            mime_type: "text/plain".to_string(),
+            mode: crate::transfer::TransferMode::Standard,
+            root_hash: [0x11; 32],
+            chunk_size: crate::transfer::STANDARD_CHUNK_SIZE as u32,
+            total_chunks: 1,
+            chunk_hashes: vec![[0x22; 32]],
+            max_circuits: 1,
+            sender_pubkey: sender.public_key.bytes.clone(),
+            signature: Vec::new(),
+        };
+        manifest.sign(&sender.unmask_private_key(), "s_pass").unwrap();
+
+        // Case 1: empty authorized_contacts -> rejected immediately without disk creation
+        let temp_dir = std::env::temp_dir().join(format!("hermes_mesh_gate_{}", hex::encode(&rand::random::<[u8; 4]>())));
+        let dl_empty = temp_dir.join("empty_contacts");
+        let (mut c1, s1) = tokio::io::duplex(8192);
+        let (tx1, _rx1) = mpsc::channel(4);
+        let (t_tx1, mut t_rx1) = mpsc::channel(4);
+        let bytes1 = Arc::new(AtomicU64::new(0));
+        let auth1 = Arc::new(tokio::sync::RwLock::new(Vec::new()));
+        let pend1 = Arc::new(Mutex::new(std::collections::HashMap::new()));
+
+        let m1 = manifest.clone();
+        let writer1 = tokio::spawn(async move {
+            crate::transfer::write_manifest_frame(&mut c1, &m1).await.unwrap();
+        });
+        handle_multiplexed_stream(s1, &tx1, &t_tx1, &dl_empty, &bytes1, &auth1, &pend1).await;
+        writer1.await.unwrap();
+        assert!(!dl_empty.exists());
+        match t_rx1.recv().await {
+            Some(IncomingTransferEvent::Error(_)) => {}
+            other => panic!("Expected rejection Error, got {other:?}"),
+        }
+
+        // Case 2: authorized sender + user Decline via pending_approvals -> Request emitted, ABORT returned, no disk dir
+        let dl_declined = temp_dir.join("declined_dir");
+        let (mut c2, s2) = tokio::io::duplex(16384);
+        let (tx2, _rx2) = mpsc::channel(4);
+        let (t_tx2, mut t_rx2) = mpsc::channel(4);
+        let bytes2 = Arc::new(AtomicU64::new(0));
+        let auth2 = Arc::new(tokio::sync::RwLock::new(vec![sender.public_key.clone()]));
+        let pend2 = Arc::new(Mutex::new(std::collections::HashMap::<
+            [u8; 8],
+            tokio::sync::oneshot::Sender<crate::transfer::IncomingTransferDecision>,
+        >::new()));
+
+        let m2 = manifest.clone();
+        let client2 = tokio::spawn(async move {
+            crate::transfer::write_manifest_frame(&mut c2, &m2).await.unwrap();
+            crate::transfer::read_ack_frame(&mut c2, &m2.transfer_id, std::time::Duration::from_secs(2))
+                .await
+                .unwrap()
+        });
+
+        let pend2_clone = Arc::clone(&pend2);
+        let responder = tokio::spawn(async move {
+            match t_rx2.recv().await {
+                Some(IncomingTransferEvent::Request { manifest: req_m }) => {
+                    assert_eq!(req_m.transfer_id, tid);
+                    let sender_ch = pend2_clone.lock().unwrap().remove(&req_m.transfer_id).unwrap();
+                    sender_ch.send(crate::transfer::IncomingTransferDecision::Decline).unwrap();
+                }
+                other => panic!("Expected IncomingTransferEvent::Request, got {other:?}"),
+            }
+            match t_rx2.recv().await {
+                Some(IncomingTransferEvent::Error(_)) => {}
+                other => panic!("Expected decline Error event, got {other:?}"),
+            }
+        });
+
+        handle_multiplexed_stream(s2, &tx2, &t_tx2, &dl_declined, &bytes2, &auth2, &pend2).await;
+        let (ack_type, _) = client2.await.unwrap();
+        responder.await.unwrap();
+        assert_eq!(ack_type, crate::transfer::FRAME_TYPE_TRANSFER_ABORT);
+        assert!(!dl_declined.exists());
+
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_handle_multiplexed_stream_noise_xx_trusted_and_murmur_and_onboarding() {
+        let alice = crate::create_identity("alice_p", "alice@mesh.test", "ecc").unwrap();
+        let bob = crate::create_identity("bob_p", "bob@mesh.test", "ecc").unwrap();
+        let charlie = crate::create_identity("charlie_p", "charlie@mesh.test", "ecc").unwrap();
+
+        let alice_fp = crate::public_key_fingerprint(&alice.public_key).unwrap();
+        let bob_fp = crate::public_key_fingerprint(&bob.public_key).unwrap();
+        let charlie_fp = crate::public_key_fingerprint(&charlie.public_key).unwrap();
+
+        let alice_noise = NoiseStaticKeypair::generate().unwrap();
+        let bob_noise = NoiseStaticKeypair::generate().unwrap();
+        let charlie_noise = NoiseStaticKeypair::generate().unwrap();
+
+        let precomputed_bob = crate::session::pack_handshake_auth_payload(
+            &bob.unmask_private_key(),
+            "bob_p",
+            &bob_fp,
+            &bob_noise.public,
+        )
+        .unwrap();
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let (transfer_tx, _transfer_rx) = mpsc::channel(8);
+        let ctx = MultiplexContext {
+            tx,
+            transfer_tx,
+            download_dir: Arc::new(Mutex::new(std::env::temp_dir())),
+            bytes_recv: Arc::new(AtomicU64::new(0)),
+            bytes_sent: Arc::new(AtomicU64::new(0)),
+            authorized_contacts: Arc::new(tokio::sync::RwLock::new(vec![alice.public_key.clone()])),
+            pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            transfer_hub: Arc::new(IncomingParallelTransferHub::new()),
+            noise_static_key: bob_noise.clone(),
+            noise_identity: Arc::new(tokio::sync::RwLock::new(Some(NoiseNodeIdentity::new(
+                (*bob.unmask_private_key()).clone(),
+                bob.public_key.clone(),
+                "bob_p",
+                bob_fp,
+                precomputed_bob,
+            )))),
+            murmur: Arc::new(MurmurEngine::new(MurmurConfig::default())),
+            noise_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+
+        // 1. Trusted peer (Alice) sends data + cover frame + rekey -> DATA delivered & Murmur metrics updated
+        let (mut c_alice, s_alice) = tokio::io::duplex(64 * 1024);
+        let ctx_1 = ctx.clone();
+        let bob_task_1 = tokio::spawn(async move {
+            handle_multiplexed_stream_with_ctx(s_alice, &ctx_1).await;
+        });
+
+        let (_peer, mut alice_sess) = crate::session::handshake_as_initiator(
+            &mut c_alice,
+            &alice_noise,
+            &alice.unmask_private_key(),
+            "alice_p",
+            &alice_fp,
+            &[bob.public_key.clone()],
+            Some(&bob_fp),
+        )
+        .await
+        .unwrap();
+
+        alice_sess.write_frame(&mut c_alice, FRAME_TYPE_COVER, b"cover-pad").await.unwrap();
+        alice_sess.rekey(&mut c_alice).await.unwrap();
+        alice_sess.write_frame(&mut c_alice, FRAME_TYPE_DATA, b"noise-trusted-msg").await.unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, b"noise-trusted-msg");
+        assert_eq!(ctx.murmur.metrics.lock().unwrap().cover_frames_received, 1);
+
+        let _ = alice_sess.write_frame(&mut c_alice, FRAME_TYPE_CLOSE, &[]).await;
+        drop(c_alice);
+        bob_task_1.await.unwrap();
+
+        // 2. Unknown peer (Charlie) pinned to Bob's commitment cannot send regular chat over Onboarding
+        let bob_onion_pk = [0x44u8; 32];
+        let bob_client_auth = [0x33u8; 32];
+        let bob_commitment = crate::hermes_id::compute_bundle_commitment(
+            &bob_onion_pk,
+            &bob_fp,
+            &bob_noise.public,
+            &bob_client_auth,
+        );
+
+        let (mut c_charlie_bad, s_charlie_bad) = tokio::io::duplex(64 * 1024);
+        let ctx_2 = ctx.clone();
+        let bob_task_2 = tokio::spawn(async move {
+            handle_multiplexed_stream_with_ctx(s_charlie_bad, &ctx_2).await;
+        });
+        let (_raw, _np, mut ch_sess_bad) = crate::session::handshake_as_initiator_for_commitment(
+            &mut c_charlie_bad,
+            &charlie_noise,
+            &charlie.unmask_private_key(),
+            "charlie_p",
+            &charlie_fp,
+            &bob_onion_pk,
+            &bob_client_auth,
+            &bob_commitment,
+        )
+        .await
+        .unwrap();
+        ch_sess_bad
+            .write_frame(&mut c_charlie_bad, FRAME_TYPE_DATA, br#"{"type":"text","text":"unauthorized"}"#)
+            .await
+            .unwrap();
+        bob_task_2.await.unwrap();
+        assert!(rx.try_recv().is_err(), "Onboarding must drop non-connect_request traffic");
+
+        // 3. Unknown peer (Charlie) sending self-authenticated connect_request -> re-encrypted for UI
+        let (mut c_charlie_ok, s_charlie_ok) = tokio::io::duplex(64 * 1024);
+        let ctx_3 = ctx.clone();
+        let bob_task_3 = tokio::spawn(async move {
+            handle_multiplexed_stream_with_ctx(s_charlie_ok, &ctx_3).await;
+        });
+        let (_raw, _np, mut ch_sess_ok) = crate::session::handshake_as_initiator_for_commitment(
+            &mut c_charlie_ok,
+            &charlie_noise,
+            &charlie.unmask_private_key(),
+            "charlie_p",
+            &charlie_fp,
+            &bob_onion_pk,
+            &bob_client_auth,
+            &bob_commitment,
+        )
+        .await
+        .unwrap();
+        let connect_json = serde_json::json!({
+            "type": "connect_request",
+            "pubHex": hex::encode(&charlie.public_key.bytes),
+            "text": "Hi Bob, connect via Noise_XX",
+        });
+        let connect_bytes = serde_json::to_vec(&connect_json).unwrap();
+        ch_sess_ok
+            .write_frame(&mut c_charlie_ok, FRAME_TYPE_DATA, &connect_bytes)
+            .await
+            .unwrap();
+        bob_task_3.await.unwrap();
+
+        let forwarded = rx.recv().await.expect("Validated onboarding connect_request should reach UI queue");
+        let decrypted = crate::decrypt_message(&forwarded, &bob.unmask_private_key(), "bob_p").unwrap();
+        assert_eq!(decrypted, connect_bytes);
+    }
+
+    #[tokio::test]
+    async fn test_handle_multiplexed_stream_routes_hctp_join_to_hub() {
+        let (tx, _rx) = mpsc::channel(4);
+        let (transfer_tx, _transfer_rx) = mpsc::channel(4);
+        let hub = Arc::new(IncomingParallelTransferHub::new());
+        let tid = [0xAAu8; 8];
+        let auth_key = [0x55u8; 32];
+        let mut join_rx = hub.register(tid, auth_key);
+
+        let ctx = MultiplexContext {
+            tx,
+            transfer_tx,
+            download_dir: Arc::new(Mutex::new(std::env::temp_dir())),
+            bytes_recv: Arc::new(AtomicU64::new(0)),
+            bytes_sent: Arc::new(AtomicU64::new(0)),
+            authorized_contacts: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            transfer_hub: Arc::clone(&hub),
+            noise_static_key: NoiseStaticKeypair::generate().unwrap(),
+            noise_identity: Arc::new(tokio::sync::RwLock::new(None)),
+            murmur: Arc::new(MurmurEngine::new(MurmurConfig::default())),
+            noise_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+
+        let (mut client, server) = tokio::io::duplex(8192);
+        let ctx_srv = ctx.clone();
+        let srv_task = tokio::spawn(async move {
+            handle_multiplexed_stream_with_ctx(server, &ctx_srv).await;
+        });
+
+        let tag = crate::transfer::compute_circuit_join_tag(&auth_key, &tid, 1);
+        crate::transfer::write_join_frame(&mut client, &tid, 1, &tag).await.unwrap();
+        let (ack_type, ack_idx) = crate::transfer::read_ack_frame(&mut client, &tid, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(ack_type, crate::transfer::FRAME_TYPE_CIRCUIT_JOIN_ACK);
+        assert_eq!(ack_idx, 1);
+
+        srv_task.await.unwrap();
+        let (joined_idx, _stream) = join_rx.recv().await.expect("HCTP stream must reach transfer_hub");
+        assert_eq!(joined_idx, 1);
+    }
+
+    #[tokio::test]
+    async fn test_read_http_stream_response_bounded_oom_and_slowloris() {
+        // 1. Rejects oversized Content-Length (>256 MiB) immediately without buffering body
+        let (mut c1, mut s1) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let _ = c1
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 536870912\r\n\r\n")
+                .await;
+        });
+        let err1 = TorMeshNode::read_http_stream_response(&mut s1, Duration::from_secs(2), "admin.onion")
+            .await
+            .unwrap_err();
+        assert!(err1.to_string().contains("256 MiB cap"), "Got: {err1}");
+
+        // 2. Rejects header flood >16 KiB without \r\n\r\n
+        let (mut c2, mut s2) = tokio::io::duplex(32 * 1024);
+        tokio::spawn(async move {
+            let flood = vec![b'A'; 20 * 1024];
+            let _ = c2.write_all(&flood).await;
+        });
+        let err2 = TorMeshNode::read_http_stream_response(&mut s2, Duration::from_secs(2), "admin.onion")
+            .await
+            .unwrap_err();
+        assert!(err2.to_string().contains("exceeded"), "Got: {err2}");
+
+        // 3. Stops Slowloris byte-drip below minimum throughput threshold
+        let (mut c3, mut s3) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let _ = c3.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n").await;
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                if c3.write_all(b"X").await.is_err() {
+                    break;
+                }
+            }
+        });
+        let err3 = TorMeshNode::read_http_stream_response_bounded(
+            &mut s3,
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+            Duration::from_millis(80),
+            4096,
+            "admin.onion",
+        )
+        .await
+        .unwrap_err();
+        assert!(err3.to_string().contains("minimum throughput"), "Got: {err3}");
+    }
+
+    #[tokio::test]
+    async fn test_tor_node_status_no_fake_relays_and_client_auth_keystore() {
+        let temp_dir = std::env::temp_dir().join(format!("hermes_node_unit_{}", hex::encode(&rand::random::<[u8; 4]>())));
+        let dirs = NodeDirs {
+            pt_state: temp_dir.join("pt_state"),
+            arti: Some(temp_dir.join("arti")),
+        };
+        let node = TorMeshNode::new(&[], dirs).await.unwrap();
+
+        // Status must report ZERO fabricated hops when not bootstrapped / no live tunnel built
+        let status = node.status();
+        assert!(status.circuit_hops.is_empty(), "No fake hops permitted before real tunnel use");
+
+        // Verify Restricted Discovery private key registration / lookup / removal against TorClient KeyMgr
+        let peer_onion_pk = [0x61u8; 32];
+        let peer_onion = crate::hermes_id::onion_address_from_pubkey(&peer_onion_pk);
+        let registered_pub = node.register_peer_client_auth_secret(&peer_onion, None).unwrap();
+        assert_eq!(registered_pub, node.client_auth_public_key());
+        assert!(node.remove_peer_client_auth_secret(&peer_onion).unwrap());
+        assert!(!node.remove_peer_client_auth_secret(&peer_onion).unwrap());
+
+        drop(node);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

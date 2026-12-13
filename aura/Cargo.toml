@@ -16,6 +16,7 @@ argon2 = "0.6.0"
 # static-sqlite: Arti's directory cache uses SQLite, which Windows does not ship.
 arti-client = { version = "0.47.0", features = ["onion-service-service", "onion-service-client", "pt-client", "experimental-api", "static-sqlite", "keymgr", "vanguards", "hs-pow-full"] }
 chacha20poly1305 = "0.11.0"
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["alloc"] }
 futures = "0.3"
 hex = "0.4.3"
 rand = "0.8.5"
@@ -23,6 +24,7 @@ safelog = "0.10"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0"
 sha3 = "0.10"
+sha2 = "0.10"
 snow = "0.9"
 tokio = { version = "1.53.2", features = ["full"] }
 tor-cell = "0.47.0"
@@ -30,8 +32,10 @@ tor-config-path = "0.47.0"
 tor-hsservice = { version = "0.47.0", features = ["restricted-discovery", "hs-pow-full"] }
 tor-hscrypto = "0.47.0"
 tor-keymgr = "0.47.0"
+tor-linkspec = "0.47.0"
 tor-llcrypto = "0.47.0"
 tor-netdir = { version = "0.47.0", features = ["experimental-api"] }
+tor-proto = { version = "0.47.0", features = ["stream-ctrl"] }
 tor-rtcompat = "0.47.0"
 zeroize = { version = "1.9.0", features = ["derive"] }
 
@@ -39,7 +43,12 @@ zeroize = { version = "1.9.0", features = ["derive"] }
 # so other platforms use OpenSSL (also production-ready and constant-time).
 [target.'cfg(windows)'.dependencies]
 sequoia-openpgp = { version = "2.3.0", default-features = false, features = ["crypto-cng"] }
-windows-sys = { version = "0.61.2", features = ["Win32_System_Diagnostics_Debug", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Threading",
+    "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
+] }
 
 [target.'cfg(not(windows))'.dependencies]
 sequoia-openpgp = { version = "2.3.0", default-features = false, features = ["crypto-openssl"] }

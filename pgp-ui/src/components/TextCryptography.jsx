@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Shield, Lock, Unlock, FileSignature, CheckCircle, AlertCircle } from 'lucide-react';
 import { toHex, fromHex, textBytes } from '../hex';
 
-export default function TextCryptography({ keys, passphrase, showNotification, addLog }) {
+export default function TextCryptography({ keys, showNotification, addLog }) {
   const [plaintext, setPlaintext] = useState('');
   const [ciphertext, setCiphertext] = useState('');
   const [signature, setSignature] = useState('');
@@ -13,10 +13,10 @@ export default function TextCryptography({ keys, passphrase, showNotification, a
 
   const handleSign = async () => {
     try {
-      if (!keys?.priv) throw new Error("No private key active. Please generate or load an identity.");
+      if (!keys?.pub) throw new Error("No identity active. Please generate or load an identity.");
       if (!plaintext) throw new Error("Please enter some text to sign.");
       
-      const sig = await invoke('sign_message', { message: textBytes(plaintext), privKeyBytes: fromHex(keys.priv), passphrase });
+      const sig = await invoke('sign_message', { message: textBytes(plaintext) });
       setSignature(toHex(sig));
       setVerifyResult(null);
       showNotification('Message signed successfully', 'success');
@@ -75,10 +75,10 @@ export default function TextCryptography({ keys, passphrase, showNotification, a
 
   const handleDecrypt = async () => {
     try {
-      if (!keys?.priv) throw new Error("No private key active. Please load your identity.");
+      if (!keys?.pub) throw new Error("No identity active. Please load your identity.");
       if (!ciphertext.trim()) throw new Error("Please enter ciphertext (Hex) to decrypt.");
 
-      const dec = await invoke('decrypt_message', { ciphertext: fromHex(ciphertext, 'Ciphertext'), privKeyBytes: fromHex(keys.priv), passphrase });
+      const dec = await invoke('decrypt_message', { ciphertext: fromHex(ciphertext, 'Ciphertext') });
       const decStr = new TextDecoder().decode(new Uint8Array(dec));
       
       setPlaintext(decStr);

@@ -12,6 +12,7 @@ struct GeoIpEntry {
 }
 
 static GEOIP_DB: OnceLock<Vec<GeoIpEntry>> = OnceLock::new();
+static GEOIP_AUTO_ONCE: std::sync::Once = std::sync::Once::new();
 
 /// Loads the GeoIP database from `path` into memory (binary searchable).
 pub fn init_geoip_from_file(path: &Path) -> anyhow::Result<()> {
@@ -56,8 +57,27 @@ pub fn init_geoip_from_file(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Automatically searches for `data/geoip` in candidate folders and initializes it.
+/// Automatically searches for `data/geoip` in candidate folders and initializes it (at most once).
 pub fn init_geoip_auto() -> anyhow::Result<()> {
+    if GEOIP_DB.get().is_some() {
+        return Ok(());
+    }
+    if GEOIP_AUTO_ONCE.is_completed() {
+        anyhow::bail!("Could not locate data/geoip database file");
+    }
+
+    GEOIP_AUTO_ONCE.call_once(|| {
+        let _ = try_init_geoip_auto();
+    });
+
+    if GEOIP_DB.get().is_some() {
+        Ok(())
+    } else {
+        anyhow::bail!("Could not locate data/geoip database file")
+    }
+}
+
+fn try_init_geoip_auto() -> anyhow::Result<()> {
     if GEOIP_DB.get().is_some() {
         return Ok(());
     }
@@ -110,7 +130,7 @@ pub fn init_geoip_auto() -> anyhow::Result<()> {
 
 /// Lookup country code for an IPv4 address using binary search.
 pub fn lookup_ipv4_country(ip: Ipv4Addr) -> Option<String> {
-    if GEOIP_DB.get().is_none() {
+    if GEOIP_DB.get().is_none() && !GEOIP_AUTO_ONCE.is_completed() {
         let _ = init_geoip_auto();
     }
 

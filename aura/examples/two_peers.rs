@@ -29,7 +29,7 @@ async fn start(name: &'static str, passphrase: &'static str, t0: Instant) -> any
     let rx = node.take_receiver().unwrap();
     let id = aura::create_identity(passphrase, name, "ecc")?;
     println!("[{:>5.0}s] {name}: online, consensus has {:?} relays, onion {onion}", t0.elapsed().as_secs_f32(), node.status().relays);
-    Ok(Peer { name, node, onion, rx, public: id.public_key.bytes.clone(), secret: id.private_key.bytes.clone(), passphrase })
+    Ok(Peer { name, node, onion, rx, public: id.public_key.bytes.clone(), secret: id.unmask_private_key().bytes.clone(), passphrase })
 }
 
 /// What SecureChat's sendSigned does: sign with `secret`, claim `claimed_public` as the sender.
@@ -95,7 +95,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Forgeries reach Bob's decryption but must be rejected, as the UI does.
     let mallory = aura::start_temporary_chat()?;
-    let (m_secret, m_public) = (mallory.private_key.bytes.clone(), mallory.public_key.bytes.clone());
+    let (m_secret, m_public) = (mallory.unmask_private_key().bytes.clone(), mallory.public_key.bytes.clone());
     let own_key = seal_with(&m_secret, "", &m_public, &bob.public, "hi bob, it's alice (honest)")?;
     let stolen_name = seal_with(&m_secret, "", &alice.public, &bob.public, "hi bob, it's alice (forged)")?;
     anyhow::ensure!(open(&bob, &alice.public, &own_key).is_err(), "message from another key accepted");

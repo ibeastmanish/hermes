@@ -1,15 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { BookUser, Plus, Search, Star, MessageSquare, Trash2, ShieldCheck, Copy, Check, X, Tag, Clock } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
+import { getContactsSnapshot, loadEncryptedContactsState, saveContactsList } from '../contactsStore';
 
 export default function PhoneBook({ isOpen, onClose, onSelectContact, showNotification }) {
-  const [contacts, setContacts] = useState(() => {
-    try {
-      return JSON.parse(localStorage.getItem('hermes_contacts') || '[]');
-    } catch {
-      return [];
-    }
-  });
+  const [contacts, setContacts] = useState(() => getContactsSnapshot());
 
   const [search, setSearch] = useState('');
   const [activeTag, setActiveTag] = useState('ALL');
@@ -28,41 +23,32 @@ export default function PhoneBook({ isOpen, onClose, onSelectContact, showNotifi
   }, [isOpen]);
 
   const reloadContacts = () => {
-    try {
-      const raw = localStorage.getItem('hermes_contacts');
-      setContacts(raw ? JSON.parse(raw) : []);
-    } catch {
-      setContacts([]);
-    }
+    setContacts([...getContactsSnapshot()]);
   };
 
-  // Reload contacts whenever the modal opens
+  // Reload encrypted contacts whenever the modal opens
   useEffect(() => {
     if (isOpen) {
-      const raf = requestAnimationFrame(() => reloadContacts());
-      return () => cancelAnimationFrame(raf);
+      loadEncryptedContactsState()
+        .then(({ contacts: loaded }) => setContacts([...loaded]))
+        .catch(() => reloadContacts());
     }
   }, [isOpen]);
 
-  // Listen for storage or internal contacts updated events
+  // Listen for internal encrypted store update events
   useEffect(() => {
     const handleUpdate = () => reloadContacts();
-    window.addEventListener('storage', handleUpdate);
     window.addEventListener('hermes_contacts_updated', handleUpdate);
     return () => {
-      window.removeEventListener('storage', handleUpdate);
       window.removeEventListener('hermes_contacts_updated', handleUpdate);
     };
   }, []);
 
   const saveContacts = (updated) => {
     setContacts(updated);
-    try {
-      localStorage.setItem('hermes_contacts', JSON.stringify(updated));
-      window.dispatchEvent(new Event('hermes_contacts_updated'));
-    } catch (e) {
-      console.error('Failed to save contacts:', e);
-    }
+    saveContactsList(updated).catch(e => {
+      console.error('Failed to save encrypted contacts:', e);
+    });
   };
 
   // When input is typed into Add Contact, auto-detect Hermes ID

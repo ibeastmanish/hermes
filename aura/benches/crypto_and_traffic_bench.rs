@@ -31,7 +31,7 @@ fn main() {
         println!("  - Iterations:  {iterations}");
         println!("  - Total Time:  {elapsed:?}");
         println!("  - Mean Time:   {ns_per_op:.2} ns / calculation");
-        println!("  - Throughput:  {ops_per_sec:,.0} ops/sec (sink checksum: {sink})");
+        println!("  - Throughput:  {ops_per_sec:.0} ops/sec (sink checksum: {sink})");
     }
 
     // Benchmark 2: ReplayNonceCache High-Contention Operations
@@ -100,13 +100,12 @@ fn main() {
         let start = Instant::now();
         let mut last_id = String::new();
         for _ in 0..iterations {
-            let bundle = aura::hermes_id::create_hermes_id_from_pgp(
+            last_id = aura::hermes_id::create_hermes_id_from_pgp(
                 onion,
                 &pgp_fp,
-                &noise_pk,
-                &client_auth_pk,
+                Some(&noise_pk),
+                Some(&client_auth_pk),
             ).unwrap();
-            last_id = bundle.formatted_id;
         }
         let elapsed = start.elapsed();
         let us_per_id = (elapsed.as_micros() as f64) / (iterations as f64);
@@ -126,7 +125,8 @@ fn main() {
         let start = Instant::now();
         for _ in 0..iterations {
             let kp = aura::session::NoiseStaticKeypair::generate().unwrap();
-            let _sig = aura::session::sign_noise_static_key(&kp.public, &identity.private_key, "bench_passphrase").unwrap();
+            let id_priv = identity.unmask_private_key();
+            let _sig = aura::session::sign_noise_static_key(&kp.public, &id_priv, "bench_passphrase").unwrap();
         }
         let elapsed = start.elapsed();
         let ms_per_op = (elapsed.as_millis() as f64) / (iterations as f64);
