@@ -16,7 +16,7 @@
 <!-- PROJECT LOGO -->
 <br />
 <div align="center">
-  <a href="https://github.com/futuretonight/hermes">
+  <a href="https://github.com/ibeastmanish/hermes">
     <img src="pgp-ui/src-tauri/icons/128x128.png" alt="Hermes Logo" width="100" height="100">
   </a>
 
@@ -25,7 +25,7 @@
   <p align="center">
     <strong>Decentralized, Peer-to-Peer Encrypted Messaging and Cryptographic Vault Powered by Tor Onion Services & Sequoia OpenPGP</strong>
     <br />
-    <em>Zero central servers. Zero metadata logging. Zero clearnet leaks.</em>
+    <em>Peer to peer messages over Tor onion services. Messages never touch a central server.</em>
     <br />
     <br />
     <a href="#about-the-project"><strong>Explore Overview »</strong></a>
@@ -36,7 +36,7 @@
     &middot;
     <a href="#troubleshooting"><strong>Troubleshooting »</strong></a>
     &middot;
-    <a href="https://github.com/futuretonight/hermes/issues">Report Bug</a>
+    <a href="https://github.com/ibeastmanish/hermes/issues">Report Bug</a>
   </p>
 </div>
 
@@ -94,8 +94,8 @@ Traditional messaging platforms—even those offering end-to-end encryption—re
 ### Why Hermes?
 
 * **No Accounts or Phone Numbers:** Your identity is anchored strictly in cryptographic keypairs and your unique 56-character v3 `.onion` service address.
-* **No Central Servers or Relays:** Messages and connection requests travel strictly peer-to-peer across the decentralized Tor network.
-* **Guaranteed Fail-Closed Security:** No clearnet traffic is ever transmitted. If Tor consensus is unreachable or a circuit fails, no fallback connections occur.
+* **No Message Servers or Relays:** Messages, files and connection requests travel peer to peer across the Tor network. The only server Hermes talks to is a small license server, reached over Tor, which receives a hardware ID, license key and app version for license checks and updates. It never sees messages, contacts or keys.
+* **Fail Closed Networking:** Hermes sends no clearnet traffic of its own. If Tor consensus is unreachable or a circuit fails, no fallback connections occur.
 * **Zero Cloud Storage:** Chat logs, identities, and contacts reside exclusively on your local filesystem inside an authenticated, encrypted local vault.
 * **Memory & Forensic Hardening:** RAM obfuscation via random XOR pads, memory zeroization on drop, and anti-debugging protections defend against physical memory dumps.
 
@@ -329,7 +329,7 @@ source ~/.zshrc
 
 #### Step 6: Clone & Run (Automated Launcher)
 ```bash
-git clone https://github.com/futuretonight/hermes.git
+git clone https://github.com/ibeastmanish/hermes.git
 cd hermes
 chmod +x setup_and_run.sh
 ./setup_and_run.sh
@@ -424,7 +424,7 @@ If you prefer to configure and run the stack manually:
 
 #### 1. Clone the repository
 ```bash
-git clone https://github.com/futuretonight/hermes.git
+git clone https://github.com/ibeastmanish/hermes.git
 cd hermes
 ```
 
@@ -622,7 +622,7 @@ Hermes adheres to strict security and privacy principles:
 - [ ] Distributed onion group rendezvous channels
 - [ ] Post-quantum hybrid handshake (ML-KEM-768 / FIPS 203)
 
-See the [open issues](https://github.com/futuretonight/hermes/issues) for proposed features and known items.
+See the [open issues](https://github.com/ibeastmanish/hermes/issues) for proposed features and known items.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 

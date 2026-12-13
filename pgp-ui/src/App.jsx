@@ -254,13 +254,6 @@ function App() {
         showNotification('License activated! Your onion address is now online.', 'success');
       }
     });
-    subscribe('admin-broadcast', (event) => {
-      const msg = event.payload;
-      if (msg && typeof msg === 'string') {
-        showNotification(`Creator Broadcast: ${msg}`, 'info');
-        addLog('INFO', 'SECURITY', 'Creator Admin Broadcast', msg);
-      }
-    });
     subscribe('offline-queue-flushed', (event) => {
       const count = Number(event.payload || 0);
       if (count > 0) {
@@ -906,7 +899,7 @@ function App() {
           </div>
 
           <div style={{ textAlign: 'center', color: 'var(--text-secondary)', fontSize: '0.8rem', marginTop: 'auto', paddingBottom: '1rem' }}>
-            Created by <strong>._neutron_.</strong> (GitHub: <a href="https://github.com/futuretonight" target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', textDecoration: 'none' }}>futuretonight</a>)
+            Created by <strong>._neutron_.</strong> (GitHub: <a href="https://github.com/ibeastmanish" target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', textDecoration: 'none' }}>ibeastmanish</a>)
           </div>
         </div>
 

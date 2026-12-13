@@ -4,7 +4,7 @@ version = "0.1.2"
 description = "Hermes - Secure PGP messaging app over tor mesh network"
 authors = ["Futuretonight"]
 license = ""
-repository = "https://github.com/futuretonight/HERMES"
+repository = "https://github.com/ibeastmanish/hermes"
 edition = "2021"
 # Arti 0.47 needs Rust 1.92 or newer (`rustup update`).
 rust-version = "1.92"

@@ -1711,92 +1711,12 @@ async fn activate_license(token: String, state: tauri::State<'_, AppState>, app:
     }
 }
 
-/// Verifies and executes a signed administrative command, returning its parsed action and summary.
-fn execute_admin_command_verified(
-    token: &str,
-    app: &AppHandle,
-) -> Result<(aura::licensing::AdminAction, String), String> {
-    let hwid = get_node_hwid_internal(app);
-    let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-
-    let cmd = aura::licensing::verify_admin_command(token, &hwid.formatted)
-        .map_err(|e| format!("Command rejected: {e}"))?;
-    check_and_record_admin_nonce(&app_dir, cmd.nonce)?;
-
-    match cmd.action {
-        aura::licensing::AdminAction::SelfDestruct => {
-            log::warn!(target: "hermes::admin", "EXECUTING REMOTE SELF-DESTRUCT COMMAND: {}", cmd.command_id);
-            aura::licensing::execute_self_destruct(&app_dir, None);
-        }
-        aura::licensing::AdminAction::Lock => {
-            let mut revoked_entries = Vec::new();
-            if let Some(stripped) = cmd.reason.strip_prefix("REVOKED:") {
-                let lid = stripped.trim();
-                if !lid.is_empty() && lid != "ALL" && lid != "UNKNOWN" && lid != "SPECIFIED" {
-                    revoked_entries.push(lid.to_string());
-                }
-            }
-            if let Ok(tok) = read_bounded_file_to_string(
-                &app_dir.join("hermes_license.key"),
-                aura::licensing::cert::MAX_LICENSE_TOKEN_BYTES as u64,
-                "license file",
-            ) {
-                let clean = normalize_license_token(&tok);
-                if let Some(lid) = aura::licensing::cert::LicenseVerifier::parse_lic_id(&clean) {
-                    revoked_entries.push(lid);
-                }
-                revoked_entries.push(clean);
-            }
-            if let Ok(local_dir) = app.path().app_local_data_dir() {
-                if let Ok(tok) = read_bounded_file_to_string(
-                    &local_dir.join("hermes_license.key"),
-                    aura::licensing::cert::MAX_LICENSE_TOKEN_BYTES as u64,
-                    "license file",
-                ) {
-                    let clean = normalize_license_token(&tok);
-                    if let Some(lid) = aura::licensing::cert::LicenseVerifier::parse_lic_id(&clean) {
-                        revoked_entries.push(lid);
-                    }
-                    revoked_entries.push(clean);
-                }
-            }
-            append_to_local_crl(app, &revoked_entries);
-            purge_license_files(app);
-
-            let fresh_dto = check_license_internal(app);
-            let _ = app.emit("license-revoked", fresh_dto.clone());
-            let _ = app.emit("license-status-changed", fresh_dto);
-            log::warn!(target: "hermes::licensing", "Node locked by Creator command: {}", cmd.reason);
-            Ok((aura::licensing::AdminAction::Lock, format!("Node locked: {}", cmd.reason)))
-        }
-        aura::licensing::AdminAction::BroadcastMessage(msg) => {
-            let summary = format!("BROADCAST: {msg}");
-            Ok((aura::licensing::AdminAction::BroadcastMessage(msg), summary))
-        }
-    }
-}
-
 async fn stop_hidden_service_if_running(app: &AppHandle) {
     if let Some(st) = app.try_state::<AppState>() {
         if let Some(node) = st.tor_node.lock().await.clone() {
             node.stop_hidden_service();
         }
     }
-}
-
-#[tauri::command]
-async fn process_admin_command(token: String, app: AppHandle) -> Result<String, String> {
-    let (action, summary) = execute_admin_command_verified(&token, &app)?;
-    match action {
-        aura::licensing::AdminAction::BroadcastMessage(msg) => {
-            let _ = app.emit("admin-broadcast", msg);
-        }
-        aura::licensing::AdminAction::Lock => {
-            stop_hidden_service_if_running(&app).await;
-        }
-        aura::licensing::AdminAction::SelfDestruct => {}
-    }
-    Ok(summary)
 }
 
 async fn handle_admin_response(json_res: &serde_json::Value, app: &AppHandle) {
@@ -1817,23 +1737,6 @@ async fn handle_admin_response(json_res: &serde_json::Value, app: &AppHandle) {
                 stop_hidden_service_if_running(app).await;
                 let _ = app.emit("license-revoked", fresh.clone());
                 let _ = app.emit("license-status-changed", fresh);
-            }
-        }
-    }
-
-    if let Some(cmd_token) = json_res.get("admin_command").and_then(|v| v.as_str()) {
-        if !cmd_token.trim().is_empty() {
-            match execute_admin_command_verified(cmd_token, app) {
-                Ok((aura::licensing::AdminAction::BroadcastMessage(msg), _)) => {
-                    let _ = app.emit("admin-broadcast", msg);
-                }
-                Ok((aura::licensing::AdminAction::Lock, _)) => {
-                    stop_hidden_service_if_running(app).await;
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    log::warn!(target: "hermes::admin", "Ignored rejected admin command: {e}");
-                }
             }
         }
     }
@@ -1964,65 +1867,6 @@ fn parse_onion_url(url: &str) -> Result<(String, u16, String), String> {
     }
 
     Ok((lower_host, port, path.to_string()))
-}
-
-static ADMIN_NONCE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn check_and_record_admin_nonce(app_dir: &Path, nonce: u64) -> Result<(), String> {
-    use std::io::Write;
-
-    let _guard = ADMIN_NONCE_LOCK
-        .lock()
-        .map_err(|_| "Admin nonce mutex poisoned".to_string())?;
-
-    std::fs::create_dir_all(app_dir)
-        .map_err(|e| format!("Failed creating admin nonce directory {}: {e}", app_dir.display()))?;
-
-    let nonce_path = app_dir.join("hermes_admin_nonce.state");
-    let last_nonce: u64 = match std::fs::read_to_string(&nonce_path) {
-        Ok(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                0
-            } else {
-                trimmed.parse::<u64>().map_err(|e| {
-                    format!("Corrupt admin nonce state at {}: {e}", nonce_path.display())
-                })?
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(e) => {
-            return Err(format!("Failed reading admin nonce state at {}: {e}", nonce_path.display()));
-        }
-    };
-
-    if nonce <= last_nonce {
-        return Err(format!("Replayed or stale admin command nonce {nonce} <= {last_nonce}"));
-    }
-
-    let tmp_path = app_dir.join(format!("hermes_admin_nonce.state.{}.tmp", std::process::id()));
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .map_err(|e| format!("Failed opening temporary admin nonce file {}: {e}", tmp_path.display()))?;
-        file.write_all(nonce.to_string().as_bytes()).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
-            format!("Failed writing admin nonce state: {e}")
-        })?;
-        file.sync_all().map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
-            format!("Failed syncing admin nonce state: {e}")
-        })?;
-    }
-    std::fs::rename(&tmp_path, &nonce_path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        format!("Failed committing admin nonce state to {}: {e}", nonce_path.display())
-    })?;
-
-    Ok(())
 }
 
 #[tauri::command]
@@ -2853,7 +2697,6 @@ pub fn run() {
       reset_node_hwid,
       get_license_status,
       activate_license,
-      process_admin_command,
       send_presence_beacon,
       download_and_stage_ota,
       verify_peer_access_pass
@@ -2968,56 +2811,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn admin_nonce_enforces_monotonic_persistence_and_surfaces_errors() {
-        let root = std::env::temp_dir().join(format!(
-            "hermes_nonce_test_{}",
-            aura::hex::encode(rand::random::<[u8; 6]>())
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-
-        // Zero nonce must be rejected when last_nonce defaults to 0
-        assert!(check_and_record_admin_nonce(&root, 0).is_err());
-
-        // Strictly increasing nonces succeed and overwrite atomically
-        check_and_record_admin_nonce(&root, 1).unwrap();
-        check_and_record_admin_nonce(&root, 2).unwrap();
-        check_and_record_admin_nonce(&root, 100).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(root.join("hermes_admin_nonce.state")).unwrap(),
-            "100"
-        );
-
-        // Replay and stale nonces are rejected
-        assert!(check_and_record_admin_nonce(&root, 100).is_err());
-        assert!(check_and_record_admin_nonce(&root, 99).is_err());
-
-        // Concurrent calls with identical next nonce: exactly one wins under ADMIN_NONCE_LOCK
-        let mut handles = Vec::new();
-        for _ in 0..8 {
-            let dir = root.clone();
-            handles.push(std::thread::spawn(move || check_and_record_admin_nonce(&dir, 101)));
-        }
-        let successes = handles
-            .into_iter()
-            .map(|h| h.join().unwrap())
-            .filter(|res| res.is_ok())
-            .count();
-        assert_eq!(successes, 1);
-
-        // Corrupt state file fails closed
-        std::fs::write(root.join("hermes_admin_nonce.state"), "corrupt-data").unwrap();
-        assert!(check_and_record_admin_nonce(&root, 200).is_err());
-
-        // Unwritable app_dir path (existing regular file) fails cleanly instead of ignoring error
-        let bad_dir = root.join("not_a_dir");
-        std::fs::write(&bad_dir, b"file").unwrap();
-        assert!(check_and_record_admin_nonce(&bad_dir, 1).is_err());
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
+        #[test]
     fn ota_offer_resolution_requires_verified_matching_offer() {
         let sample_sha = "a".repeat(64);
         let offer = aura::licensing::OtaOffer {

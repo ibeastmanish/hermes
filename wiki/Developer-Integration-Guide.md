@@ -28,7 +28,7 @@ If you are consuming Aura from a separate repository:
 
 ```toml
 [dependencies]
-aura = { git = "https://github.com/futuretonight/hermes.git", package = "aura" }
+aura = { git = "https://github.com/ibeastmanish/hermes.git", package = "aura" }
 tokio = { version = "1.38", features = ["full"] }
 ```
 
